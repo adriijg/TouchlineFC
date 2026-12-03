@@ -4,7 +4,14 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 ### En progreso
-- Fase 1: Inicialización de Tauri v2 + React + TypeScript, esquema SQLite (`rusqlite` en modo WAL) e importador de CSVs semilla (`feature/fase1-tauri-sqlite`).
+- Fase 2 / UI: HUB completo (Mi Club, Plantilla con menú contextual clic derecho, Mercado/Fichajes, Ligas, Reglas), colores por posición, escudos y caras 3D (`feature/ui-hub-y-assets`).
+
+## [0.2.0-alpha] - 2026-12-03
+### Añadido
+- Aplicación de escritorio **Tauri v2 + React + TypeScript** con tema oscuro.
+- Base de datos **SQLite** embebida (`rusqlite` en modo WAL) con migraciones e índices compuestos en `src-tauri/src/db/mod.rs`.
+- Importador CSV transaccional (`src-tauri/src/db/importer.rs`) para crear carreras `.db` portables a partir de los datos semilla.
+- Puente en vivo bidireccional (`src-tauri/src/bridge/mod.rs`, `bridge-lua/touchline_bridge.lua`, `bridge-lua/touchline_autorun.lua`) con *file watcher* (`notify`), cola de órdenes `command.json` e instalador/autodetector + lanzador de Live Editor.
 
 ## [0.1.0-alpha] - 2026-12-03
 ### Añadido

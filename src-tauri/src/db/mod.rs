@@ -1,0 +1,158 @@
+pub mod importer;
+pub mod queries;
+
+use std::path::Path;
+use rusqlite::Connection;
+use crate::error::AppError;
+
+/// Abre una conexión SQLite activando modo WAL (lecturas concurrentes rápidas) y claves foráneas.
+pub fn open_connection(db_path: &Path) -> Result<Connection, AppError> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        ",
+    )?;
+    Ok(conn)
+}
+
+/// Ejecuta las migraciones iniciales de forma idempotente (`CREATE TABLE IF NOT EXISTS`).
+pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS leagues (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ea_league_id INTEGER UNIQUE,
+            name TEXT NOT NULL,
+            country TEXT NOT NULL DEFAULT '',
+            tier INTEGER NOT NULL DEFAULT 1,
+            reputation INTEGER NOT NULL DEFAULT 50
+        );
+
+        CREATE TABLE IF NOT EXISTS teams (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ea_team_id INTEGER UNIQUE,
+            league_id INTEGER REFERENCES leagues(id),
+            name TEXT NOT NULL,
+            budget INTEGER NOT NULL DEFAULT 0,
+            wage_budget INTEGER NOT NULL DEFAULT 0,
+            reputation INTEGER NOT NULL DEFAULT 50,
+            ovr INTEGER NOT NULL DEFAULT 70,
+            stadium_name TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS players (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ea_player_id INTEGER UNIQUE,
+            team_id INTEGER REFERENCES teams(id),
+            first_name TEXT NOT NULL DEFAULT '',
+            last_name TEXT NOT NULL DEFAULT '',
+            full_name TEXT NOT NULL,
+            birth_date TEXT NOT NULL DEFAULT '',
+            nationality TEXT NOT NULL DEFAULT '',
+            position_id INTEGER NOT NULL DEFAULT 0,
+            position TEXT NOT NULL DEFAULT '',
+            jersey_number INTEGER,
+            ovr INTEGER NOT NULL DEFAULT 50,
+            pot INTEGER NOT NULL DEFAULT 50,
+            pace INTEGER NOT NULL DEFAULT 50,
+            stamina_fatigue REAL NOT NULL DEFAULT 0.0,
+            morale INTEGER NOT NULL DEFAULT 75,
+            market_value INTEGER NOT NULL DEFAULT 0,
+            wage INTEGER NOT NULL DEFAULT 0,
+            contract_until INTEGER NOT NULL DEFAULT 2026,
+            is_retired INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS seasons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            year_start INTEGER NOT NULL,
+            year_end INTEGER NOT NULL,
+            is_current INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS matches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_id INTEGER NOT NULL REFERENCES seasons(id),
+            league_id INTEGER REFERENCES leagues(id),
+            matchday INTEGER NOT NULL DEFAULT 1,
+            date TEXT NOT NULL DEFAULT '',
+            home_team_id INTEGER NOT NULL REFERENCES teams(id),
+            away_team_id INTEGER NOT NULL REFERENCES teams(id),
+            home_goals INTEGER,
+            away_goals INTEGER,
+            is_played INTEGER NOT NULL DEFAULT 0,
+            is_user_match INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS player_match_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_id INTEGER NOT NULL REFERENCES matches(id),
+            player_id INTEGER NOT NULL REFERENCES players(id),
+            team_id INTEGER NOT NULL REFERENCES teams(id),
+            minutes_played INTEGER NOT NULL DEFAULT 0,
+            goals INTEGER NOT NULL DEFAULT 0,
+            assists INTEGER NOT NULL DEFAULT 0,
+            rating REAL NOT NULL DEFAULT 6.0,
+            yellow_cards INTEGER NOT NULL DEFAULT 0,
+            red_cards INTEGER NOT NULL DEFAULT 0,
+            xg REAL NOT NULL DEFAULT 0.0,
+            key_passes INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS player_season_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_id INTEGER NOT NULL REFERENCES seasons(id),
+            player_id INTEGER NOT NULL REFERENCES players(id),
+            team_id INTEGER NOT NULL REFERENCES teams(id),
+            appearances INTEGER NOT NULL DEFAULT 0,
+            minutes_played INTEGER NOT NULL DEFAULT 0,
+            goals INTEGER NOT NULL DEFAULT 0,
+            assists INTEGER NOT NULL DEFAULT 0,
+            avg_rating REAL NOT NULL DEFAULT 0.0,
+            yellow_cards INTEGER NOT NULL DEFAULT 0,
+            red_cards INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(season_id, player_id, team_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS transfer_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_id INTEGER NOT NULL REFERENCES seasons(id),
+            date TEXT NOT NULL DEFAULT '',
+            player_id INTEGER NOT NULL REFERENCES players(id),
+            from_team_id INTEGER REFERENCES teams(id),
+            to_team_id INTEGER REFERENCES teams(id),
+            fee INTEGER NOT NULL DEFAULT 0,
+            transfer_type TEXT NOT NULL DEFAULT 'transfer'
+        );
+
+        CREATE TABLE IF NOT EXISTS career_rules (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            salary_cap_enabled INTEGER NOT NULL DEFAULT 1,
+            dynamic_difficulty_enabled INTEGER NOT NULL DEFAULT 1,
+            realism_preset TEXT NOT NULL DEFAULT 'simulador',
+            fatigue_multiplier REAL NOT NULL DEFAULT 1.0,
+            growth_multiplier REAL NOT NULL DEFAULT 1.0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_teams_league ON teams(league_id);
+        CREATE INDEX IF NOT EXISTS idx_players_team ON players(team_id);
+        CREATE INDEX IF NOT EXISTS idx_players_ea_id ON players(ea_player_id);
+        CREATE INDEX IF NOT EXISTS idx_players_ovr ON players(ovr DESC);
+        CREATE INDEX IF NOT EXISTS idx_pms_match ON player_match_stats(match_id);
+        CREATE INDEX IF NOT EXISTS idx_pms_player ON player_match_stats(player_id);
+        CREATE INDEX IF NOT EXISTS idx_pss_season_player ON player_season_stats(season_id, player_id);
+        ",
+    )?;
+    Ok(())
+}
