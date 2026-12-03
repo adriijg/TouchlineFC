@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$LeScriptsDir = $env:FC25_LE_SCRIPTS_DIR,
     [string]$BridgeDir = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) "TouchlineFC\bridge")
 )
@@ -24,14 +24,33 @@ if ([string]::IsNullOrWhiteSpace($LeScriptsDir) -or -not (Test-Path $LeScriptsDi
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ProbesSrc = Join-Path $RepoRoot "bridge-lua\probes"
-$TestSetupSrc = Join-Path $RepoRoot "bridge-lua\schemas\match_setup.test.json"
+$BridgeLuaDir = Join-Path $RepoRoot "bridge-lua"
+$ProbesSrc = Join-Path $BridgeLuaDir "probes"
+$TestSetupSrc = Join-Path $BridgeLuaDir "schemas\match_setup.test.json"
 $ProbesOutDir = Join-Path $BridgeDir "probes"
 $SetupDest = Join-Path $BridgeDir "match_setup.json"
 
+$LeLuaRoot = Split-Path -Parent $LeScriptsDir
+$LeAutorunDir = Join-Path $LeLuaRoot "autorun"
+
 New-Item -ItemType Directory -Force -Path $ProbesOutDir | Out-Null
+New-Item -ItemType Directory -Force -Path $LeAutorunDir | Out-Null
 Write-Host "Directorio bridge listo: $ProbesOutDir"
 
+# 1. Scripts principales (touchline_bridge.lua + autorun)
+$mainBridgeSrc = Join-Path $BridgeLuaDir "touchline_bridge.lua"
+$mainBridgeDest = Join-Path $LeScriptsDir "touchline_bridge.lua"
+Copy-Item -Path $mainBridgeSrc -Destination $mainBridgeDest -Force
+Write-Host "Copiado: touchline_bridge.lua -> $mainBridgeDest"
+
+$autorunSrc = Join-Path $BridgeLuaDir "touchline_autorun.lua"
+$autorunDest = Join-Path $LeAutorunDir "touchline_autorun.lua"
+Copy-Item -Path $autorunSrc -Destination $autorunDest -Force
+Write-Host "Copiado: touchline_autorun.lua -> $autorunDest"
+
+Set-Content -Path (Join-Path $BridgeDir "bridge_script_path.txt") -Value $mainBridgeDest -NoNewline -Encoding UTF8
+
+# 2. Scripts de sonda / utilidades
 $luaFiles = Get-ChildItem -Path $ProbesSrc -Filter "touchline_*.lua"
 foreach ($file in $luaFiles) {
     $dest = Join-Path $LeScriptsDir $file.Name

@@ -1,0 +1,258 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CareerDate {
+    pub day: i64,
+    pub month: i64,
+    pub year: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSquadPlayer {
+    pub playerid: i64,
+    pub name: Option<String>,
+    pub ovr: Option<i64>,
+    pub pot: Option<i64>,
+    pub position_id: Option<i64>,
+    pub jersey: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CareerStatePayload {
+    pub schema_version: Option<i64>,
+    pub in_cm: bool,
+    pub user_team_id: Option<i64>,
+    pub user_team_name: Option<String>,
+    pub transfer_budget: Option<i64>,
+    pub career_date: Option<CareerDate>,
+    pub trigger_event: Option<String>,
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub squad: Vec<LiveSquadPlayer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BridgeCommand {
+    pub id: String,
+    pub action: String,
+    pub payload: serde_json::Value,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandAckPayload {
+    pub id: String,
+    pub action: String,
+    pub ok: bool,
+    pub message: Option<String>,
+    pub executed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BridgeStatus {
+    pub bridge_dir: String,
+    pub watching: bool,
+    pub last_state: Option<CareerStatePayload>,
+    pub pending_command: Option<BridgeCommand>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppUserConfig {
+    pub le_install_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveEditorInfo {
+    pub found: bool,
+    pub le_install_dir: Option<String>,
+    pub launcher_exists: bool,
+    pub autorun_installed: bool,
+}
+
+pub fn load_user_config(base_dir: &Path) -> AppUserConfig {
+    let path = base_dir.join("config.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return AppUserConfig::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_user_config(base_dir: &Path, cfg: &AppUserConfig) -> Result<(), AppError> {
+    std::fs::create_dir_all(base_dir)?;
+    let path = base_dir.join("config.json");
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| AppError::Message(format!("Error serializando config: {e}")))?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+fn is_valid_le_dir(dir: &Path) -> bool {
+    dir.join("FCLiveEditor.DLL").exists() || dir.join("Launcher.exe").exists()
+}
+
+/// Busca automáticamente la carpeta de EA FC 25 Live Editor sin rutas personales fijas:
+/// 1) Configuración guardada (`config.json`), 2) Variable `FC25_LE_SCRIPTS_DIR`, 3) Rutas comunes en unidades C..G.
+pub fn autodetect_le_dir(base_dir: &Path) -> Option<PathBuf> {
+    let cfg = load_user_config(base_dir);
+    if let Some(saved) = cfg.le_install_dir {
+        let p = PathBuf::from(saved);
+        if is_valid_le_dir(&p) {
+            return Some(p);
+        }
+    }
+
+    if let Some(env_scripts) = std::env::var_os("FC25_LE_SCRIPTS_DIR") {
+        let p = PathBuf::from(env_scripts);
+        if let Some(le_root) = p.parent().and_then(|lua_dir| lua_dir.parent()) {
+            if is_valid_le_dir(le_root) {
+                return Some(le_root.to_path_buf());
+            }
+        }
+    }
+
+    let sub_roots = ["", "Programas", "Program Files", "Program Files (x86)", "Games"];
+    for drive in ["C:", "D:", "E:", "F:", "G:"] {
+        for sub in sub_roots {
+            let parent = if sub.is_empty() {
+                PathBuf::from(format!("{drive}\\"))
+            } else {
+                PathBuf::from(format!("{drive}\\{sub}"))
+            };
+            let Ok(entries) = std::fs::read_dir(&parent) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if (name.contains("fc 25") || name.contains("fc25"))
+                    && (name.contains("live editor") || name.contains("le "))
+                    && is_valid_le_dir(&path)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn read_career_state(bridge_dir: &Path) -> Option<CareerStatePayload> {
+    let path = bridge_dir.join("career_state.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn read_pending_command(bridge_dir: &Path) -> Option<BridgeCommand> {
+    let path = bridge_dir.join("command.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    if raw.trim().is_empty() || raw.trim() == "{}" {
+        return None;
+    }
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_command(
+    bridge_dir: &Path,
+    action: &str,
+    payload: serde_json::Value,
+) -> Result<BridgeCommand, AppError> {
+    std::fs::create_dir_all(bridge_dir)?;
+    let ts = now_unix_secs();
+    let cmd = BridgeCommand {
+        id: format!("cmd-{ts}"),
+        action: action.to_string(),
+        payload,
+        created_at: ts,
+    };
+    let json = serde_json::to_string_pretty(&cmd)
+        .map_err(|e| AppError::Message(format!("Error serializando comando: {e}")))?;
+
+    let tmp_path = bridge_dir.join("command.json.tmp");
+    let final_path = bridge_dir.join("command.json");
+    std::fs::write(&tmp_path, json)?;
+    std::fs::rename(&tmp_path, &final_path)?;
+    Ok(cmd)
+}
+
+/// Inicia un hilo en segundo plano con `notify` para vigilar `bridge_dir`.
+/// Cada vez que EA FC 25 actualiza `career_state.json`, `match_result.json` o `command_ack.json`,
+/// emite un evento hacia React para actualizar la interfaz en tiempo real.
+pub fn start_watcher(app_handle: AppHandle, bridge_dir: PathBuf) {
+    std::thread::spawn(move || {
+        if std::fs::create_dir_all(&bridge_dir).is_err() {
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let Ok(mut watcher) = RecommendedWatcher::new(tx, Config::default()) else {
+            return;
+        };
+
+        if watcher
+            .watch(&bridge_dir, RecursiveMode::NonRecursive)
+            .is_err()
+        {
+            return;
+        }
+
+        for res in rx {
+            let Ok(event) = res else { continue };
+            match event.kind {
+                EventKind::Create(_) | EventKind::Modify(_) => {
+                    // Pequeña pausa para asegurar que Lua terminó de cerrar el archivo
+                    std::thread::sleep(Duration::from_millis(40));
+                    for path in event.paths {
+                        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        match fname {
+                            "career_state.json" => {
+                                if let Some(state) = read_career_state(&bridge_dir) {
+                                    let _ = app_handle.emit("bridge:career_state", state);
+                                }
+                            }
+                            "command_ack.json" => {
+                                if let Ok(raw) = std::fs::read_to_string(&path) {
+                                    if let Ok(ack) = serde_json::from_str::<CommandAckPayload>(&raw) {
+                                        let _ = app_handle.emit("bridge:command_ack", ack);
+                                    }
+                                }
+                            }
+                            "match_result.json" => {
+                                if let Ok(raw) = std::fs::read_to_string(&path) {
+                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                        let _ = app_handle.emit("bridge:match_result", val);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+}
