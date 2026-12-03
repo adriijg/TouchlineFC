@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "match_id": "tl-poc-001",
+  "created_at": "2026-12-03T15:35:00Z",
+  "mode": "kickoff",
+  "home": {
+    "touchline_team_id": 1,
+    "ea_team_id": 243,
+    "lineup": [
+      {
+        "touchline_player_id": 1,
+        "ea_player_id": 238794,
+        "name": "Vinicius Jr",
+        "jersey": 7,
+        "position": "LW",
+        "fitness": 75,
+        "attribute_set": {
+          "sprintspeed": 40,
+          "acceleration": 40,
+          "overallrating": 55,
+          "modifier": 0
+        }
+      },
+      {
+        "touchline_player_id": 2,
+        "ea_player_id": 231747,
+        "name": "Kylian Mbappe",
+        "jersey": 9,
+        "position": "ST",
+        "fitness": 75,
+        "attribute_set": {
+          "sprintspeed": 40,
+          "acceleration": 40,
+          "overallrating": 55,
+          "modifier": 0
+        }
+      },
+      {
+        "touchline_player_id": 3,
+        "ea_player_id": 252371,
+        "name": "Jude Bellingham",
+        "jersey": 5,
+        "position": "CAM",
+        "fitness": 75,
+        "attribute_set": {
+          "sprintspeed": 40,
+          "acceleration": 40,
+          "overallrating": 55,
+          "modifier": 0
+        }
+      }
+    ]
+  },
+  "away": {
+    "touchline_team_id": 2,
+    "ea_team_id": 241,
+    "lineup": []
+  },
+  "difficulty": {
+    "profile": "poc_inject_test",
+    "notes": "Prueba Fase 0: bajar sprintspeed y acceleration a 40, overallrating a 55 y modifier a 0 en jugadores clave del Real Madrid para verificar visibilidad en menú/partido."
+  }
+}

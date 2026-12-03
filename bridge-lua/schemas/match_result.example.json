@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "match_id": "tl-0001",
+  "source": "cm",
+  "home_goals": 2,
+  "away_goals": 1,
+  "events": [
+    {
+      "minute": 23,
+      "type": "goal",
+      "team": "home",
+      "ea_player_id": 238794,
+      "assist_ea_player_id": 252371
+    }
+  ],
+  "player_stats": [
+    {
+      "ea_player_id": 238794,
+      "team": "home",
+      "minutes": 90,
+      "goals": 1,
+      "assists": 0,
+      "rating": 8.2,
+      "yellow": 0,
+      "red": 0,
+      "injury": null
+    }
+  ],
+  "missing_fields": []
+}

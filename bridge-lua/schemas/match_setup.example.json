@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "match_id": "tl-0001",
+  "created_at": "2026-12-03T15:30:00Z",
+  "mode": "kickoff",
+  "home": {
+    "touchline_team_id": 1,
+    "ea_team_id": 243,
+    "lineup": [
+      {
+        "touchline_player_id": 10,
+        "ea_player_id": 238794,
+        "jersey": 7,
+        "position": "LW",
+        "fitness": 80,
+        "attribute_mods": {
+          "sprintspeed": -5
+        }
+      }
+    ]
+  },
+  "away": {
+    "touchline_team_id": 2,
+    "ea_team_id": 241,
+    "lineup": [
+      {
+        "touchline_player_id": 20,
+        "ea_player_id": 277643,
+        "jersey": 19,
+        "position": "RW",
+        "fitness": 85,
+        "attribute_mods": {
+          "reactions": 4,
+          "composure": 3
+        }
+      }
+    ]
+  },
+  "difficulty": {
+    "profile": "elite_away",
+    "notes": "Modificadores de concentración/reacción al rival de élite fuera de casa"
+  }
+}

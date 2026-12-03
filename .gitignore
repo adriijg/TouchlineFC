@@ -1,0 +1,11 @@
+node_modules/
+dist/
+src-tauri/target/
+data-seed/*.csv
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.dmp
+.env
+.env.*
