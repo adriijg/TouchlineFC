@@ -4,6 +4,7 @@
   "description": "Permisos por defecto para la ventana principal de Touchline FC",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:default"
   ]
 }

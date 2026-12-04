@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Permisos por defecto para la ventana principal de Touchline FC","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Permisos por defecto para la ventana principal de Touchline FC","local":true,"windows":["main"],"permissions":["core:default","dialog:default"]}}

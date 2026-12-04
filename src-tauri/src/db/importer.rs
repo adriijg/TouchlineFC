@@ -121,8 +121,12 @@ pub fn import_seed_csvs(
         }
     }
 
-    // 2. Cargar vínculo equipo -> liga (ea_team_id -> ea_league_id)
+    // 2. Cargar vínculo equipo -> liga (ea_team_id -> ea_league_id), separando selecciones/especiales
+    const IGNORED_LEAGUES: [i64; 3] = [78, 2136, 383];
+    const FREE_AGENT_TEAMS: [i64; 2] = [111592, 131368];
     let mut team_to_ea_league: HashMap<i64, i64> = HashMap::new();
+    let mut non_club_teams: std::collections::HashSet<i64> =
+        FREE_AGENT_TEAMS.into_iter().collect();
     let ltl_csv = seed_dir.join("leagueteamlinks.csv");
     if ltl_csv.exists() {
         let mut rdr = csv::Reader::from_path(&ltl_csv)?;
@@ -133,13 +137,16 @@ pub fn import_seed_csvs(
                 get_i64(&rec, &idx, "teamid"),
                 get_i64(&rec, &idx, "leagueid"),
             ) {
-                team_to_ea_league.insert(tid, lid);
+                if IGNORED_LEAGUES.contains(&lid) {
+                    non_club_teams.insert(tid);
+                } else {
+                    team_to_ea_league.insert(tid, lid);
+                }
             }
         }
     }
 
-    // 3. Cargar vínculo jugador -> equipo + dorsal (ea_player_id -> (ea_team_id, jersey))
-    // Priorizamos ligas de clubes frente a selecciones nacionales (equipos presentes en leagueteamlinks).
+    // 3. Cargar vínculo jugador -> club real + dorsal (ignorando selecciones y agentes libres)
     let mut player_to_ea_team: HashMap<i64, (i64, Option<i64>)> = HashMap::new();
     let tpl_csv = seed_dir.join("teamplayerlinks.csv");
     if tpl_csv.exists() {
@@ -151,16 +158,11 @@ pub fn import_seed_csvs(
                 get_i64(&rec, &idx, "playerid"),
                 get_i64(&rec, &idx, "teamid"),
             ) {
+                if non_club_teams.contains(&tid) || !team_to_ea_league.contains_key(&tid) {
+                    continue;
+                }
                 let jersey = get_i64(&rec, &idx, "jerseynumber");
-                let is_club = team_to_ea_league.contains_key(&tid);
-                player_to_ea_team
-                    .entry(pid)
-                    .and_modify(|existing| {
-                        if is_club && !team_to_ea_league.contains_key(&existing.0) {
-                            *existing = (tid, jersey);
-                        }
-                    })
-                    .or_insert((tid, jersey));
+                player_to_ea_team.entry(pid).or_insert((tid, jersey));
             }
         }
     }
@@ -189,8 +191,8 @@ pub fn import_seed_csvs(
         let mut rdr = csv::Reader::from_path(&leagues_csv)?;
         let idx = header_index(rdr.headers()?);
         let mut stmt = tx.prepare(
-            "INSERT INTO leagues (ea_league_id, name, country, tier, reputation)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO leagues (ea_league_id, name, country, tier, reputation, gender)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for rec in rdr.records() {
             let rec = rec?;
@@ -205,8 +207,9 @@ pub fn import_seed_csvs(
                 .cloned()
                 .unwrap_or_default();
             let tier = get_i64(&rec, &idx, "level").unwrap_or(1).max(1);
+            let gender = get_i64(&rec, &idx, "iswomencompetition").unwrap_or(0);
 
-            stmt.execute(params![ea_lid, name, country, tier, 60])?;
+            stmt.execute(params![ea_lid, name, country, tier, 60, gender])?;
             ea_league_to_internal.insert(ea_lid, tx.last_insert_rowid());
             leagues_imported += 1;
         }
@@ -219,8 +222,8 @@ pub fn import_seed_csvs(
         let mut rdr = csv::Reader::from_path(&teams_csv)?;
         let idx = header_index(rdr.headers()?);
         let mut stmt = tx.prepare(
-            "INSERT INTO teams (ea_team_id, league_id, name, budget, wage_budget, reputation, ovr)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO teams (ea_team_id, league_id, name, budget, wage_budget, reputation, ovr, gender)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for rec in rdr.records() {
             let rec = rec?;
@@ -237,6 +240,7 @@ pub fn import_seed_csvs(
             let ovr = get_i64(&rec, &idx, "overallrating").unwrap_or(70);
             let worth = get_i64(&rec, &idx, "clubworth").unwrap_or(10_000) * 1_000;
             let rep = get_i64(&rec, &idx, "internationalprestige").unwrap_or(5) * 10;
+            let gender = get_i64(&rec, &idx, "gender").unwrap_or(0);
 
             stmt.execute(params![
                 ea_tid,
@@ -245,7 +249,8 @@ pub fn import_seed_csvs(
                 worth / 5,
                 worth / 40,
                 rep,
-                ovr
+                ovr,
+                gender
             ])?;
             ea_team_to_internal.insert(ea_tid, tx.last_insert_rowid());
             teams_imported += 1;
@@ -253,6 +258,43 @@ pub fn import_seed_csvs(
     }
 
     // 4c. Importar jugadores
+    const ATTR_COLS: [&str; 34] = [
+        "crossing",
+        "finishing",
+        "headingaccuracy",
+        "shortpassing",
+        "volleys",
+        "defensiveawareness",
+        "standingtackle",
+        "slidingtackle",
+        "dribbling",
+        "curve",
+        "freekickaccuracy",
+        "longpassing",
+        "ballcontrol",
+        "shotpower",
+        "jumping",
+        "stamina",
+        "strength",
+        "longshots",
+        "acceleration",
+        "sprintspeed",
+        "agility",
+        "reactions",
+        "balance",
+        "aggression",
+        "composure",
+        "interceptions",
+        "positioning",
+        "vision",
+        "penalties",
+        "gkdiving",
+        "gkhandling",
+        "gkkicking",
+        "gkpositioning",
+        "gkreflexes",
+    ];
+
     let mut players_imported = 0usize;
     {
         let mut rdr = csv::Reader::from_path(&players_csv)?;
@@ -260,9 +302,10 @@ pub fn import_seed_csvs(
         let mut stmt = tx.prepare(
             "INSERT INTO players (
                 ea_player_id, team_id, first_name, last_name, full_name,
-                birth_date, nationality, position_id, position, jersey_number,
-                ovr, pot, pace, contract_until, is_retired
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                birth_date, nationality_id, nationality, position_id, position, secondary_positions,
+                jersey_number, ovr, pot, pace, skill_moves, weak_foot, preferred_foot,
+                height, weight, gender, attributes_json, contract_until, is_retired
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         )?;
         for rec in rdr.records() {
             let rec = rec?;
@@ -285,17 +328,47 @@ pub fn import_seed_csvs(
             let birth_date = get_i64(&rec, &idx, "birthdate")
                 .map(ea_days_to_iso)
                 .unwrap_or_default();
-            let nationality = get_i64(&rec, &idx, "nationality")
+            let nat_id = get_i64(&rec, &idx, "nationality");
+            let nationality = nat_id
                 .and_then(|nid| nations_map.get(&nid))
                 .cloned()
                 .unwrap_or_default();
             let pos_id = get_i64(&rec, &idx, "preferredposition1").unwrap_or(0);
             let pos_label = position_code_to_label(pos_id);
+            let mut sec_labels: Vec<&'static str> = Vec::new();
+            for col in ["preferredposition2", "preferredposition3", "preferredposition4"] {
+                if let Some(sp) = get_i64(&rec, &idx, col).filter(|&v| v >= 0) {
+                    let lbl = position_code_to_label(sp);
+                    if lbl != pos_label && !sec_labels.contains(&lbl) {
+                        sec_labels.push(lbl);
+                    }
+                }
+            }
+            let secondary_positions = sec_labels.join(",");
+
             let ovr = get_i64(&rec, &idx, "overallrating").unwrap_or(50);
             let pot = get_i64(&rec, &idx, "potential").unwrap_or(ovr);
             let sprint = get_i64(&rec, &idx, "sprintspeed").unwrap_or(50);
             let accel = get_i64(&rec, &idx, "acceleration").unwrap_or(50);
             let pace = (sprint + accel) / 2;
+            // En EA CSV, skillmoves va de 0..4 (0 = 1 estrella, 4 = 5 estrellas)
+            let skill_moves = (get_i64(&rec, &idx, "skillmoves").unwrap_or(0) + 1).clamp(1, 5);
+            let weak_foot = get_i64(&rec, &idx, "weakfootabilitytypecode")
+                .unwrap_or(3)
+                .clamp(1, 5);
+            let preferred_foot = get_i64(&rec, &idx, "preferredfoot").unwrap_or(1);
+            let height = get_i64(&rec, &idx, "height").unwrap_or(175);
+            let weight = get_i64(&rec, &idx, "weight").unwrap_or(70);
+            let gender = get_i64(&rec, &idx, "gender").unwrap_or(0);
+
+            let mut attrs_map = serde_json::Map::new();
+            for col in ATTR_COLS {
+                if let Some(val) = get_i64(&rec, &idx, col) {
+                    attrs_map.insert(col.to_string(), serde_json::Value::from(val));
+                }
+            }
+            let attributes_json = serde_json::Value::Object(attrs_map).to_string();
+
             let contract_until = get_i64(&rec, &idx, "contractvaliduntil").unwrap_or(2026);
             let is_retired = get_i64(&rec, &idx, "isretiring").unwrap_or(0);
 
@@ -306,13 +379,22 @@ pub fn import_seed_csvs(
                 last_name,
                 display_name,
                 birth_date,
+                nat_id,
                 nationality,
                 pos_id,
                 pos_label,
+                secondary_positions,
                 jersey,
                 ovr,
                 pot,
                 pace,
+                skill_moves,
+                weak_foot,
+                preferred_foot,
+                height,
+                weight,
+                gender,
+                attributes_json,
                 contract_until,
                 is_retired
             ])?;
@@ -396,7 +478,28 @@ mod tests {
             queries::PlayerFilter {
                 search: Some("Vini".to_string()),
                 team_id: None,
+                only_free_agents: None,
                 league_id: None,
+                gender: Some(0),
+                positions: Some(vec!["EI".to_string()]),
+                nationality: None,
+                min_ovr: None,
+                max_ovr: None,
+                min_pot: None,
+                max_pot: None,
+                min_age: None,
+                max_age: None,
+                min_skill_moves: None,
+                min_weak_foot: None,
+                preferred_foot: None,
+                min_height: None,
+                max_height: None,
+                min_weight: None,
+                max_weight: None,
+                max_contract_until: None,
+                attr_filters: None,
+                sort_by: None,
+                reference_year: Some(2025),
                 limit: Some(10),
             },
         )

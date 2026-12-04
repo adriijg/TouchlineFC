@@ -23,6 +23,14 @@ pub struct LiveSquadPlayer {
     pub pot: Option<i64>,
     pub position_id: Option<i64>,
     pub jersey: Option<i64>,
+    pub contract_until: Option<i64>,
+    pub wage: Option<i64>,
+    pub release_clause: Option<i64>,
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub transfer_listed: bool,
+    #[serde(default)]
+    pub loan_listed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
