@@ -2,7 +2,7 @@
 
 **Touchline FC** es una aplicación de escritorio portátil (Tauri v2 + Rust + React + SQLite) diseñada para transformar el **Modo Carrera de EA FC 25** en un simulador de fútbol más denso, realista y personalizable.
 
-> **Estado del proyecto:** `v0.1.0-alpha` — Fase 0 (validación técnica del puente Lua con EA FC 25) completada. Iniciando **Fase 1** (aplicación Tauri + SQLite + importador).
+> **Estado del proyecto:** `v0.3.0-alpha` — Aplicación de escritorio **Tauri v2 + SQLite + Bridge Lua** operativa con HUB completo de club, plantilla, mercado avanzado tipo SoFIFA y motor de negociación de fichajes en 2 fases conectado en vivo con EA FC 25.
 
 ---
 
@@ -33,6 +33,16 @@
 
 ---
 
+## Ejecución en desarrollo
+```powershell
+npm install
+npm run tauri dev
+```
+Para compilar únicamente el frontend:
+```powershell
+npm run build
+```
+
 ## Estructura del repositorio
 ```text
 TouchlineFC/
@@ -43,6 +53,8 @@ TouchlineFC/
 ├── data-seed/                # Directorio para CSVs locales (ignorado en git)
 ├── docs/
 │   └── ARQUITECTURA.md       # Diseño técnico y hoja de ruta
+├── src/                      # Frontend React + TypeScript (HUB, filtros, modales)
+├── src-tauri/                # Backend Rust (Tauri v2, SQLite WAL, Bridge IPC, motor de fichajes)
 ├── tools/                    # Utilidades PowerShell de despliegue y diagnóstico
 ├── CHANGELOG.md
 └── README.md
