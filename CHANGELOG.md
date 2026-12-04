@@ -4,6 +4,19 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 
+## [0.4.0-alpha] - 2026-12-04
+### Añadido
+- **Plantilla en Vivo ampliada (`src/App.tsx`, `bridge-lua/touchline_bridge.lua`, `src-tauri/src/bridge/mod.rs`):**
+  - Estadísticas de temporada en vivo (`PJ`, `MIN`, `G`, `A`, `xG`, `Nota`, `TA/TR`) y salario semanal por jugador.
+  - Menú contextual completo en Plantilla con posicionamiento inteligente (hacia abajo por defecto y hacia arriba si no cabe en el viewport): **Ver ficha**, **Cambiar dorsal**, **Transferible**, **Cedible**, **Renovar** (negociación interactiva con el representante, salario, años, prima y cláusula), **Capturar cara 3D**, **Bajar al B** (envío al equipo filial `112264`) y **Liberar jugador**.
+  - Página dedicada de **Ficha del Jugador** (sustituyendo al modal emergente) con cabecera espaciosa en bloques (dorsal, edad, altura, pie hábil, estrellas amarillas 1–5 para filigranas y pierna mala, valor, salario y contrato), estadísticas en vivo, desglose por competición (`Liga`, `Champions`, etc. vía `GetCompetitionNameByObjID`), estado y moral del jugador con caras expresivas (`Muy feliz`, `Contento`, `Neutral`, `Descontento`), botones de acción rápida y los 34 atributos.
+  - Ordenación por **formación** (`4-3-3`, `4-4-2`, `4-2-3-1`, `4-5-1`, `3-5-2`, `5-3-2`, `3-4-3`, `4-1-4-1`) y **reordenación por intercambio directo al arrastrar** (*drag & drop* con ratón compatible con WebView2) en **Plantilla** con etiquetas de `1·POR`..`11·DC`, `SUP` (9 suplentes), `1º EQ` y `RES`.
+  - Gestión de dorsales con **Regla 1–25** (porteros en `1`, `13`, `25`; jugadores de campo nunca `1` ni `13`) desde el menú contextual (**Cambiar dorsal**) y el botón **Dorsales 1–25**, sincronizados con `teamplayerlinks` en EA FC 25.
+- **Dorsal en el círculo de avatar (`src/App.tsx`):** sustituido el círculo de iniciales por el número de dorsal del jugador en todas las secciones (`Plantilla`, `HUB de Fichajes` y `Ficha del Jugador`) cuando no hay render 3D.
+
+### Mejorado
+- **Precios y sueldos calibrados a la escala real de EA FC 25 (`src-tauri/src/db/queries.rs`, `src/App.tsx`):** ajustadas las fórmulas de valoración (`estimate_market_value`) y salario semanal (`estimate_weekly_wage`) para reflejar cifras realistas (ej. OVR 85 ≈ 55–65 M€ y ~210 k€/sem), priorizando además `players.market_value` y `players.wage` guardados en SQLite cuando están disponibles.
+
 ## [0.3.0-alpha] - 2026-12-04
 ### Añadido
 - **UI HUB completo (`src/App.tsx`, `src/App.css`, `src/utils/media.ts`):** selector de carreras con creación, apertura y borrado con confirmación (botón papelera), barra lateral colapsable con modo `Masculino / Femenino`, vistas `Mi Club`, `Plantilla`, `HUB de Fichajes`, `Ligas y Equipos` y `Reglas y Assets`.

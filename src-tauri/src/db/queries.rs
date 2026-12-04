@@ -218,25 +218,25 @@ fn estimate_market_value(ovr: i64, pot: i64, age: Option<i64>, is_free: bool) ->
     if is_free || ovr < 45 {
         return 0;
     }
-    let eff = (ovr as f64) + ((pot - ovr).max(0) as f64) * 0.35;
-    let base = 220_000.0 * 1.182_f64.powf(eff - 55.0);
+    let eff = (ovr as f64) + ((pot - ovr).max(0) as f64) * 0.30;
+    let base = 260_000.0 * 1.195_f64.powf(eff - 55.0);
     let age_factor = match age.unwrap_or(25) {
-        a if a <= 21 => 1.25,
-        a if a <= 25 => 1.1,
+        a if a <= 21 => 1.2,
+        a if a <= 25 => 1.05,
         a if a <= 28 => 0.95,
-        a if a <= 31 => 0.7,
-        _ => 0.4,
+        a if a <= 31 => 0.68,
+        _ => 0.38,
     };
     let val = ((base * age_factor) / 50_000.0).round() as i64 * 50_000;
-    val.clamp(50_000, 250_000_000)
+    val.clamp(50_000, 350_000_000)
 }
 
 fn estimate_weekly_wage(ovr: i64, is_free: bool) -> i64 {
     if is_free || ovr < 45 {
         return 0;
     }
-    let w = (500.0 * 1.16_f64.powf((ovr - 55) as f64) / 500.0).round() as i64 * 500;
-    w.clamp(500, 600_000)
+    let w = (1_200.0 * 1.188_f64.powf((ovr - 55) as f64) / 500.0).round() as i64 * 500;
+    w.clamp(500, 900_000)
 }
 
 fn calc_age_from_iso(birth_date: &str, ref_year: i64) -> Option<i64> {
@@ -307,7 +307,8 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
                 END AS team_name,
                 p.position, p.secondary_positions, p.nationality_id, p.nationality, p.birth_date, p.ovr, p.pot,
                 p.skill_moves, p.weak_foot, p.preferred_foot, p.height, p.weight,
-                p.jersey_number, p.contract_until, p.attributes_json
+                p.jersey_number, p.contract_until, p.attributes_json,
+                p.market_value, p.wage
          FROM players p
          LEFT JOIN teams t ON t.id = p.team_id
          LEFT JOIN leagues l ON l.id = t.league_id
@@ -457,8 +458,18 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
         let ovr: i64 = r.get(10)?;
         let pot: i64 = r.get(11)?;
         let age = calc_age_from_iso(&birth_date, ref_year);
-        let market_value_est = estimate_market_value(ovr, pot, age, is_free);
-        let wage_est = estimate_weekly_wage(ovr, is_free);
+        let stored_value: i64 = r.get(20)?;
+        let stored_wage: i64 = r.get(21)?;
+        let market_value_est = if !is_free && stored_value > 0 {
+            stored_value
+        } else {
+            estimate_market_value(ovr, pot, age, is_free)
+        };
+        let wage_est = if !is_free && stored_wage > 0 {
+            stored_wage
+        } else {
+            estimate_weekly_wage(ovr, is_free)
+        };
         Ok(PlayerRow {
             id: r.get(0)?,
             ea_player_id: r.get(1)?,
@@ -487,6 +498,81 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
     })?;
 
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn get_player_by_ea_id(
+    conn: &Connection,
+    ea_player_id: i64,
+    ref_year: i64,
+) -> Result<Option<PlayerRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.ea_player_id,
+                CASE
+                    WHEN t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383) OR t.league_id IS NULL THEN NULL
+                    ELSE t.ea_team_id
+                END AS club_ea_team_id,
+                p.full_name,
+                CASE
+                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383) THEN 'Agente Libre'
+                    ELSE t.name
+                END AS team_name,
+                p.position, p.secondary_positions, p.nationality_id, p.nationality, p.birth_date,
+                p.ovr, p.pot, p.skill_moves, p.weak_foot, p.preferred_foot, p.height, p.weight,
+                p.jersey_number, p.contract_until, p.attributes_json,
+                p.market_value, p.wage
+         FROM players p
+         LEFT JOIN teams t ON t.id = p.team_id
+         LEFT JOIN leagues l ON l.id = t.league_id
+         WHERE p.ea_player_id = ?1
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query_map([ea_player_id], |r| {
+        let club_ea_team_id: Option<i64> = r.get(2)?;
+        let team_name: String = r.get(4)?;
+        let is_free = club_ea_team_id.is_none();
+        let birth_date: String = r.get(9)?;
+        let ovr: i64 = r.get(10)?;
+        let pot: i64 = r.get(11)?;
+        let age = calc_age_from_iso(&birth_date, ref_year);
+        let stored_value: i64 = r.get(20)?;
+        let stored_wage: i64 = r.get(21)?;
+        let market_value_est = if !is_free && stored_value > 0 {
+            stored_value
+        } else {
+            estimate_market_value(ovr, pot, age, is_free)
+        };
+        let wage_est = if !is_free && stored_wage > 0 {
+            stored_wage
+        } else {
+            estimate_weekly_wage(ovr, is_free)
+        };
+        Ok(PlayerRow {
+            id: r.get(0)?,
+            ea_player_id: r.get(1)?,
+            ea_team_id: club_ea_team_id,
+            full_name: r.get(3)?,
+            team_name,
+            position: r.get(5)?,
+            secondary_positions: r.get(6)?,
+            nationality_id: r.get(7)?,
+            nationality: r.get(8)?,
+            birth_date,
+            age,
+            ovr,
+            pot,
+            skill_moves: r.get(12)?,
+            weak_foot: r.get(13)?,
+            preferred_foot: r.get(14)?,
+            height: r.get(15)?,
+            weight: r.get(16)?,
+            market_value_est,
+            wage_est,
+            jersey_number: r.get(17)?,
+            contract_until: r.get(18)?,
+            attributes_json: r.get(19)?,
+        })
+    })?;
+    Ok(rows.next().transpose()?)
 }
 
 pub fn get_career_rules(conn: &Connection) -> Result<CareerRules, AppError> {

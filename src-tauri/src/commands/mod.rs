@@ -699,6 +699,39 @@ pub fn record_transfer_in_db(
 }
 
 #[tauri::command]
+pub fn get_player_by_ea_id(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    ref_year: Option<i64>,
+) -> Result<Option<queries::PlayerRow>, AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    queries::get_player_by_ea_id(conn, ea_player_id, ref_year.unwrap_or(2025))
+}
+
+#[tauri::command]
+pub fn record_renewal_in_db(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    wage: i64,
+    contract_until: i64,
+) -> Result<(), AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE players SET wage = ?1, contract_until = ?2 WHERE ea_player_id = ?3",
+        rusqlite::params![wage, contract_until, ea_player_id],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
 pub fn launch_live_editor(le_install_dir: Option<String>) -> Result<String, AppError> {
     let base_dir = user_touchline_dir();
     let le_dir = match le_install_dir

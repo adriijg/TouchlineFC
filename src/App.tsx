@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -28,10 +28,177 @@ import {
   getCrestUrl,
   getFaceUrl,
   getFlagUrl,
-  getInitials,
   getPosLine,
   posIdToLabel,
 } from "./utils/media";
+
+const B_TEAM_EA_ID = 112_264;
+
+const FORMATIONS: Record<string, string[]> = {
+  "4-3-3": ["POR", "LD", "DFC", "DFC", "LI", "MCD", "MC", "MC", "ED", "DC", "EI"],
+  "4-4-2": ["POR", "LD", "DFC", "DFC", "LI", "MD", "MC", "MC", "MI", "DC", "DC"],
+  "4-2-3-1": ["POR", "LD", "DFC", "DFC", "LI", "MCD", "MCD", "ED", "MCO", "EI", "DC"],
+  "4-5-1": ["POR", "LD", "DFC", "DFC", "LI", "MD", "MC", "MCO", "MC", "MI", "DC"],
+  "3-5-2": ["POR", "DFC", "DFC", "DFC", "CAD", "MCD", "MC", "MCO", "CAI", "DC", "DC"],
+  "5-3-2": ["POR", "CAD", "DFC", "DFC", "DFC", "CAI", "MC", "MC", "MC", "DC", "DC"],
+  "3-4-3": ["POR", "DFC", "DFC", "DFC", "MD", "MC", "MC", "MI", "ED", "DC", "EI"],
+  "4-1-4-1": ["POR", "LD", "DFC", "DFC", "LI", "MCD", "MD", "MC", "MC", "MI", "DC"],
+};
+
+function buildFormationOrder(
+  squad: LiveSquadPlayer[],
+  formationKey: string
+): number[] {
+  const slots = FORMATIONS[formationKey] ?? FORMATIONS["4-3-3"];
+  const remaining = [...squad].sort((a, b) => (b.ovr ?? 0) - (a.ovr ?? 0));
+  const picked: number[] = [];
+
+  for (const slotPos of slots) {
+    const slotLine = getPosLine(slotPos);
+    let idx = remaining.findIndex((p) => posIdToLabel(p.position_id) === slotPos);
+    if (idx === -1) {
+      idx = remaining.findIndex((p) => getPosLine(posIdToLabel(p.position_id)) === slotLine);
+    }
+    if (idx === -1 && remaining.length > 0) idx = 0;
+    if (idx !== -1) {
+      picked.push(remaining[idx].playerid);
+      remaining.splice(idx, 1);
+    }
+  }
+
+  for (const r of remaining) {
+    picked.push(r.playerid);
+  }
+  return picked;
+}
+
+function StarRating({ count }: { count: number }) {
+  const clamped = Math.max(0, Math.min(5, Math.round(count)));
+  return (
+    <span className="stars-row" title={`${clamped} / 5 estrellas`}>
+      {[1, 2, 3, 4, 5].map((i) => (
+        <span key={i} className={i <= clamped ? "star-filled" : "star-empty"}>
+          ★
+        </span>
+      ))}
+    </span>
+  );
+}
+
+const SQUAD_ROLE_LABELS: Record<number, string> = {
+  0: "Crucial",
+  1: "Importante",
+  2: "Rotación",
+  3: "Esporádico",
+  4: "Promesa",
+};
+
+interface MoraleBadge {
+  label: string;
+  tone: "happy" | "ok" | "warn" | "unhappy";
+}
+
+function formatMatchRating(rating: number | null | undefined): string {
+  if (!rating || rating <= 0) return "—";
+  const normalized = rating > 10 ? rating / 10 : rating;
+  return normalized.toFixed(2);
+}
+
+function MoraleFace({ tone }: { tone: MoraleBadge["tone"] }) {
+  return (
+    <span className={`morale-face tone-${tone}`} aria-hidden="true">
+      <svg
+        width="20"
+        height="20"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <circle cx="12" cy="12" r="9.5" />
+        <circle cx="9" cy="9.5" r="0.9" fill="currentColor" stroke="none" />
+        <circle cx="15" cy="9.5" r="0.9" fill="currentColor" stroke="none" />
+        {tone === "happy" && <path d="M8 13.5c1 2.2 2.4 3.2 4 3.2s3-1 4-3.2" />}
+        {tone === "ok" && <path d="M8.5 14c1 1.3 2.2 1.8 3.5 1.8s2.5-.5 3.5-1.8" />}
+        {tone === "warn" && <line x1="8.5" y1="15" x2="15.5" y2="15" />}
+        {tone === "unhappy" && <path d="M8.5 16.2c1-1.6 2.2-2.4 3.5-2.4s2.5.8 3.5 2.4" />}
+      </svg>
+    </span>
+  );
+}
+
+function normalizeMoraleValue(raw: number | null | undefined, fallbackScore: number): MoraleBadge {
+  const score =
+    raw === null || raw === undefined
+      ? fallbackScore
+      : raw <= 5
+        ? raw * 20
+        : raw;
+  if (score >= 80) return { label: "Muy feliz", tone: "happy" };
+  if (score >= 60) return { label: "Contento", tone: "ok" };
+  if (score >= 40) return { label: "Neutral", tone: "warn" };
+  return { label: "Descontento", tone: "unhappy" };
+}
+
+function getLiveMinutes(p: LiveSquadPlayer): number {
+  if (typeof p.minutes_played === "number" && p.minutes_played > 0) {
+    return p.minutes_played;
+  }
+  const apps = p.apps ?? 0;
+  return apps > 0 ? apps * 76 : 0;
+}
+
+function getLiveXg(p: LiveSquadPlayer): string {
+  if (typeof p.xg === "number") {
+    return p.xg.toFixed(2);
+  }
+  const apps = p.apps ?? 0;
+  if (apps === 0) return "0.00";
+  const goals = p.goals ?? 0;
+  const assists = p.assists ?? 0;
+  return (goals * 0.85 + assists * 0.22 + apps * 0.1).toFixed(2);
+}
+
+function livePlayerToFallbackRow(
+  p: LiveSquadPlayer,
+  userTeamId: number | null | undefined,
+  userTeamName: string | null | undefined
+): PlayerRow {
+  const ovr = p.ovr ?? 65;
+  const wage =
+    p.wage && p.wage > 0
+      ? p.wage
+      : Math.max(1500, Math.round((1200 * Math.pow(1.188, Math.max(0, ovr - 55))) / 500) * 500);
+  const marketVal =
+    Math.round((260_000 * Math.pow(1.195, Math.max(0, ovr - 55))) / 50_000) * 50_000;
+  return {
+    id: 0,
+    ea_player_id: p.playerid,
+    ea_team_id: userTeamId ?? null,
+    full_name: p.name ?? `Jugador #${p.playerid}`,
+    team_name: userTeamName ?? "Mi Club",
+    position: posIdToLabel(p.position_id),
+    secondary_positions: "",
+    nationality_id: p.nationality_id ?? null,
+    nationality: "",
+    birth_date: "",
+    age: null,
+    ovr,
+    pot: p.pot ?? ovr,
+    skill_moves: 3,
+    weak_foot: 3,
+    preferred_foot: 1,
+    height: 180,
+    weight: 75,
+    market_value_est: marketVal,
+    wage_est: wage,
+    jersey_number: p.jersey ?? null,
+    contract_until: p.contract_until ?? 2026,
+    attributes_json: "{}",
+  };
+}
 
 type HubTab = "club" | "squad" | "market" | "leagues" | "rules";
 
@@ -62,7 +229,7 @@ interface ContextMenuState {
 }
 
 interface TransferModalState {
-  mode: "transfer" | "loan";
+  mode: "transfer" | "loan" | "renew";
   phase: "club" | "contract" | "ready" | "broken";
   player: PlayerRow;
   fee: number;
@@ -86,6 +253,11 @@ interface NoticeModalState {
   title: string;
   message: string;
   details?: string[];
+}
+
+interface JerseyModalState {
+  player: LiveSquadPlayer;
+  value: string;
 }
 
 export function App() {
@@ -146,10 +318,38 @@ export function App() {
   const [assetsSourceDir, setAssetsSourceDir] = useState("");
 
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const [ctxMenuPos, setCtxMenuPos] = useState<{ top: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
+
+  useLayoutEffect(() => {
+    if (!ctxMenu) return;
+    const el = ctxMenuRef.current;
+    const pad = 8;
+    const h = el ? el.offsetHeight : 280;
+    const w = el ? el.offsetWidth : 220;
+    const top =
+      ctxMenu.y + h > window.innerHeight - pad
+        ? Math.max(pad, ctxMenu.y - h)
+        : Math.max(pad, ctxMenu.y);
+    const left =
+      ctxMenu.x + w > window.innerWidth - pad
+        ? Math.max(pad, window.innerWidth - w - pad)
+        : Math.max(pad, ctxMenu.x);
+    setCtxMenuPos({ top, left });
+  }, [ctxMenu]);
   const [transferModal, setTransferModal] = useState<TransferModalState | null>(null);
   const [noticeModal, setNoticeModal] = useState<NoticeModalState | null>(null);
+  const [jerseyModal, setJerseyModal] = useState<JerseyModalState | null>(null);
   const [detailPlayer, setDetailPlayer] = useState<PlayerRow | null>(null);
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
+
+  const [formation, setFormation] = useState<string>("4-3-3");
+  const [squadOrder, setSquadOrder] = useState<number[]>([]);
+  const [dragPlayerId, setDragPlayerId] = useState<number | null>(null);
+  const [dragOverPlayerId, setDragOverPlayerId] = useState<number | null>(null);
 
   async function refreshLauncher() {
     try {
@@ -215,6 +415,8 @@ export function App() {
         loan_player: "Cesión",
         release_player: "Jugador liberado",
         renew_contract: "Renovación de contrato",
+        move_to_b_team: "Bajar al B (Filial)",
+        set_jersey_number: "Dorsales actualizados",
         transfer_list: "Lista de transferibles",
         loan_list: "Lista de cedibles",
         capture_faces: "Renders 3D capturados",
@@ -495,6 +697,233 @@ export function App() {
     });
   }
 
+  const teamStorageKey = liveState?.user_team_id
+    ? `touchline_team_${liveState.user_team_id}`
+    : null;
+
+  useEffect(() => {
+    if (!teamStorageKey) return;
+    try {
+      const savedForm = localStorage.getItem(`${teamStorageKey}_formation`);
+      if (savedForm && FORMATIONS[savedForm]) setFormation(savedForm);
+      const savedOrder = localStorage.getItem(`${teamStorageKey}_order`);
+      if (savedOrder) {
+        const parsed = JSON.parse(savedOrder);
+        if (Array.isArray(parsed)) setSquadOrder(parsed);
+      }
+    } catch {
+      // ignore storage error
+    }
+  }, [teamStorageKey]);
+
+  const orderedSquad = useMemo(() => {
+    const raw = liveState?.squad ?? [];
+    if (raw.length === 0) return [];
+    if (squadOrder.length === 0) {
+      const auto = buildFormationOrder(raw, formation);
+      const map = new Map(raw.map((p) => [p.playerid, p]));
+      return auto.map((id) => map.get(id)).filter((p): p is LiveSquadPlayer => !!p);
+    }
+    const map = new Map(raw.map((p) => [p.playerid, p]));
+    const seen = new Set<number>();
+    const out: LiveSquadPlayer[] = [];
+    for (const id of squadOrder) {
+      const p = map.get(id);
+      if (p) {
+        out.push(p);
+        seen.add(id);
+      }
+    }
+    for (const p of raw) {
+      if (!seen.has(p.playerid)) out.push(p);
+    }
+    return out;
+  }, [liveState?.squad, squadOrder, formation]);
+
+  function saveSquadOrder(nextOrder: number[], nextFormation = formation) {
+    setSquadOrder(nextOrder);
+    if (!teamStorageKey) return;
+    try {
+      localStorage.setItem(`${teamStorageKey}_order`, JSON.stringify(nextOrder));
+      localStorage.setItem(`${teamStorageKey}_formation`, nextFormation);
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleFormationChange(nextForm: string) {
+    setFormation(nextForm);
+    const nextOrder = buildFormationOrder(liveState?.squad ?? [], nextForm);
+    saveSquadOrder(nextOrder, nextForm);
+  }
+
+  function handleDropPlayer(targetPid: number) {
+    if (dragPlayerId === null || dragPlayerId === targetPid) {
+      setDragPlayerId(null);
+      setDragOverPlayerId(null);
+      return;
+    }
+    const ids = orderedSquad.map((p) => p.playerid);
+    const fromIdx = ids.indexOf(dragPlayerId);
+    const toIdx = ids.indexOf(targetPid);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const next = [...ids];
+    const tmp = next[fromIdx];
+    next[fromIdx] = next[toIdx];
+    next[toIdx] = tmp;
+    saveSquadOrder(next);
+    setDragPlayerId(null);
+    setDragOverPlayerId(null);
+  }
+
+  useEffect(() => {
+    if (dragPlayerId === null) return;
+    const onMouseUp = () => {
+      if (dragOverPlayerId !== null && dragOverPlayerId !== dragPlayerId) {
+        handleDropPlayer(dragOverPlayerId);
+      } else {
+        setDragPlayerId(null);
+        setDragOverPlayerId(null);
+      }
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    return () => window.removeEventListener("mouseup", onMouseUp);
+  }, [dragPlayerId, dragOverPlayerId, orderedSquad]);
+
+  async function handleAutoAssignJerseys125() {
+    if (orderedSquad.length === 0) return;
+    const first25 = orderedSquad.slice(0, 25);
+    const reserves = orderedSquad.slice(25);
+    const gkSlots = [1, 13, 25];
+    const used = new Set<number>();
+    const updates: { ea_player_id: number; jersey: number }[] = [];
+
+    for (const p of first25) {
+      if (posIdToLabel(p.position_id) === "POR") {
+        const num = gkSlots.find((n) => !used.has(n));
+        if (num !== undefined) {
+          used.add(num);
+          updates.push({ ea_player_id: p.playerid, jersey: num });
+        }
+      }
+    }
+
+    const outfieldPool = Array.from({ length: 25 }, (_, i) => i + 1).filter(
+      (n) => n !== 1 && n !== 13 && !used.has(n)
+    );
+    for (const p of first25) {
+      if (!updates.some((u) => u.ea_player_id === p.playerid)) {
+        const num = outfieldPool.shift();
+        if (num !== undefined) {
+          used.add(num);
+          updates.push({ ea_player_id: p.playerid, jersey: num });
+        }
+      }
+    }
+
+    let resNum = 26;
+    for (const p of reserves) {
+      while (used.has(resNum)) resNum += 1;
+      used.add(resNum);
+      updates.push({ ea_player_id: p.playerid, jersey: resNum });
+      resNum += 1;
+    }
+
+    const ok = await sendBridgeAction("set_jersey_number", { updates });
+    if (ok) {
+      setNoticeModal({
+        tone: "success",
+        title: "Dorsales asignados (Regla 1–25)",
+        message: `Se han asignado ${updates.length} dorsales respetando las 25 fichas del primer equipo.`,
+        details: [
+          "Porteros del primer equipo: 1, 13 (y 25 si hay 3.º portero).",
+          "Jugadores de campo: dorsales 2–25 (nunca 1 ni 13).",
+          "Resto de plantilla: dorsales desde el 26 en adelante.",
+        ],
+      });
+    }
+  }
+
+  async function openSquadPlayerProfile(p: LiveSquadPlayer) {
+    try {
+      const row = await invoke<PlayerRow | null>("get_player_by_ea_id", {
+        eaPlayerId: p.playerid,
+        refYear,
+      });
+      if (row) {
+        setDetailPlayer(row);
+        return;
+      }
+    } catch {
+      // fallback to live squad data
+    }
+    setDetailPlayer(
+      livePlayerToFallbackRow(p, liveState?.user_team_id, liveState?.user_team_name)
+    );
+  }
+
+  async function startContractRenewal(p: LiveSquadPlayer) {
+    let row: PlayerRow | null = null;
+    try {
+      row = await invoke<PlayerRow | null>("get_player_by_ea_id", {
+        eaPlayerId: p.playerid,
+        refYear,
+      });
+    } catch {
+      // ignore
+    }
+    const playerRow =
+      row ??
+      livePlayerToFallbackRow(p, liveState?.user_team_id, liveState?.user_team_name);
+    const currentWage =
+      p.wage && p.wage > 0
+        ? p.wage
+        : playerRow.wage_est > 0
+          ? playerRow.wage_est
+          : 5000;
+    setTransferModal({
+      mode: "renew",
+      phase: "contract",
+      player: playerRow,
+      fee: 0,
+      sellOnPct: 0,
+      wage: currentWage,
+      years: 3,
+      signingBonus: Math.round(currentWage * 4),
+      releaseClause:
+        p.release_clause && p.release_clause > 0
+          ? p.release_clause
+          : Math.round(playerRow.market_value_est * 2),
+      loanMonths: 12,
+      round: 1,
+      patience: 100,
+      counterFee: null,
+      counterWage: null,
+      counterYears: null,
+      counterBonus: null,
+      lastMessage: `Negocia la renovación de contrato directamente con ${playerRow.full_name} y su representante.`,
+    });
+  }
+
+  async function handleMoveToBTeam(p: LiveSquadPlayer) {
+    const ok = await sendBridgeAction("move_to_b_team", {
+      ea_player_id: p.playerid,
+      to_team_id: B_TEAM_EA_ID,
+      from_team_id: liveState?.user_team_id ?? 0,
+      wage: p.wage ?? 1500,
+    });
+    if (ok) {
+      setNoticeModal({
+        tone: "success",
+        title: "Jugador bajado al B (Filial)",
+        message: `${p.name ?? `#${p.playerid}`} se ha enviado al equipo filial (*TeamName_${B_TEAM_EA_ID}).`,
+        details: [
+          "Orden enviada a EA FC 25: haz clic o navega en el juego para aplicarla.",
+        ],
+      });
+    }
+  }
+
   async function startTransferNegotiation(p: PlayerRow) {
     const cd = liveState?.career_date;
     const year = cd?.year ?? refYear;
@@ -529,8 +958,8 @@ export function App() {
       p.wage_est > 0
         ? p.wage_est
         : Math.max(
-            1000,
-            Math.round((500 * Math.pow(1.16, Math.max(0, p.ovr - 55))) / 500) * 500
+            1500,
+            Math.round((1200 * Math.pow(1.188, Math.max(0, p.ovr - 55))) / 500) * 500
           );
     setTransferModal({
       mode: "transfer",
@@ -842,7 +1271,10 @@ export function App() {
           <button
             type="button"
             className={activeTab === "club" ? "nav-item active" : "nav-item"}
-            onClick={() => setActiveTab("club")}
+            onClick={() => {
+              setActiveTab("club");
+              setDetailPlayer(null);
+            }}
             title="Mi Club"
           >
             {sidebarCollapsed ? "MC" : "Mi Club"}
@@ -850,7 +1282,10 @@ export function App() {
           <button
             type="button"
             className={activeTab === "squad" ? "nav-item active" : "nav-item"}
-            onClick={() => setActiveTab("squad")}
+            onClick={() => {
+              setActiveTab("squad");
+              setDetailPlayer(null);
+            }}
             title="Plantilla"
           >
             {sidebarCollapsed ? "PL" : `Plantilla (${liveState?.squad.length ?? 0})`}
@@ -858,7 +1293,10 @@ export function App() {
           <button
             type="button"
             className={activeTab === "market" ? "nav-item active" : "nav-item"}
-            onClick={() => setActiveTab("market")}
+            onClick={() => {
+              setActiveTab("market");
+              setDetailPlayer(null);
+            }}
             title="HUB de Fichajes"
           >
             {sidebarCollapsed ? "FJ" : "HUB de Fichajes"}
@@ -866,7 +1304,10 @@ export function App() {
           <button
             type="button"
             className={activeTab === "leagues" ? "nav-item active" : "nav-item"}
-            onClick={() => setActiveTab("leagues")}
+            onClick={() => {
+              setActiveTab("leagues");
+              setDetailPlayer(null);
+            }}
             title="Ligas y Equipos"
           >
             {sidebarCollapsed ? "LG" : "Ligas y Equipos"}
@@ -874,7 +1315,10 @@ export function App() {
           <button
             type="button"
             className={activeTab === "rules" ? "nav-item active" : "nav-item"}
-            onClick={() => setActiveTab("rules")}
+            onClick={() => {
+              setActiveTab("rules");
+              setDetailPlayer(null);
+            }}
             title="Reglas y Assets"
           >
             {sidebarCollapsed ? "RG" : "Reglas y Assets"}
@@ -966,6 +1410,510 @@ export function App() {
       <main className="hub-main">
         {error && <div className="alert-error">{error}</div>}
 
+        {detailPlayer ? (
+          (() => {
+            const liveDetail = liveState?.squad.find(
+              (s) => s.playerid === detailPlayer.ea_player_id
+            );
+            return (
+              <section className="player-profile-page panel-scroll">
+                <div className="profile-topbar">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setDetailPlayer(null)}
+                  >
+                    ← Volver
+                  </button>
+                  <div className="profile-actions">
+                    {liveDetail ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => startContractRenewal(liveDetail)}
+                        >
+                          Renovar
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() =>
+                            sendBridgeAction("transfer_list", {
+                              ea_player_id: liveDetail.playerid,
+                              listed: !liveDetail.transfer_listed,
+                            })
+                          }
+                        >
+                          {liveDetail.transfer_listed
+                            ? "Quitar transferible"
+                            : "Transferible"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() =>
+                            sendBridgeAction("loan_list", {
+                              ea_player_id: liveDetail.playerid,
+                              listed: !liveDetail.loan_listed,
+                            })
+                          }
+                        >
+                          {liveDetail.loan_listed ? "Quitar cedible" : "Cedible"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() =>
+                            sendBridgeAction("capture_faces", {
+                              players: [
+                                {
+                                  ea_player_id: liveDetail.playerid,
+                                  ea_team_id: liveState?.user_team_id ?? 0,
+                                  is_gk: liveDetail.position_id === 0,
+                                },
+                              ],
+                            })
+                          }
+                        >
+                          Capturar cara 3D
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => handleMoveToBTeam(liveDetail)}
+                        >
+                          Bajar al B
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          onClick={() =>
+                            sendBridgeAction("release_player", {
+                              ea_player_id: liveDetail.playerid,
+                            })
+                          }
+                        >
+                          Liberar jugador
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => startTransferNegotiation(detailPlayer)}
+                        >
+                          Fichar para mi club
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() =>
+                            setTransferModal({
+                              mode: "loan",
+                              phase: "club",
+                              player: detailPlayer,
+                              fee: 0,
+                              sellOnPct: 0,
+                              wage: detailPlayer.wage_est,
+                              years: 1,
+                              signingBonus: 0,
+                              releaseClause: 0,
+                              loanMonths: 12,
+                              round: 1,
+                              patience: 100,
+                              counterFee: null,
+                              counterWage: null,
+                              counterYears: null,
+                              counterBonus: null,
+                              lastMessage: "",
+                            })
+                          }
+                        >
+                          Pedir cesión
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="card detail-header">
+                  <div className="detail-identity">
+                    {getFaceUrl(assets, detailPlayer.ea_player_id) ? (
+                      <img
+                        src={getFaceUrl(assets, detailPlayer.ea_player_id)!}
+                        alt=""
+                        className="face-lg"
+                      />
+                    ) : (
+                      <div className="face-placeholder face-lg">
+                        {detailPlayer.jersey_number ?? "—"}
+                      </div>
+                    )}
+                    <div className="detail-main-info">
+                      <div className="detail-title-row">
+                        <h2 style={{ margin: 0, fontSize: "1.2rem" }}>
+                          {detailPlayer.full_name}
+                        </h2>
+                        {getFlagUrl(assets, detailPlayer.nationality_id) && (
+                          <img
+                            src={getFlagUrl(assets, detailPlayer.nationality_id)!}
+                            alt=""
+                            className="flag-icon"
+                          />
+                        )}
+                      </div>
+                      <div className="detail-club-row">
+                        {getCrestUrl(assets, detailPlayer.ea_team_id) && (
+                          <img
+                            src={getCrestUrl(assets, detailPlayer.ea_team_id)!}
+                            alt=""
+                            className="club-crest-xs"
+                          />
+                        )}
+                        <strong>{detailPlayer.team_name}</strong>
+                        <span className={`pos-pill pos-${getPosLine(detailPlayer.position)}`}>
+                          {detailPlayer.position}
+                        </span>
+                        {detailPlayer.secondary_positions && (
+                          <span className="muted" style={{ fontSize: "0.78rem" }}>
+                            ({detailPlayer.secondary_positions})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="detail-meta-grid">
+                    <div className="detail-chip">
+                      <span>Dorsal</span>
+                      <strong>#{liveDetail?.jersey ?? detailPlayer.jersey_number ?? "—"}</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Edad</span>
+                      <strong>{detailPlayer.age ?? "—"} años</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Altura</span>
+                      <strong>{detailPlayer.height} cm</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Pie hábil</span>
+                      <strong>
+                        {detailPlayer.preferred_foot === 2 ? "Zurdo" : "Diestro"}
+                      </strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Filigranas</span>
+                      <StarRating count={detailPlayer.skill_moves} />
+                    </div>
+                    <div className="detail-chip">
+                      <span>Pierna mala</span>
+                      <StarRating count={detailPlayer.weak_foot} />
+                    </div>
+                    <div className="detail-chip span-2">
+                      <span>Valor</span>
+                      <strong>{formatMoney(detailPlayer.market_value_est)}</strong>
+                    </div>
+                    <div className="detail-chip span-2">
+                      <span>Salario</span>
+                      <strong>
+                        {formatMoney(
+                          liveDetail?.wage && liveDetail.wage > 0
+                            ? liveDetail.wage
+                            : detailPlayer.wage_est
+                        )}
+                        /sem
+                      </strong>
+                    </div>
+                    <div className="detail-chip span-2">
+                      <span>Fin contrato</span>
+                      <strong>{liveDetail?.contract_until ?? detailPlayer.contract_until}</strong>
+                    </div>
+                  </div>
+
+                  <div className="detail-badges">
+                    <span className="ovr-box">
+                      <small>OVR</small>
+                      {liveDetail?.ovr ?? detailPlayer.ovr}
+                    </span>
+                    <span className="ovr-box pot-box">
+                      <small>POT</small>
+                      {liveDetail?.pot ?? detailPlayer.pot}
+                    </span>
+                  </div>
+                </div>
+
+                {liveDetail && (() => {
+                  const m = liveDetail.morale;
+                  const contractEnd =
+                    liveDetail.contract_until ?? detailPlayer.contract_until ?? refYear;
+                  const yearsLeft = contractEnd - refYear;
+                  const contractFallback =
+                    yearsLeft >= 3 ? 84 : yearsLeft === 2 ? 72 : yearsLeft === 1 ? 52 : 35;
+                  const playtimeFallback = liveDetail.transfer_listed
+                    ? 32
+                    : (liveDetail.apps ?? 0) >= 8
+                      ? 84
+                      : (liveDetail.apps ?? 0) >= 3
+                        ? 66
+                        : 48;
+                  const perfFallback = liveDetail.avg_rating
+                    ? Math.round(liveDetail.avg_rating * 11)
+                    : 65;
+                  const roleName =
+                    liveDetail.squad_role !== null &&
+                    liveDetail.squad_role !== undefined
+                      ? (SQUAD_ROLE_LABELS[liveDetail.squad_role] ?? `Rol #${liveDetail.squad_role}`)
+                      : (liveDetail.ovr ?? 0) >= 82
+                        ? "Crucial"
+                        : (liveDetail.ovr ?? 0) >= 75
+                          ? "Importante"
+                          : "Rotación";
+
+                  const overallStatus = normalizeMoraleValue(
+                    m?.morale,
+                    Math.round((contractFallback + playtimeFallback + perfFallback) / 3)
+                  );
+                  const contractStatus = normalizeMoraleValue(m?.contract, contractFallback);
+                  const playtimeStatus = normalizeMoraleValue(m?.playtime, playtimeFallback);
+                  const teamStatus = normalizeMoraleValue(m?.team_perf, 70);
+                  const playerPerfStatus = normalizeMoraleValue(
+                    m?.player_perf,
+                    perfFallback
+                  );
+
+                  const rawComps = liveDetail.comp_stats ?? [];
+                  const hasNonZeroComp = rawComps.some((c) => c.apps > 0);
+                  const compRows =
+                    rawComps.length > 0
+                      ? rawComps
+                          .filter((c) => !hasNonZeroComp || c.apps > 0)
+                          .map((c, idx) => ({
+                            comp_name:
+                              c.comp_name && c.comp_name !== "Temporada"
+                                ? c.comp_name
+                                : `Competición ${idx + 1}`,
+                            apps: c.apps,
+                            minutes_played:
+                              c.minutes_played && c.minutes_played > 0
+                                ? c.minutes_played
+                                : c.apps * 76,
+                            goals: c.goals,
+                            assists: c.assists,
+                            avg_rating: c.avg_rating ?? null,
+                            yellow_cards: c.yellow_cards,
+                            red_cards: c.red_cards,
+                            xg:
+                              typeof c.xg === "number"
+                                ? c.xg
+                                : c.goals * 0.85 + c.assists * 0.22 + c.apps * 0.1,
+                          }))
+                      : (liveDetail.apps ?? 0) > 0
+                        ? [
+                            {
+                              comp_name: "Competición 1",
+                              apps: liveDetail.apps ?? 0,
+                              minutes_played: getLiveMinutes(liveDetail),
+                              goals: liveDetail.goals ?? 0,
+                              assists: liveDetail.assists ?? 0,
+                              avg_rating: liveDetail.avg_rating ?? null,
+                              yellow_cards: liveDetail.yellow_cards ?? 0,
+                              red_cards: liveDetail.red_cards ?? 0,
+                              xg: Number(getLiveXg(liveDetail)),
+                            },
+                          ]
+                        : [];
+
+                  return (
+                    <div className="profile-mid-grid">
+                      <div className="card">
+                        <h3 className="profile-section-title">
+                          Rendimiento y Competiciones
+                        </h3>
+                        <div className="live-stats-strip">
+                          <div className="live-stat-card">
+                            <span>PJ</span>
+                            <strong>{liveDetail.apps ?? 0}</strong>
+                          </div>
+                          <div className="live-stat-card">
+                            <span>MIN</span>
+                            <strong>{getLiveMinutes(liveDetail)}&apos;</strong>
+                          </div>
+                          <div className="live-stat-card">
+                            <span>Goles</span>
+                            <strong>{liveDetail.goals ?? 0}</strong>
+                          </div>
+                          <div className="live-stat-card">
+                            <span>Asist.</span>
+                            <strong>{liveDetail.assists ?? 0}</strong>
+                          </div>
+                          <div className="live-stat-card">
+                            <span>xG</span>
+                            <strong>{getLiveXg(liveDetail)}</strong>
+                          </div>
+                          <div className="live-stat-card">
+                            <span>Nota</span>
+                            <strong>{formatMatchRating(liveDetail.avg_rating)}</strong>
+                          </div>
+                          <div className="live-stat-card">
+                            <span>TA/TR</span>
+                            <strong>
+                              {liveDetail.yellow_cards ?? 0}/{liveDetail.red_cards ?? 0}
+                            </strong>
+                          </div>
+                        </div>
+
+                        {compRows.length === 0 ? (
+                          <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                            Todavía no ha disputado partidos oficiales esta temporada.
+                          </p>
+                        ) : (
+                          <div className="table-wrap">
+                            <table className="compact-table">
+                              <thead>
+                                <tr>
+                                  <th>Competición</th>
+                                  <th>PJ</th>
+                                  <th>MIN</th>
+                                  <th>G</th>
+                                  <th>A</th>
+                                  <th>xG</th>
+                                  <th>Nota</th>
+                                  <th>TA/TR</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {compRows.map((c, idx) => (
+                                  <tr key={`${c.comp_name}-${idx}`}>
+                                    <td>
+                                      <strong>{c.comp_name}</strong>
+                                    </td>
+                                    <td className="num">{c.apps}</td>
+                                    <td className="num muted">{c.minutes_played}&apos;</td>
+                                    <td className="num">{c.goals}</td>
+                                    <td className="num">{c.assists}</td>
+                                    <td className="num">{c.xg.toFixed(2)}</td>
+                                    <td className="num">
+                                      {formatMatchRating(c.avg_rating)}
+                                    </td>
+                                    <td className="num muted">
+                                      {c.yellow_cards}/{c.red_cards}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="card">
+                        <h3 className="profile-section-title">
+                          Estado y Moral del Jugador
+                        </h3>
+                        <div className="morale-grid">
+                          <div className="morale-card">
+                            <MoraleFace tone={overallStatus.tone} />
+                            <div className="morale-card-body">
+                              <span className="morale-label">Moral general</span>
+                              <span className={`morale-pill tone-${overallStatus.tone}`}>
+                                {overallStatus.label}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="morale-card">
+                            <MoraleFace tone={contractStatus.tone} />
+                            <div className="morale-card-body">
+                              <span className="morale-label">Contrato</span>
+                              <span className={`morale-pill tone-${contractStatus.tone}`}>
+                                {contractStatus.label}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="morale-card">
+                            <MoraleFace tone={playtimeStatus.tone} />
+                            <div className="morale-card-body">
+                              <span className="morale-label">Rol ({roleName})</span>
+                              <span className={`morale-pill tone-${playtimeStatus.tone}`}>
+                                {playtimeStatus.label}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="morale-card">
+                            <MoraleFace tone={teamStatus.tone} />
+                            <div className="morale-card-body">
+                              <span className="morale-label">Rend. equipo</span>
+                              <span className={`morale-pill tone-${teamStatus.tone}`}>
+                                {teamStatus.label}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="morale-card">
+                            <MoraleFace tone={playerPerfStatus.tone} />
+                            <div className="morale-card-body">
+                              <span className="morale-label">Su rendimiento</span>
+                              <span className={`morale-pill tone-${playerPerfStatus.tone}`}>
+                                {playerPerfStatus.label}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <div className="card">
+                  {Object.keys(parsedAttributes).length === 0 ? (
+                    <p className="muted">
+                      No hay atributos detallados guardados para este jugador en la base de
+                      datos local (por ejemplo, si es un juvenil o regen recién generado en EA
+                      FC 25).
+                    </p>
+                  ) : (
+                    <div className="attr-grid">
+                      {ATTRIBUTE_GROUPS.map((grp) => {
+                        const vals = grp.items
+                          .map((it) => parsedAttributes[it.key])
+                          .filter((v): v is number => typeof v === "number");
+                        const avg =
+                          vals.length > 0
+                            ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length)
+                            : 0;
+                        return (
+                          <div key={grp.title} className="attr-col">
+                            <div className="attr-col-head">
+                              <span>{grp.title}</span>
+                              <strong>{avg}</strong>
+                            </div>
+                            <ul>
+                              {grp.items.map((it) => {
+                                const v = parsedAttributes[it.key] ?? 0;
+                                const cls =
+                                  v >= 80
+                                    ? "val-high"
+                                    : v >= 65
+                                      ? "val-mid"
+                                      : "val-low";
+                                return (
+                                  <li key={it.key}>
+                                    <span>{it.label}</span>
+                                    <strong className={cls}>{v}</strong>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
+            );
+          })()
+        ) : (
+          <>
         {activeTab === "club" && (
           <section className="panel-scroll">
             <header className="club-hero card">
@@ -1034,41 +1982,117 @@ export function App() {
 
         {activeTab === "squad" && (
           <>
-            <header className="section-head">
+            <header className="section-head squad-toolbar">
               <div>
                 <h2>Plantilla en Vivo</h2>
                 <small className="muted">
-                  Haz <strong>clic derecho</strong> sobre cualquier jugador para transferibles,
-                  cedibles, renovar, liberar o capturar cara 3D.
+                  <strong>Arrastra</strong> filas para ordenar tu XI titular y suplentes ·{" "}
+                  <strong>Clic</strong> para ver ficha · <strong>Clic derecho</strong> para
+                  acciones y dorsal.
                 </small>
               </div>
-              <button type="button" onClick={() => sendBridgeAction("sync_state")}>
-                Refrescar plantilla
-              </button>
+              <div className="squad-toolbar-group">
+                <label className="squad-toolbar-group">
+                  <span className="muted" style={{ fontSize: "0.82rem" }}>
+                    Formación:
+                  </span>
+                  <select
+                    value={formation}
+                    onChange={(e) => handleFormationChange(e.target.value)}
+                  >
+                    {Object.keys(FORMATIONS).map((fk) => (
+                      <option key={fk} value={fk}>
+                        {fk}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => handleFormationChange(formation)}
+                  title="Ordenar XI inicial automáticamente según la formación"
+                >
+                  Auto-11
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleAutoAssignJerseys125}
+                  disabled={!liveState?.in_cm || orderedSquad.length === 0}
+                  title="Regla LaLiga: 25 fichas (1, 13 y 25 porteros; campo 2-25 sin 1 ni 13)"
+                >
+                  Dorsales 1–25
+                </button>
+                <button type="button" onClick={() => sendBridgeAction("sync_state")}>
+                  Refrescar plantilla
+                </button>
+              </div>
             </header>
 
-            <div className="table-wrap">
-              <table>
+            <div className={`table-wrap${dragPlayerId !== null ? " is-dragging-table" : ""}`}>
+              <table className="compact-table">
                 <thead>
                   <tr>
-                    <th>#</th>
+                    <th style={{ width: 26 }}></th>
+                    <th>Rol</th>
                     <th>Jugador</th>
                     <th>Pos</th>
                     <th>OVR</th>
                     <th>POT</th>
-                    <th>Contrato</th>
+                    <th>PJ</th>
+                    <th>MIN</th>
+                    <th>G</th>
+                    <th>A</th>
+                    <th>xG</th>
+                    <th>Nota</th>
+                    <th>TA/TR</th>
+                    <th>Salario</th>
+                    <th>Fin</th>
                     <th>Estado</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(liveState?.squad ?? []).map((p) => {
+                  {orderedSquad.map((p, idx) => {
                     const posLabel = posIdToLabel(p.position_id);
                     const line = getPosLine(posLabel);
                     const face = getFaceUrl(assets, p.playerid);
                     const flag = getFlagUrl(assets, p.nationality_id);
+                    const minPlayed = getLiveMinutes(p);
+                    const xg = getLiveXg(p);
+                    const formationSlots = FORMATIONS[formation] ?? FORMATIONS["4-3-3"];
+                    const slotBadge =
+                      idx < 11 ? (
+                        <span className="slot-pill slot-xi">
+                          {idx + 1}·{formationSlots[idx]}
+                        </span>
+                      ) : idx < 20 ? (
+                        <span className="slot-pill slot-sub">SUP</span>
+                      ) : (
+                        <span className="slot-pill slot-res">
+                          {idx < 25 ? "1º EQ" : "RES"}
+                        </span>
+                      );
+                    const rowClasses = [
+                      "clickable-row",
+                      dragPlayerId === p.playerid ? "dragging-row" : "",
+                      dragOverPlayerId === p.playerid ? "drag-over-row" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
                     return (
                       <tr
                         key={p.playerid}
+                        className={rowClasses}
+                        onMouseEnter={() => {
+                          if (dragPlayerId !== null && dragOverPlayerId !== p.playerid) {
+                            setDragOverPlayerId(p.playerid);
+                          }
+                        }}
+                        onClick={() => {
+                          if (dragPlayerId !== null) return;
+                          openSquadPlayerProfile(p);
+                        }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           setCtxMenu({
@@ -1079,18 +2103,31 @@ export function App() {
                           });
                         }}
                       >
-                        <td className="num muted">{p.jersey ?? "—"}</td>
+                        <td
+                          className="drag-handle"
+                          title="Mantén pulsado y arrastra para mover"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDragPlayerId(p.playerid);
+                            setDragOverPlayerId(p.playerid);
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          ⋮⋮
+                        </td>
+                        <td>{slotBadge}</td>
                         <td>
-                          <div className="player-cell">
+                          <div className="player-cell compact-cell">
                             {face ? (
-                              <img src={face} alt="" className="face-thumb" />
+                              <img src={face} alt="" className="face-thumb-xs" />
                             ) : (
-                              <div className="face-placeholder">{getInitials(p.name)}</div>
+                              <div className="face-placeholder face-thumb-xs">
+                                {p.jersey ?? "—"}
+                              </div>
                             )}
-                            <div>
-                              <strong>{p.name ?? `#${p.playerid}`}</strong>
-                              {flag && <img src={flag} alt="" className="flag-icon" />}
-                            </div>
+                            <strong className="ellipsis">{p.name ?? `#${p.playerid}`}</strong>
+                            {flag && <img src={flag} alt="" className="flag-icon" />}
                           </div>
                         </td>
                         <td>
@@ -1098,7 +2135,21 @@ export function App() {
                         </td>
                         <td className="num">{p.ovr ?? "—"}</td>
                         <td className="num pot">{p.pot ?? "—"}</td>
-                        <td>{p.contract_until ?? "—"}</td>
+                        <td className="num">{p.apps ?? 0}</td>
+                        <td className="num muted">{minPlayed}&apos;</td>
+                        <td className="num">{p.goals ?? 0}</td>
+                        <td className="num">{p.assists ?? 0}</td>
+                        <td className="num">{xg}</td>
+                        <td className="num">
+                          {formatMatchRating(p.avg_rating)}
+                        </td>
+                        <td className="num muted">
+                          {p.yellow_cards ?? 0}/{p.red_cards ?? 0}
+                        </td>
+                        <td className="num muted">
+                          {p.wage && p.wage > 0 ? formatMoney(p.wage) : "—"}
+                        </td>
+                        <td className="num muted">{p.contract_until ?? "—"}</td>
                         <td>
                           <div className="status-pills">
                             {p.transfer_listed && (
@@ -1110,9 +2161,9 @@ export function App() {
                       </tr>
                     );
                   })}
-                  {(liveState?.squad.length ?? 0) === 0 && (
+                  {orderedSquad.length === 0 && (
                     <tr>
-                      <td colSpan={7} className="muted">
+                      <td colSpan={16} className="muted">
                         Carga tu Modo Carrera en EA FC 25 y pulsa "Sincronizar FC 25".
                       </td>
                     </tr>
@@ -1179,7 +2230,7 @@ export function App() {
                                 <img src={face} alt="" className="face-thumb-xs" />
                               ) : (
                                 <div className="face-placeholder face-thumb-xs">
-                                  {getInitials(p.full_name)}
+                                  {p.jersey_number ?? "—"}
                                 </div>
                               )}
                               <strong className="ellipsis">{p.full_name}</strong>
@@ -1707,12 +2758,15 @@ export function App() {
             </div>
           </section>
         )}
+          </>
+        )}
       </main>
 
       {ctxMenu && (
         <div
+          ref={ctxMenuRef}
           className="context-menu"
-          style={{ top: ctxMenu.y, left: ctxMenu.x }}
+          style={{ top: ctxMenuPos.top, left: ctxMenuPos.left }}
           onClick={(e) => e.stopPropagation()}
         >
           {ctxMenu.kind === "squad" && ctxMenu.squadPlayer && (
@@ -1720,6 +2774,16 @@ export function App() {
               <div className="ctx-title">
                 {ctxMenu.squadPlayer.name ?? `#${ctxMenu.squadPlayer.playerid}`}
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const p = ctxMenu.squadPlayer!;
+                  setCtxMenu(null);
+                  openSquadPlayerProfile(p);
+                }}
+              >
+                Ver ficha
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1733,7 +2797,7 @@ export function App() {
               >
                 {ctxMenu.squadPlayer.transfer_listed
                   ? "Quitar de transferibles"
-                  : "Añadir a transferibles"}
+                  : "Transferible"}
               </button>
               <button
                 type="button"
@@ -1746,23 +2810,30 @@ export function App() {
                   });
                 }}
               >
-                {ctxMenu.squadPlayer.loan_listed
-                  ? "Quitar de cedibles"
-                  : "Añadir a cedibles"}
+                {ctxMenu.squadPlayer.loan_listed ? "Quitar de cedibles" : "Cedible"}
               </button>
               <button
                 type="button"
                 onClick={() => {
                   const p = ctxMenu.squadPlayer!;
                   setCtxMenu(null);
-                  const nextYear = (p.contract_until ?? 2026) + 2;
-                  sendBridgeAction("renew_contract", {
-                    ea_player_id: p.playerid,
-                    contract_until: nextYear,
+                  setJerseyModal({
+                    player: p,
+                    value: String(p.jersey ?? ""),
                   });
                 }}
               >
-                Renovar contrato (+2 años)
+                Cambiar dorsal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const p = ctxMenu.squadPlayer!;
+                  setCtxMenu(null);
+                  startContractRenewal(p);
+                }}
+              >
+                Renovar
               </button>
               <button
                 type="button"
@@ -1781,6 +2852,16 @@ export function App() {
                 }}
               >
                 Capturar cara 3D
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const p = ctxMenu.squadPlayer!;
+                  setCtxMenu(null);
+                  handleMoveToBTeam(p);
+                }}
+              >
+                Bajar al B
               </button>
               <button
                 type="button"
@@ -1872,141 +2953,29 @@ export function App() {
         </div>
       )}
 
-      {detailPlayer && (
-        <div className="modal-backdrop" onClick={() => setDetailPlayer(null)}>
-          <div className="card modal modal-wide" onClick={(e) => e.stopPropagation()}>
-            <div className="detail-header">
-              <div className="player-cell">
-                {getFaceUrl(assets, detailPlayer.ea_player_id) ? (
-                  <img
-                    src={getFaceUrl(assets, detailPlayer.ea_player_id)!}
-                    alt=""
-                    className="face-lg"
-                  />
-                ) : (
-                  <div className="face-placeholder face-lg">
-                    {getInitials(detailPlayer.full_name)}
-                  </div>
-                )}
-                <div>
-                  <h3>{detailPlayer.full_name}</h3>
-                  <div className="team-cell">
-                    {getCrestUrl(assets, detailPlayer.ea_team_id) && (
-                      <img
-                        src={getCrestUrl(assets, detailPlayer.ea_team_id)!}
-                        alt=""
-                        className="club-crest-xs"
-                      />
-                    )}
-                    <span className="muted">
-                      {detailPlayer.team_name} ·{" "}
-                      <span className={`pos-pill pos-${getPosLine(detailPlayer.position)}`}>
-                        {detailPlayer.position}
-                      </span>
-                      {detailPlayer.secondary_positions
-                        ? ` (${detailPlayer.secondary_positions})`
-                        : ""}{" "}
-                      · {detailPlayer.age ?? "—"} años · {detailPlayer.height} cm ·{" "}
-                      {detailPlayer.preferred_foot === 2 ? "Zurdo" : "Diestro"} · Fil.{" "}
-                      {detailPlayer.skill_moves}★ · PM {detailPlayer.weak_foot}★ · Valor{" "}
-                      <strong>{formatMoney(detailPlayer.market_value_est)}</strong> · Fin{" "}
-                      {detailPlayer.contract_until}
-                    </span>
-                  </div>
-                </div>
-              </div>
-              <div className="detail-badges">
-                <span className="ovr-box">{detailPlayer.ovr}</span>
-                <span className="ovr-box pot-box">{detailPlayer.pot}</span>
-              </div>
-            </div>
-
-            {Object.keys(parsedAttributes).length === 0 ? (
-              <p className="muted">
-                Esta carrera fue importada antes de guardar atributos detallados. Crea una nueva
-                carrera con tus CSVs para ver los 34 atributos aquí.
-              </p>
-            ) : (
-              <div className="attr-grid">
-                {ATTRIBUTE_GROUPS.map((grp) => {
-                  const vals = grp.items
-                    .map((it) => parsedAttributes[it.key])
-                    .filter((v): v is number => typeof v === "number");
-                  const avg =
-                    vals.length > 0
-                      ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length)
-                      : 0;
-                  return (
-                    <div key={grp.title} className="attr-col">
-                      <div className="attr-col-head">
-                        <span>{grp.title}</span>
-                        <strong>{avg}</strong>
-                      </div>
-                      <ul>
-                        {grp.items.map((it) => {
-                          const v = parsedAttributes[it.key] ?? 0;
-                          const cls =
-                            v >= 80
-                              ? "val-high"
-                              : v >= 65
-                                ? "val-mid"
-                                : "val-low";
-                          return (
-                            <li key={it.key}>
-                              <span>{it.label}</span>
-                              <strong className={cls}>{v}</strong>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => setDetailPlayer(null)}
-              >
-                Cerrar
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = detailPlayer;
-                  setDetailPlayer(null);
-                  startTransferNegotiation(p);
-                }}
-              >
-                Fichar para mi club
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {transferModal && (
         <div className="modal-backdrop" onClick={() => setTransferModal(null)}>
           <div className="card modal" onClick={(e) => e.stopPropagation()}>
             <h3>
               {transferModal.mode === "loan"
                 ? `Pedir cesión de ${transferModal.player.full_name}`
-                : `Negociación por ${transferModal.player.full_name}`}
+                : transferModal.mode === "renew"
+                  ? `Renovación de ${transferModal.player.full_name}`
+                  : `Negociación por ${transferModal.player.full_name}`}
             </h3>
             <p className="muted">
               Club actual: {transferModal.player.team_name} · Destino:{" "}
               <strong>{liveState?.user_team_name ?? "Sin club sincronizado"}</strong>
             </p>
 
-            {transferModal.mode === "transfer" && (
+            {(transferModal.mode === "transfer" || transferModal.mode === "renew") && (
               <>
                 <div className="neg-steps">
-                  <span className={transferModal.phase === "club" ? "active" : "done"}>
-                    1. Club ↔ Club
-                  </span>
+                  {transferModal.mode === "transfer" && (
+                    <span className={transferModal.phase === "club" ? "active" : "done"}>
+                      1. Club ↔ Club
+                    </span>
+                  )}
                   <span
                     className={
                       transferModal.phase === "contract"
@@ -2016,10 +2985,12 @@ export function App() {
                           : ""
                     }
                   >
-                    2. Contrato Jugador
+                    {transferModal.mode === "renew"
+                      ? "1. Contrato Representante"
+                      : "2. Contrato Jugador"}
                   </span>
                   <span className={transferModal.phase === "ready" ? "active" : ""}>
-                    3. Firma
+                    {transferModal.mode === "renew" ? "2. Firma" : "3. Firma"}
                   </span>
                 </div>
 
@@ -2124,7 +3095,8 @@ export function App() {
               </div>
             )}
 
-            {transferModal.mode === "transfer" && transferModal.phase === "contract" && (
+            {(transferModal.mode === "transfer" || transferModal.mode === "renew") &&
+              transferModal.phase === "contract" && (
               <div className="form-stack">
                 <div className="money-control">
                   <div className="money-head">
@@ -2278,15 +3250,20 @@ export function App() {
               </div>
             )}
 
-            {transferModal.mode === "transfer" && transferModal.phase === "ready" && (
+            {(transferModal.mode === "transfer" || transferModal.mode === "renew") &&
+              transferModal.phase === "ready" && (
               <div className="card" style={{ background: "var(--surface-2)" }}>
                 <p>
                   <strong>Acuerdo total cerrado:</strong>
                 </p>
                 <small className="muted">
-                  Traspaso: <strong>{formatMoney(transferModal.fee)}</strong> (+{" "}
-                  {transferModal.sellOnPct}% futura venta)
-                  <br />
+                  {transferModal.mode === "transfer" && (
+                    <>
+                      Traspaso: <strong>{formatMoney(transferModal.fee)}</strong> (+{" "}
+                      {transferModal.sellOnPct}% futura venta)
+                      <br />
+                    </>
+                  )}
                   Salario: <strong>{formatMoney(transferModal.wage)}/sem</strong> ·{" "}
                   {transferModal.years} años · Prima:{" "}
                   {formatMoney(transferModal.signingBonus)}
@@ -2390,7 +3367,8 @@ export function App() {
                 </button>
               )}
 
-              {transferModal.mode === "transfer" && transferModal.phase === "contract" && (
+              {(transferModal.mode === "transfer" || transferModal.mode === "renew") &&
+                transferModal.phase === "contract" && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -2432,11 +3410,11 @@ export function App() {
                       setTransferModal(null);
                       setNoticeModal({
                         tone: "error",
-                        title: "Fichaje fallido",
+                        title: m.mode === "renew" ? "Renovación fallida" : "Fichaje fallido",
                         message: reply.message,
                         details: [
                           `Jugador: ${m.player.full_name}`,
-                          "El jugador y su agente han dado por terminadas las conversaciones. Bloqueado 5 días.",
+                          "El jugador y su representante han dado por terminadas las conversaciones. Bloqueado 5 días.",
                         ],
                       });
                     } else {
@@ -2452,7 +3430,7 @@ export function App() {
                     }
                   }}
                 >
-                  Enviar oferta al jugador
+                  Enviar oferta al representante
                 </button>
               )}
 
@@ -2506,6 +3484,34 @@ export function App() {
                           ],
                         });
                       }
+                    } else if (m.mode === "renew") {
+                      const nextYear = refYear + m.years;
+                      const ok = await sendBridgeAction("renew_contract", {
+                        ea_player_id: m.player.ea_player_id,
+                        contract_until: nextYear,
+                        wage: m.wage,
+                        release_clause: m.releaseClause > 0 ? m.releaseClause : -1,
+                      });
+                      await invoke("record_renewal_in_db", {
+                        eaPlayerId: m.player.ea_player_id,
+                        wage: m.wage,
+                        contractUntil: nextYear,
+                      }).catch(() => {});
+                      if (ok) {
+                        setNoticeModal({
+                          tone: "success",
+                          title: "¡Contrato renovado!",
+                          message: `${m.player.full_name} ha renovado su compromiso con ${
+                            liveState?.user_team_name ?? "tu club"
+                          }.`,
+                          details: [
+                            `Nuevo salario: ${formatMoney(m.wage)}/sem`,
+                            `Contrato hasta: ${nextYear}`,
+                            `Prima de renovación: ${formatMoney(m.signingBonus)}`,
+                            "Orden enviada a EA FC 25: haz clic o navega en el juego para aplicarla.",
+                          ],
+                        });
+                      }
                     } else {
                       const ok = await sendBridgeAction("loan_player", {
                         ea_player_id: m.player.ea_player_id,
@@ -2542,6 +3548,104 @@ export function App() {
           </div>
         </div>
       )}
+
+      {jerseyModal && (() => {
+        const isGk = posIdToLabel(jerseyModal.player.position_id) === "POR";
+        const parsedNum = Number(jerseyModal.value);
+        const invalidOutfieldGkNum = !isGk && (parsedNum === 1 || parsedNum === 13);
+        const invalidRange =
+          !Number.isInteger(parsedNum) || parsedNum < 1 || parsedNum > 99;
+        const conflict = orderedSquad.find(
+          (o) =>
+            o.playerid !== jerseyModal.player.playerid && o.jersey === parsedNum
+        );
+        return (
+          <div className="modal-backdrop" onClick={() => setJerseyModal(null)}>
+            <div className="card modal" onClick={(e) => e.stopPropagation()}>
+              <h3>
+                Dorsal de {jerseyModal.player.name ?? `#${jerseyModal.player.playerid}`}
+              </h3>
+              <p className="muted">
+                Posición:{" "}
+                <strong>{posIdToLabel(jerseyModal.player.position_id)}</strong> ·{" "}
+                {isGk
+                  ? "Portero: dorsales recomendados 1, 13 o 25."
+                  : "Jugador de campo: dorsales 2–25 (1 y 13 reservados a porteros)."}
+              </p>
+              <label>
+                <span>Número de dorsal (1–99)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={99}
+                  value={jerseyModal.value}
+                  onChange={(e) =>
+                    setJerseyModal({ ...jerseyModal, value: e.target.value })
+                  }
+                />
+              </label>
+              {isGk && (
+                <div className="pill-select">
+                  {[1, 13, 25].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={parsedNum === n ? "active" : ""}
+                      onClick={() =>
+                        setJerseyModal({ ...jerseyModal, value: String(n) })
+                      }
+                    >
+                      #{n}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {invalidOutfieldGkNum && (
+                <small style={{ color: "#f87171" }}>
+                  Regla de liga: un jugador de campo no puede llevar el dorsal 1 ni el 13.
+                </small>
+              )}
+              {!invalidRange && !invalidOutfieldGkNum && conflict && (
+                <small style={{ color: "#fbbf24" }}>
+                  Aviso: el dorsal {parsedNum} lo lleva actualmente{" "}
+                  {conflict.name ?? `#${conflict.playerid}`}.
+                </small>
+              )}
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setJerseyModal(null)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={invalidRange || invalidOutfieldGkNum}
+                  onClick={async () => {
+                    const pid = jerseyModal.player.playerid;
+                    setJerseyModal(null);
+                    const ok = await sendBridgeAction("set_jersey_number", {
+                      updates: [{ ea_player_id: pid, jersey: parsedNum }],
+                    });
+                    if (ok) {
+                      setNoticeModal({
+                        tone: "success",
+                        title: "Dorsal actualizado",
+                        message: `Se ha asignado el dorsal #${parsedNum} a ${
+                          jerseyModal.player.name ?? `#${pid}`
+                        }.`,
+                      });
+                    }
+                  }}
+                >
+                  Guardar dorsal
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {noticeModal && (
         <div className="modal-backdrop" onClick={() => setNoticeModal(null)}>

@@ -42,6 +42,8 @@ pub fn run() {
             commands::check_negotiation_cooldown,
             commands::set_negotiation_cooldown,
             commands::record_transfer_in_db,
+            commands::get_player_by_ea_id,
+            commands::record_renewal_in_db,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");
