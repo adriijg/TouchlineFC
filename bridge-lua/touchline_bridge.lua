@@ -94,6 +94,24 @@ local function collect_user_squad(user_team_id)
         end
     end
 
+    local contracts = {}
+    local cpc_tbl = LE and LE.db and LE.db:GetTable("career_playercontract")
+    if cpc_tbl then
+        local r = safe_first_record(cpc_tbl)
+        while r > 0 do
+            local ok_p, pid = pcall(function() return tonumber(cpc_tbl:GetRecordFieldValue(r, "playerid")) end)
+            if ok_p and pid and team_pids[pid] then
+                local ok_w, wage = pcall(function() return tonumber(cpc_tbl:GetRecordFieldValue(r, "wage")) end)
+                local ok_rc, rc = pcall(function() return tonumber(cpc_tbl:GetRecordFieldValue(r, "release_clause")) end)
+                contracts[pid] = {
+                    wage = ok_w and wage or nil,
+                    release_clause = ok_rc and rc or nil,
+                }
+            end
+            r = cpc_tbl:GetNextValidRecord()
+        end
+    end
+
     local players_tbl = LE and LE.db and LE.db:GetTable("players")
     if players_tbl then
         local r = safe_first_record(players_tbl)
@@ -108,6 +126,17 @@ local function collect_user_squad(user_team_id)
                 local ok_o, ovr = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "overallrating")) end)
                 local ok_pot, pot = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "potential")) end)
                 local ok_pos, pos = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "preferredposition1")) end)
+                local ok_con, con = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "contractvaliduntil")) end)
+                local ok_nat, nat = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "nationality")) end)
+                local tl, ll = false, false
+                if IsPlayerTransferListed then
+                    local ok_tl, v_tl = pcall(IsPlayerTransferListed, pid, user_team_id)
+                    if ok_tl then tl = (v_tl == true) end
+                end
+                if IsPlayerLoanListed then
+                    local ok_ll, v_ll = pcall(IsPlayerLoanListed, pid, user_team_id)
+                    if ok_ll then ll = (v_ll == true) end
+                end
                 table.insert(squad, {
                     playerid = pid,
                     name = pname,
@@ -115,6 +144,12 @@ local function collect_user_squad(user_team_id)
                     pot = ok_pot and pot or nil,
                     position_id = ok_pos and pos or nil,
                     jersey = jerseys[pid],
+                    contract_until = ok_con and con or nil,
+                    wage = contracts[pid] and contracts[pid].wage or nil,
+                    release_clause = contracts[pid] and contracts[pid].release_clause or nil,
+                    nationality_id = ok_nat and nat or nil,
+                    transfer_listed = tl,
+                    loan_listed = ll,
                 })
             end
             r = players_tbl:GetNextValidRecord()
@@ -268,6 +303,144 @@ local function process_pending_command()
             msg = ok_f and "Fitness actualizado" or tostring(err_f)
         else
             msg = "Requiere estar en Modo Carrera y jugador/fitness válidos"
+        end
+    elseif cmd.action == "transfer_list" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        local listed = cmd.payload and cmd.payload.listed
+        local tid = (GetUserTeamID and pcall(GetUserTeamID)) and GetUserTeamID() or 0
+        if pid and IsInCM and IsInCM() then
+            local fn = listed and AddPlayerToTransferList or RemovePlayerFromTransferList
+            if fn then
+                local ok_fn, err_fn = pcall(fn, pid, tid)
+                ok_exec = ok_fn
+                msg = ok_fn and (listed and "Añadido a transferibles" or "Quitado de transferibles") or tostring(err_fn)
+                if ok_fn then export_career_state("transfer_list") end
+            end
+        else
+            msg = "Requiere estar en Modo Carrera"
+        end
+    elseif cmd.action == "loan_list" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        local listed = cmd.payload and cmd.payload.listed
+        local tid = (GetUserTeamID and pcall(GetUserTeamID)) and GetUserTeamID() or 0
+        if pid and IsInCM and IsInCM() then
+            local fn = listed and AddPlayerToLoanList or RemovePlayerFromLoanList
+            if fn then
+                local ok_fn, err_fn = pcall(fn, pid, tid)
+                ok_exec = ok_fn
+                msg = ok_fn and (listed and "Añadido a cedibles" or "Quitado de cedibles") or tostring(err_fn)
+                if ok_fn then export_career_state("loan_list") end
+            end
+        else
+            msg = "Requiere estar en Modo Carrera"
+        end
+    elseif cmd.action == "release_player" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        if pid and ReleasePlayerFromTeam and IsInCM and IsInCM() then
+            local ok_rel, err_rel = pcall(ReleasePlayerFromTeam, pid)
+            ok_exec = ok_rel
+            msg = ok_rel and "Jugador liberado a agentes libres" or tostring(err_rel)
+            if ok_rel then export_career_state("release_player") end
+        else
+            msg = "Requiere estar en Modo Carrera"
+        end
+    elseif cmd.action == "renew_contract" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        local new_year = cmd.payload and tonumber(cmd.payload.contract_until)
+        if pid and new_year and LE and LE.db then
+            local players_tbl = LE.db:GetTable("players")
+            if players_tbl then
+                local r = safe_first_record(players_tbl)
+                while r > 0 do
+                    local ok_p, cur_pid = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "playerid")) end)
+                    if ok_p and cur_pid == pid then
+                        local ok_set = pcall(function() players_tbl:SetRecordFieldValue(r, "contractvaliduntil", math.floor(new_year)) end)
+                        ok_exec = ok_set
+                        msg = ok_set and ("Contrato renovado hasta " .. tostring(math.floor(new_year))) or "Error al renovar"
+                        break
+                    end
+                    r = players_tbl:GetNextValidRecord()
+                end
+            end
+            if ok_exec then export_career_state("renew_contract") end
+        else
+            msg = "Datos de renovación inválidos"
+        end
+    elseif cmd.action == "transfer_player" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        local to_tid = cmd.payload and tonumber(cmd.payload.to_team_id)
+        local fee = (cmd.payload and tonumber(cmd.payload.fee)) or 0
+        local signing_bonus = (cmd.payload and tonumber(cmd.payload.signing_bonus)) or 0
+        local wage = (cmd.payload and tonumber(cmd.payload.wage)) or 10000
+        local years = (cmd.payload and tonumber(cmd.payload.contract_years)) or 3
+        local from_tid = (cmd.payload and tonumber(cmd.payload.from_team_id)) or 0
+        local release_clause = (cmd.payload and tonumber(cmd.payload.release_clause)) or -1
+        if release_clause <= 0 then release_clause = -1 end
+
+        if pid and to_tid and TransferPlayer and IsInCM and IsInCM() then
+            local total_cost = math.max(0, math.floor(fee + signing_bonus))
+            local cur_budget = nil
+            if GetUserTransferBudget then
+                local ok_gb, gb = pcall(GetUserTransferBudget)
+                if ok_gb then cur_budget = tonumber(gb) end
+            end
+
+            if cur_budget and cur_budget < total_cost then
+                ok_exec = false
+                msg = "Presupuesto insuficiente en EA FC 25"
+            else
+                local ok_tr, err_tr = pcall(TransferPlayer, pid, to_tid, math.floor(fee), math.floor(wage), math.floor(years * 12), from_tid, math.floor(release_clause))
+                ok_exec = ok_tr
+                if ok_tr and cur_budget and SetUserTransferBudget then
+                    local new_budget = math.max(0, cur_budget - total_cost)
+                    pcall(SetUserTransferBudget, new_budget)
+                end
+                msg = ok_tr and ("Traspaso completado (-" .. tostring(total_cost) .. " € de presupuesto)") or tostring(err_tr)
+                if ok_tr then export_career_state("transfer_player") end
+            end
+        else
+            msg = "Requiere estar en Modo Carrera y destino válido"
+        end
+    elseif cmd.action == "loan_player" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        local to_tid = cmd.payload and tonumber(cmd.payload.to_team_id)
+        local months = (cmd.payload and tonumber(cmd.payload.loan_months)) or 12
+        local from_tid = (cmd.payload and tonumber(cmd.payload.from_team_id)) or 0
+        if pid and to_tid and LoanPlayer and IsInCM and IsInCM() then
+            local ok_ln, err_ln = pcall(LoanPlayer, pid, to_tid, math.floor(months), -1, from_tid)
+            ok_exec = ok_ln
+            msg = ok_ln and "Cesión ejecutada en EA FC 25" or tostring(err_ln)
+            if ok_ln then export_career_state("loan_player") end
+        else
+            msg = "Requiere estar en Modo Carrera y destino válido"
+        end
+    elseif cmd.action == "capture_faces" then
+        local list = cmd.payload and cmd.payload.players
+        if type(list) == "table" and PlayerCaptureStart and IsInCM and IsInCM() then
+            if os and os.execute then pcall(os.execute, 'mkdir "TouchlineFC\\renders" 2>NUL') end
+            pcall(PlayerCaptureSetOutputDirectory, "TouchlineFC\\renders")
+            pcall(PlayerCaptureSetSize, 256, 256)
+            pcall(PlayerCaptureSetType, 0)
+            pcall(PlayerCaptureSetCamera, 1)
+            local added = 0
+            for _, item in ipairs(list) do
+                local pid = tonumber(item.ea_player_id)
+                local tid = tonumber(item.ea_team_id) or 0
+                local is_gk = (item.is_gk == true)
+                if pid then
+                    pcall(PlayerCaptureAddPlayer, pid, tid, is_gk)
+                    added = added + 1
+                end
+            end
+            if added > 0 then
+                local ok_cap, err_cap = pcall(PlayerCaptureStart)
+                ok_exec = ok_cap
+                msg = ok_cap and ("Captura 3D iniciada para " .. tostring(added) .. " jugador(es)") or tostring(err_cap)
+            else
+                msg = "No hay jugadores válidos para capturar"
+            end
+        else
+            msg = "Requiere estar en Modo Carrera y PlayerCapture disponible"
         end
     end
 

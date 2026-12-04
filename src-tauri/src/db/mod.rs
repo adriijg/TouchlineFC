@@ -36,7 +36,8 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             name TEXT NOT NULL,
             country TEXT NOT NULL DEFAULT '',
             tier INTEGER NOT NULL DEFAULT 1,
-            reputation INTEGER NOT NULL DEFAULT 50
+            reputation INTEGER NOT NULL DEFAULT 50,
+            gender INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS teams (
@@ -48,6 +49,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             wage_budget INTEGER NOT NULL DEFAULT 0,
             reputation INTEGER NOT NULL DEFAULT 50,
             ovr INTEGER NOT NULL DEFAULT 70,
+            gender INTEGER NOT NULL DEFAULT 0,
             stadium_name TEXT NOT NULL DEFAULT ''
         );
 
@@ -59,13 +61,22 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             last_name TEXT NOT NULL DEFAULT '',
             full_name TEXT NOT NULL,
             birth_date TEXT NOT NULL DEFAULT '',
+            nationality_id INTEGER,
             nationality TEXT NOT NULL DEFAULT '',
             position_id INTEGER NOT NULL DEFAULT 0,
             position TEXT NOT NULL DEFAULT '',
+            secondary_positions TEXT NOT NULL DEFAULT '',
             jersey_number INTEGER,
             ovr INTEGER NOT NULL DEFAULT 50,
             pot INTEGER NOT NULL DEFAULT 50,
             pace INTEGER NOT NULL DEFAULT 50,
+            skill_moves INTEGER NOT NULL DEFAULT 1,
+            weak_foot INTEGER NOT NULL DEFAULT 1,
+            preferred_foot INTEGER NOT NULL DEFAULT 1,
+            height INTEGER NOT NULL DEFAULT 175,
+            weight INTEGER NOT NULL DEFAULT 70,
+            gender INTEGER NOT NULL DEFAULT 0,
+            attributes_json TEXT NOT NULL DEFAULT '{}',
             stamina_fatigue REAL NOT NULL DEFAULT 0.0,
             morale INTEGER NOT NULL DEFAULT 75,
             market_value INTEGER NOT NULL DEFAULT 0,
@@ -145,6 +156,11 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             growth_multiplier REAL NOT NULL DEFAULT 1.0
         );
 
+        CREATE TABLE IF NOT EXISTS negotiation_cooldowns (
+            player_id INTEGER PRIMARY KEY,
+            blocked_until_day INTEGER NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_teams_league ON teams(league_id);
         CREATE INDEX IF NOT EXISTS idx_players_team ON players(team_id);
         CREATE INDEX IF NOT EXISTS idx_players_ea_id ON players(ea_player_id);
@@ -154,5 +170,49 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         CREATE INDEX IF NOT EXISTS idx_pss_season_player ON player_season_stats(season_id, player_id);
         ",
     )?;
+
+    // Migraciones aditivas idempotentes para carreras .db creadas antes de esta versión
+    let _ = conn.execute("ALTER TABLE players ADD COLUMN nationality_id INTEGER", []);
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN attributes_json TEXT NOT NULL DEFAULT '{}'",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE leagues ADD COLUMN gender INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE teams ADD COLUMN gender INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN gender INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN secondary_positions TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN skill_moves INTEGER NOT NULL DEFAULT 1",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN weak_foot INTEGER NOT NULL DEFAULT 1",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN preferred_foot INTEGER NOT NULL DEFAULT 1",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN height INTEGER NOT NULL DEFAULT 175",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE players ADD COLUMN weight INTEGER NOT NULL DEFAULT 70",
+        [],
+    );
+
     Ok(())
 }

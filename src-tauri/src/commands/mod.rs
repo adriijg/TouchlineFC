@@ -8,7 +8,10 @@ use crate::bridge::{self, AppUserConfig, BridgeCommand, BridgeStatus, LiveEditor
 use crate::db::{
     self,
     importer::{self, ImportSummary},
-    queries::{self, CareerOverview, LeagueSummary, PlayerFilter, PlayerRow, TeamSummary},
+    queries::{self, CareerOverview, CareerRules, LeagueSummary, PlayerFilter, PlayerRow, TeamSummary},
+};
+use crate::engine::transfers::{
+    self, ClubNegotiationReply, ClubOfferInput, ContractNegotiationReply, ContractOfferInput,
 };
 use crate::error::AppError;
 
@@ -132,6 +135,25 @@ pub fn list_careers() -> Result<Vec<CareerFileInfo>, AppError> {
 }
 
 #[tauri::command]
+pub fn delete_career(db_path: String) -> Result<(), AppError> {
+    let path = PathBuf::from(&db_path);
+    let careers_dir = user_touchline_dir().join("careers");
+    if !path.starts_with(&careers_dir) || path.extension().and_then(|e| e.to_str()) != Some("db") {
+        return Err(AppError::Message("Ruta de carrera no válida".to_string()));
+    }
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let aux = PathBuf::from(format!("{}{}", db_path, suffix));
+        if aux.exists() {
+            let _ = std::fs::remove_file(aux);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn create_career(
     state: State<'_, AppState>,
     career_name: String,
@@ -209,26 +231,30 @@ pub fn get_career_overview(state: State<'_, AppState>) -> Result<CareerOverview,
 }
 
 #[tauri::command]
-pub fn list_leagues(state: State<'_, AppState>) -> Result<Vec<LeagueSummary>, AppError> {
+pub fn list_leagues(
+    state: State<'_, AppState>,
+    gender: Option<i64>,
+) -> Result<Vec<LeagueSummary>, AppError> {
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
-    queries::list_leagues(conn)
+    queries::list_leagues(conn, gender)
 }
 
 #[tauri::command]
 pub fn list_teams(
     state: State<'_, AppState>,
     league_id: Option<i64>,
+    gender: Option<i64>,
 ) -> Result<Vec<TeamSummary>, AppError> {
     let guard = state
         .db
         .lock()
         .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
-    queries::list_teams(conn, league_id)
+    queries::list_teams(conn, league_id, gender)
 }
 
 #[tauri::command]
@@ -242,6 +268,16 @@ pub fn list_players(
         .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::list_players(conn, filter)
+}
+
+#[tauri::command]
+pub fn list_nationalities(state: State<'_, AppState>) -> Result<Vec<String>, AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    queries::list_nationalities(conn)
 }
 
 #[tauri::command]
@@ -393,6 +429,273 @@ pub fn install_lua_bridge(le_install_dir: String) -> Result<String, AppError> {
         scripts_dir.display(),
         autorun_dir.display()
     ))
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssetsStatus {
+    pub assets_dir: String,
+    pub renders_dir: String,
+    pub crests_count: usize,
+    pub flags_count: usize,
+    pub renders_count: usize,
+}
+
+fn count_pngs(dir: &PathBuf) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("png"))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+fn copy_pngs_into(src: &PathBuf, dst: &PathBuf) -> Result<usize, AppError> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("png"))
+                .unwrap_or(false)
+        {
+            if let Some(fname) = p.file_name() {
+                std::fs::copy(&p, dst.join(fname))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+#[tauri::command]
+pub fn get_assets_status() -> AssetsStatus {
+    let base = user_touchline_dir();
+    let assets_dir = base.join("assets");
+    let renders_dir = base.join("renders");
+    AssetsStatus {
+        crests_count: count_pngs(&assets_dir.join("crest")),
+        flags_count: count_pngs(&assets_dir.join("flags")),
+        renders_count: count_pngs(&renders_dir),
+        assets_dir: assets_dir.to_string_lossy().to_string(),
+        renders_dir: renders_dir.to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn import_assets_pack(source_dir: String) -> Result<AssetsStatus, AppError> {
+    let src_root = PathBuf::from(source_dir.trim());
+    if !src_root.exists() {
+        return Err(AppError::Message(format!(
+            "No existe la carpeta '{}'",
+            src_root.display()
+        )));
+    }
+
+    let base = user_touchline_dir();
+    let assets_dir = base.join("assets");
+
+    let crest_src = if src_root.join("crest").join("dark").exists() {
+        src_root.join("crest").join("dark")
+    } else if src_root.join("crest").exists() {
+        src_root.join("crest")
+    } else {
+        src_root.clone()
+    };
+
+    let flags_src = if src_root.join("flags").join("dark").exists() {
+        src_root.join("flags").join("dark")
+    } else {
+        src_root.join("flags")
+    };
+
+    copy_pngs_into(&crest_src, &assets_dir.join("crest"))?;
+    copy_pngs_into(&flags_src, &assets_dir.join("flags"))?;
+
+    Ok(get_assets_status())
+}
+
+#[tauri::command]
+pub fn sync_game_renders(game_dir: Option<String>) -> Result<usize, AppError> {
+    let base = user_touchline_dir();
+    let renders_dest = base.join("renders");
+
+    let mut candidates = Vec::new();
+    if let Some(g) = game_dir.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        candidates.push(PathBuf::from(g).join("TouchlineFC").join("renders"));
+    }
+    for drive in ["C:", "D:", "E:", "F:"] {
+        for sub in [
+            "Games\\EA Games\\EA SPORTS FC 25",
+            "Program Files\\EA Games\\EA SPORTS FC 25",
+            "EA SPORTS FC 25",
+        ] {
+            candidates.push(
+                PathBuf::from(format!("{drive}\\{sub}"))
+                    .join("TouchlineFC")
+                    .join("renders"),
+            );
+        }
+    }
+
+    let mut total = 0usize;
+    for c in candidates {
+        if c.exists() {
+            total += copy_pngs_into(&c, &renders_dest)?;
+        }
+    }
+    Ok(total)
+}
+
+#[tauri::command]
+pub fn get_career_rules(state: State<'_, AppState>) -> Result<CareerRules, AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    queries::get_career_rules(conn)
+}
+
+#[tauri::command]
+pub fn update_career_rules(
+    state: State<'_, AppState>,
+    rules: CareerRules,
+) -> Result<(), AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    queries::update_career_rules(conn, &rules)
+}
+
+#[tauri::command]
+pub fn negotiate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
+    transfers::evaluate_club_offer(input)
+}
+
+#[tauri::command]
+pub fn negotiate_player_contract(input: ContractOfferInput) -> ContractNegotiationReply {
+    transfers::evaluate_player_contract(input)
+}
+
+fn ymd_to_days(year: i64, month: i64, day: i64) -> i64 {
+    year * 365 + month * 30 + day
+}
+
+#[tauri::command]
+pub fn check_negotiation_cooldown(
+    state: State<'_, AppState>,
+    player_id: i64,
+    year: i64,
+    month: i64,
+    day: i64,
+) -> Result<i64, AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let today = ymd_to_days(year, month, day);
+    let blocked_until: Option<i64> = conn
+        .query_row(
+            "SELECT blocked_until_day FROM negotiation_cooldowns WHERE player_id = ?1",
+            rusqlite::params![player_id],
+            |r| r.get(0),
+        )
+        .ok();
+    match blocked_until {
+        Some(until) if until > today => Ok(until - today),
+        _ => Ok(0),
+    }
+}
+
+#[tauri::command]
+pub fn set_negotiation_cooldown(
+    state: State<'_, AppState>,
+    player_id: i64,
+    year: i64,
+    month: i64,
+    day: i64,
+    days_blocked: i64,
+) -> Result<(), AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let until = ymd_to_days(year, month, day) + days_blocked.max(1);
+    conn.execute(
+        "INSERT OR REPLACE INTO negotiation_cooldowns (player_id, blocked_until_day) VALUES (?1, ?2)",
+        rusqlite::params![player_id, until],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn record_transfer_in_db(
+    state: State<'_, AppState>,
+    player_id: i64,
+    to_ea_team_id: i64,
+    fee: i64,
+    wage: i64,
+    contract_until: i64,
+) -> Result<(), AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let to_team_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM teams WHERE ea_team_id = ?1 LIMIT 1",
+            rusqlite::params![to_ea_team_id],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let from_team_id: Option<i64> = conn
+        .query_row(
+            "SELECT team_id FROM players WHERE id = ?1 LIMIT 1",
+            rusqlite::params![player_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+
+    let season_id: i64 = conn
+        .query_row(
+            "SELECT id FROM seasons WHERE is_current = 1 LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+
+    if let Some(tid) = to_team_id {
+        conn.execute(
+            "UPDATE players SET team_id = ?1, wage = ?2, contract_until = ?3 WHERE id = ?4",
+            rusqlite::params![tid, wage, contract_until, player_id],
+        )?;
+        conn.execute(
+            "INSERT INTO transfer_history (season_id, player_id, from_team_id, to_team_id, fee, transfer_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'transfer')",
+            rusqlite::params![season_id, player_id, from_team_id, tid, fee],
+        )?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
