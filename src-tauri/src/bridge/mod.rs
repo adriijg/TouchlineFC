@@ -16,6 +16,30 @@ pub struct CareerDate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveCompStat {
+    pub comp_id: Option<i64>,
+    pub comp_name: String,
+    pub apps: i64,
+    pub minutes_played: Option<i64>,
+    pub goals: i64,
+    pub assists: i64,
+    pub avg_rating: Option<f64>,
+    pub yellow_cards: i64,
+    pub red_cards: i64,
+    pub clean_sheets: i64,
+    pub xg: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePlayerMorale {
+    pub morale: Option<i64>,
+    pub contract: Option<i64>,
+    pub playtime: Option<i64>,
+    pub team_perf: Option<i64>,
+    pub player_perf: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSquadPlayer {
     pub playerid: i64,
     pub name: Option<String>,
@@ -31,6 +55,30 @@ pub struct LiveSquadPlayer {
     pub transfer_listed: bool,
     #[serde(default)]
     pub loan_listed: bool,
+    #[serde(default)]
+    pub apps: Option<i64>,
+    #[serde(default)]
+    pub minutes_played: Option<i64>,
+    #[serde(default)]
+    pub goals: Option<i64>,
+    #[serde(default)]
+    pub assists: Option<i64>,
+    #[serde(default)]
+    pub avg_rating: Option<f64>,
+    #[serde(default)]
+    pub yellow_cards: Option<i64>,
+    #[serde(default)]
+    pub red_cards: Option<i64>,
+    #[serde(default)]
+    pub clean_sheets: Option<i64>,
+    #[serde(default)]
+    pub xg: Option<f64>,
+    #[serde(default)]
+    pub squad_role: Option<i64>,
+    #[serde(default)]
+    pub morale: Option<LivePlayerMorale>,
+    #[serde(default)]
+    pub comp_stats: Vec<LiveCompStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -52,7 +52,8 @@ TouchlineFC/
 │   └── schemas/
 ├── data-seed/                # Directorio para CSVs locales (ignorado en git)
 ├── docs/
-│   └── ARQUITECTURA.md       # Diseño técnico y hoja de ruta
+│   ├── ARQUITECTURA.md       # Diseño técnico y hoja de ruta
+│   └── IDEAS_Y_ROADMAP.md    # Ideas futuras y funcionalidades pendientes
 ├── src/                      # Frontend React + TypeScript (HUB, filtros, modales)
 ├── src-tauri/                # Backend Rust (Tauri v2, SQLite WAL, Bridge IPC, motor de fichajes)
 ├── tools/                    # Utilidades PowerShell de despliegue y diagnóstico

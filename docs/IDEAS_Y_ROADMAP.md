@@ -1,0 +1,36 @@
+# Touchline FC — Ideas y Hoja de Ruta Futura
+
+Este documento recoge las funcionalidades pendientes e ideas de diseño propuestas para próximas versiones de **Touchline FC**.
+
+---
+
+## 1. Histórico de clasificaciones y competiciones
+- Guardar al cierre de cada temporada (y/o jornada) las tablas finales de todas las ligas (`career_standings`), campeones, descensos, ascensos y rondas alcanzadas en copas y competiciones europeas (`career_competitionprogress`).
+- Vista en el HUB (**Ligas y Equipos** / **Histórico**) para consultar clasificaciones de temporadas pasadas y palmarés de cada club.
+
+## 2. Histórico de estadísticas de cada jugador (todos los equipos)
+- Archivar temporada a temporada las estadísticas de **todos** los jugadores de la base de datos en `player_season_stats` (`PJ`, `MIN`, `G`, `A`, `xG`, `Nota media`, `TA/TR`, porterías a cero, premios/MVP).
+- Añadir una pestaña o bloque **Histórico por Temporada** dentro de la **Ficha del Jugador** para ver toda su trayectoria club a club.
+
+## 3. Simulación de estadísticas de otros jugadores y otras ligas
+- **Problema actual:** EA FC 25 solo detalla en tiempo real las estadísticas de las competiciones que disputa el club del usuario.
+- **Solución:** Motor de simulación en paralelo (Rust + `rayon`) que simule las estadísticas individuales (`PJ`, `MIN`, `G`, `A`, `xG`, `Nota`) de los jugadores de las demás ligas según su OVR, posición, rol, reputación del equipo y resultados de su liga.
+
+## 4. Sistema de mensajería (Buzón / Inbox)
+- Buzón interactivo estilo *Football Manager* donde **jugadores, representantes y otros clubes** puedan contactar con el mánager:
+  - Ofertas entrantes de traspaso o cesión por jugadores de tu plantilla.
+  - Peticiones de renovación, mejora salarial o solicitud de traspaso por falta de minutos / descontento.
+  - Avisos de lesiones, sanciones, fin de cesiones y resúmenes post-partido.
+
+## 5. Simulador realista de lesiones
+- Ajustar la frecuencia y duración de las lesiones frente al comportamiento por defecto de EA FC 25:
+  - **Más frecuentes** (sobrecargas musculares, golpes, roturas leves por acumulación de minutos/fatiga).
+  - **Menos longevas** (bajas realistas de días o pocas semanas en lugar de meses constantes, reservando las bajas largas a casos excepcionales).
+- Integración con fatiga acumulada en SQLite y aplicación en caliente mediante el puente Lua / `GameplayAttribulator`.
+
+## 6. Sistema realista de Overall basado en estadísticas y rendimiento
+- Reducir el peso del **potencial (POT) estático** para evitar que prácticamente todos los jóvenes alcancen medias de 88–94 de forma automática.
+- Hacer que el crecimiento y el declive del **OVR** dependan principalmente de:
+  - **Minutos jugados** y titularidad real.
+  - **Rendimiento en el campo** (`Nota media`, `G`, `A`, `xG`, porterías a cero).
+  - **Edad y contexto competitivo** (categoría de la liga y nivel del rival).

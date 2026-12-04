@@ -118,6 +118,28 @@ export interface CareerDate {
   year: number;
 }
 
+export interface LiveCompStat {
+  comp_id?: number | null;
+  comp_name: string;
+  apps: number;
+  minutes_played?: number | null;
+  goals: number;
+  assists: number;
+  avg_rating?: number | null;
+  yellow_cards: number;
+  red_cards: number;
+  clean_sheets: number;
+  xg?: number | null;
+}
+
+export interface LivePlayerMorale {
+  morale?: number | null;
+  contract?: number | null;
+  playtime?: number | null;
+  team_perf?: number | null;
+  player_perf?: number | null;
+}
+
 export interface LiveSquadPlayer {
   playerid: number;
   name: string | null;
@@ -126,9 +148,23 @@ export interface LiveSquadPlayer {
   position_id: number | null;
   jersey: number | null;
   contract_until: number | null;
+  wage?: number | null;
+  release_clause?: number | null;
   nationality_id: number | null;
   transfer_listed: boolean;
   loan_listed: boolean;
+  apps?: number;
+  minutes_played?: number | null;
+  goals?: number;
+  assists?: number;
+  avg_rating?: number | null;
+  yellow_cards?: number;
+  red_cards?: number;
+  clean_sheets?: number;
+  xg?: number | null;
+  squad_role?: number | null;
+  morale?: LivePlayerMorale | null;
+  comp_stats?: LiveCompStat[];
 }
 
 export interface CareerStatePayload {
