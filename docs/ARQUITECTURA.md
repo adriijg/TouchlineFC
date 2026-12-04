@@ -50,6 +50,7 @@ Regla fundamental: **Desacoplar los IDs internos de Touchline FC de los IDs de E
 - `player_match_stats`: `id`, `match_id`, `player_id`, `team_id`, `minutes_played`, `goals`, `assists`, `rating`, `yellow_cards`, `red_cards`, `xg`, `key_passes`.
 - `player_season_stats`: agregados por `(season_id, player_id, team_id)` con índices compuestos `(season_id, player_id)` y `(match_id)`.
 - `transfer_history`: `id`, `season_id`, `date`, `player_id`, `from_team_id`, `to_team_id`, `fee`, `transfer_type`.
+- `negotiation_cooldowns`: bloqueo temporal (`days_blocked`, por defecto 5 días) cuando se rompen conversaciones con un jugador o club.
 - `career_rules`: configuración personalizable de realismo por partida.
 
 ---
@@ -61,18 +62,17 @@ Regla fundamental: **Desacoplar los IDs internos de Touchline FC de los IDs de E
 - Confirmación de eventos `ABOUT_TO_ENTER_PREMATCH`, `USER_MATCH_COMPLETED_IN_TOURNAMENT` y `DAY_PASSED`.
 - Exportador semilla CSV directo desde memoria (`touchline_export_seed.lua`) sin depender de herramientas externas.
 
-### Fase 1: Esqueleto Tauri + SQLite + Importador *(Siguiente)*
-1. Inicializar proyecto **Tauri v2 + React + TypeScript**.
-2. Configurar `rusqlite` con migraciones iniciales y modo WAL.
-3. Implementar en Rust el importador de CSVs semilla (`Nueva Carrera` → genera archivo `.db`).
-4. Implementar el *file watcher* en Rust sobre `%USERPROFILE%\Documents\TouchlineFC\bridge\`.
+### Fase 1: Esqueleto Tauri + SQLite + Importador *(Completada — `v0.2.0-alpha`)*
+1. Proyecto **Tauri v2 + React + TypeScript** inicializado.
+2. `rusqlite` configurado con migraciones iniciales y modo WAL.
+3. Importador transaccional en Rust de CSVs semilla (`Nueva Carrera` → genera archivo `.db`).
+4. *File watcher* en Rust (`notify`) sobre `%USERPROFILE%\Documents\TouchlineFC\bridge\` e instalador/lanzador de Live Editor.
 
-### Fase 2: Motor de Simulación, Economía y Dificultad Dinámica
-1. Simulador en paralelo (Rust + `rayon`) para estadísticas detalladas de ligas IA.
-2. Sistema de fatiga, moral, lesiones, economía/FFP y curvas de desarrollo.
-3. Generador de `match_setup.json` con sliders `GameplayAttribulator` dinámicos.
+### Fase 2: UI HUB, Mercado y Motor de Negociación *(En progreso — `v0.3.0-alpha`)*
+1. HUB principal completo (`Mi Club`, `Plantilla`, `HUB de Fichajes` con filtros tipo SoFIFA, `Ligas y Equipos`, `Reglas y Assets`) y gestión de carreras.
+2. Motor de negociación realista en 2 fases (`src-tauri/src/engine/transfers.rs`) con cooldown de 5 días, agentes libres sin coste de traspaso y descuento real del presupuesto en EA FC 25.
+3. Pendiente en Fase 2: simulador en paralelo (Rust + `rayon`) para ligas IA, curvas de desarrollo/declive, fatiga/lesiones y generador dinámico de `match_setup.json`.
 
-### Fase 3: Interfaz de Mánager (React)
-1. Dashboard principal (próximo partido, clasificación, finanzas, noticias).
-2. Gestión de Plantilla, Tácticas y Plan de Desarrollo realista.
-3. Centro de Estadísticas Históricas y Ojeo / Mercado de Fichajes.
+### Fase 3: Pulido Avanzado de Mánager
+1. Dashboard táctico y de finanzas con historial multi-temporada.
+2. Plan de desarrollo realista y centro de estadísticas históricas.

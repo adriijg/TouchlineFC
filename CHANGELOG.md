@@ -3,8 +3,22 @@
 Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores de **Touchline FC** se documentan en este archivo siguiendo el formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
 ## [Unreleased]
-### En progreso
-- Fase 2 / UI: HUB completo (Mi Club, Plantilla con menú contextual clic derecho, Mercado/Fichajes, Ligas, Reglas), colores por posición, escudos y caras 3D (`feature/ui-hub-y-assets`).
+
+## [0.3.0-alpha] - 2026-12-04
+### Añadido
+- **UI HUB completo (`src/App.tsx`, `src/App.css`, `src/utils/media.ts`):** selector de carreras con creación, apertura y borrado con confirmación (botón papelera), barra lateral colapsable con modo `Masculino / Femenino`, vistas `Mi Club`, `Plantilla`, `HUB de Fichajes`, `Ligas y Equipos` y `Reglas y Assets`.
+- **HUB de Fichajes con filtros avanzados tipo SoFIFA (`src-tauri/src/db/queries.rs`):** filtrado por nombre, liga, club (ordenados alfabéticamente + opción **Agentes Libres** excluyendo selecciones nacionales), rango de edad/OVR/potencial, multiposición, filigranas (1–5★), pierna mala (1–5★), pierna hábil y hasta 34 atributos técnicos/físicos/mentales/portero (`add-attribute` con chips).
+- **Ficha completa del jugador y menús contextuales:** modal con 34 atributos, escudos, banderas, renders 3D y menú contextual (clic derecho) para ojeo, fichaje, cesión, renovación, lista de transferibles/cedibles, liberación y captura de caras.
+- **Motor de negociación realista en 2 fases (`src-tauri/src/engine/transfers.rs`):**
+  - Fase 1 (`Club ↔ Club`) con selector de precio por clics/slider y porcentaje de futura venta (omitida automáticamente para agentes libres, que negocian directamente con el jugador sin coste de traspaso).
+  - Fase 2 (`Contrato Jugador`) con salario semanal, años de contrato, prima de fichaje y cláusula de rescisión.
+  - Cooldown de **5 días** en SQLite (`negotiation_cooldowns`) cuando se rompen las negociaciones.
+  - Descuento real del presupuesto de fichajes (`fee + signing_bonus`) en EA FC 25 mediante `bridge-lua/touchline_bridge.lua` y registro de traspaso en SQLite (`record_transfer_in_db`).
+- **Modales de resultado y feedback (`NoticeModalState`):** modales diferenciados para **¡Fichaje realizado!**, **¡Cesión acordada!**, **Fichaje fallido**, **Negociaciones bloqueadas** (cooldown), confirmaciones del Bridge Lua, importación de assets y errores.
+
+### Corregido
+- **Asignación de clubes y agentes libres (`src-tauri/src/db/importer.rs`, `src-tauri/src/db/queries.rs`):** corregido el cruce de IDs de equipo en la importación CSV y filtrado de equipos internos de EA (`111592`, `131368`) y selecciones (`78`, `2136`, `383`).
+- **Valor de mercado y salario semanal (`src-tauri/src/db/queries.rs`):** ajustadas las fórmulas de estimación de valor y salario en `list_players` para reflejar valores realistas acordes a OVR, potencial y edad.
 
 ## [0.2.0-alpha] - 2026-12-03
 ### Añadido
