@@ -34,3 +34,10 @@ Este documento recoge las funcionalidades pendientes e ideas de diseño propuest
   - **Minutos jugados** y titularidad real.
   - **Rendimiento en el campo** (`Nota media`, `G`, `A`, `xG`, porterías a cero).
   - **Edad y contexto competitivo** (categoría de la liga y nivel del rival).
+
+## 7. Calendario y simulación de días desde el HUB
+- Vista de **Calendario** con los próximos partidos, competiciones, cierres de mercado y eventos clave de la temporada (`career_schedule`, `career_calendar`).
+- Posibilidad de **simular días / avanzar fechas** directamente desde Touchline FC hacia EA FC 25, deteniéndose automáticamente ante mensajes importantes, ofertas o días de partido.
+
+## 8. Editor de jugadores
+- Editor integrado en Touchline FC (estilo Live Editor / FM) para modificar atributos, posiciones, edad, dorsal, pie hábil, filigranas, pierna mala, contrato y rasgos/PlayStyles de cualquier jugador, sincronizando los cambios en vivo con EA FC 25 y SQLite.
