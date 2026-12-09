@@ -13,6 +13,101 @@ pub struct CareerDate {
     pub day: i64,
     pub month: i64,
     pub year: i64,
+    #[serde(default)]
+    pub hour: Option<i64>,
+    #[serde(default)]
+    pub minute: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveFixture {
+    pub day: i64,
+    pub month: i64,
+    pub year: i64,
+    #[serde(default)]
+    pub match_time: Option<String>,
+    pub home_team_id: i64,
+    pub away_team_id: i64,
+    pub home_name: String,
+    pub away_name: String,
+    pub comp_name: String,
+    pub is_home: bool,
+    #[serde(default)]
+    pub home_goals: Option<i64>,
+    #[serde(default)]
+    pub away_goals: Option<i64>,
+    #[serde(default)]
+    pub played: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveStandingTeam {
+    pub team_id: i64,
+    pub name: String,
+    pub pos: i64,
+    pub played: i64,
+    pub won: i64,
+    pub drawn: i64,
+    pub lost: i64,
+    pub gf: i64,
+    pub ga: i64,
+    pub gd: i64,
+    pub pts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveLeagueLeaderItem {
+    pub player_id: i64,
+    pub name: String,
+    pub team_id: i64,
+    pub team_name: String,
+    pub apps: i64,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveLeagueLeaders {
+    #[serde(default)]
+    pub scorers: Vec<LiveLeagueLeaderItem>,
+    #[serde(default)]
+    pub assisters: Vec<LiveLeagueLeaderItem>,
+    #[serde(default)]
+    pub clean_sheets: Vec<LiveLeagueLeaderItem>,
+    #[serde(default)]
+    pub yellows: Vec<LiveLeagueLeaderItem>,
+    #[serde(default)]
+    pub reds: Vec<LiveLeagueLeaderItem>,
+    #[serde(default)]
+    pub ratings: Vec<LiveLeagueLeaderItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveLeagueStanding {
+    pub league_id: i64,
+    pub league_name: String,
+    #[serde(default)]
+    pub is_women: bool,
+    pub teams: Vec<LiveStandingTeam>,
+    #[serde(default)]
+    pub leaders: LiveLeagueLeaders,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveCompProgress {
+    pub season: i64,
+    pub comp_name: String,
+    #[serde(default)]
+    pub won_trophy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveMatchup {
+    pub home_team_id: i64,
+    pub away_team_id: i64,
+    pub home_name: String,
+    pub away_name: String,
+    pub comp_name: String,
+    pub is_home: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,12 +182,22 @@ pub struct CareerStatePayload {
     pub in_cm: bool,
     pub user_team_id: Option<i64>,
     pub user_team_name: Option<String>,
+    #[serde(default)]
+    pub user_league_id: Option<i64>,
     pub transfer_budget: Option<i64>,
     pub career_date: Option<CareerDate>,
     pub trigger_event: Option<String>,
     pub updated_at: Option<i64>,
     #[serde(default)]
     pub squad: Vec<LiveSquadPlayer>,
+    #[serde(default)]
+    pub fixtures: Vec<LiveFixture>,
+    #[serde(default)]
+    pub matchups: Vec<LiveMatchup>,
+    #[serde(default)]
+    pub standings: Vec<LiveLeagueStanding>,
+    #[serde(default)]
+    pub comp_progress: Vec<LiveCompProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

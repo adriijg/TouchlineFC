@@ -3,6 +3,12 @@
 Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores de **Touchline FC** se documentan en este archivo siguiendo el formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
 ## [Unreleased]
+### Añadido
+- **Clasificaciones en Vivo e Histórico (`src/App.tsx`, `src/App.css`, `bridge-lua/touchline_bridge.lua`, `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`):**
+  - Exportación en vivo de las tablas de todas las ligas (`leagues` + `leagueteamlinks`), progreso de copas (`career_competitionprogress`) y líderes por liga desde `GetPlayersStats()` (`Goleadores`, `Asistentes`, `Porterías a Cero`, `Amarillas`, `Rojas`, `Mejor Nota`).
+  - Pestaña **Ligas y Clasificaciones** renovada en 2 columnas (tabla clasificatoria con numeración limpia `1..N` + líderes estadísticos filtrables por liga) con modos **Clasificación en Vivo**, **Histórico** por temporada (guardado en SQLite `league_standings_history`), **Historial de Campeones / Palmarés** con escudo (`league_champions`, pre-cargado con los últimos 10 campeones de LALIGA) y **Directorio** de clubes.
+- **Pestaña Calendario (`src/App.tsx`, `src/App.css`, `bridge-lua/touchline_bridge.lua`, `src-tauri/src/bridge/mod.rs`):** vista mensual sincronizada con la fecha de EA FC 25 (`GetCurrentDate`), cruces de `competitionmatchups`, navegación por meses y banner de **Último Día de Mercado (Deadline Day)** el `31 Ago` / `31 Ene` con reloj de 24h hasta las `00:00`.
+- **Ordenación por columnas en Plantilla (`src/App.tsx`, `src/App.css`):** clic en cualquier cabecera (`Jugador`, `Pos`, `OVR`, `POT`, `PJ`, `MIN`, `G`, `A`, `xG`, `Nota`, `TA/TR`, `Salario`, `Fin`, `Estado`) para alternar orden ascendente/descendente, y clic en `Rol` (o `Auto-11`) para volver al orden de formación / arrastrar y soltar.
 
 ## [0.4.0-alpha] - 2026-12-04
 ### Añadido

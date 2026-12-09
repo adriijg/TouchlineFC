@@ -350,6 +350,17 @@ fn sync_lua_scripts_to_dir(le_dir: &PathBuf) -> Result<(PathBuf, PathBuf), AppEr
     std::fs::copy(src_dir.join("touchline_bridge.lua"), &bridge_dest)?;
     std::fs::copy(src_dir.join("touchline_autorun.lua"), &autorun_dest)?;
 
+    // Live Editor carga autoruns también desde LE.data (C:\FC 25 Live Editor\lua\autorun)
+    let le_data_dir = PathBuf::from(r"C:\FC 25 Live Editor");
+    if le_data_dir.exists() {
+        let le_data_autorun = le_data_dir.join("lua").join("autorun");
+        let _ = std::fs::create_dir_all(&le_data_autorun);
+        let _ = std::fs::copy(
+            src_dir.join("touchline_autorun.lua"),
+            le_data_autorun.join("touchline_autorun.lua"),
+        );
+    }
+
     let bridge_dir = default_bridge_dir();
     std::fs::create_dir_all(&bridge_dir)?;
     std::fs::write(
@@ -727,6 +738,209 @@ pub fn record_renewal_in_db(
     conn.execute(
         "UPDATE players SET wage = ?1, contract_until = ?2 WHERE ea_player_id = ?3",
         rusqlite::params![wage, contract_until, ea_player_id],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_standings_snapshot(
+    state: State<'_, AppState>,
+    season_label: String,
+    standings: Vec<bridge::LiveLeagueStanding>,
+) -> Result<usize, AppError> {
+    let mut guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+    let tx = conn.transaction()?;
+    let mut total = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO league_standings_history (
+                season_label, ea_league_id, league_name, is_women,
+                ea_team_id, team_name, pos, played, won, drawn, lost, gf, ga, gd, pts
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(season_label, ea_league_id, ea_team_id) DO UPDATE SET
+                league_name = excluded.league_name,
+                team_name = excluded.team_name,
+                pos = excluded.pos,
+                played = excluded.played,
+                won = excluded.won,
+                drawn = excluded.drawn,
+                lost = excluded.lost,
+                gf = excluded.gf,
+                ga = excluded.ga,
+                gd = excluded.gd,
+                pts = excluded.pts,
+                saved_at = datetime('now')",
+        )?;
+        for lg in &standings {
+            for tm in &lg.teams {
+                stmt.execute(rusqlite::params![
+                    season_label,
+                    lg.league_id,
+                    lg.league_name,
+                    if lg.is_women { 1 } else { 0 },
+                    tm.team_id,
+                    tm.name,
+                    tm.pos,
+                    tm.played,
+                    tm.won,
+                    tm.drawn,
+                    tm.lost,
+                    tm.gf,
+                    tm.ga,
+                    tm.gd,
+                    tm.pts,
+                ])?;
+                total += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(total)
+}
+
+#[tauri::command]
+pub fn list_standings_seasons(state: State<'_, AppState>) -> Result<Vec<String>, AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT season_label FROM league_standings_history ORDER BY season_label DESC",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[tauri::command]
+pub fn get_standings_history(
+    state: State<'_, AppState>,
+    season_label: String,
+) -> Result<Vec<bridge::LiveLeagueStanding>, AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT ea_league_id, league_name, is_women,
+                ea_team_id, team_name, pos, played, won, drawn, lost, gf, ga, gd, pts
+         FROM league_standings_history
+         WHERE season_label = ?1
+         ORDER BY league_name ASC, pos ASC, pts DESC, gd DESC",
+    )?;
+    let mut by_lid: std::collections::BTreeMap<i64, bridge::LiveLeagueStanding> =
+        std::collections::BTreeMap::new();
+    let mut rows = stmt.query([season_label])?;
+    while let Some(r) = rows.next()? {
+        let lid: i64 = r.get(0)?;
+        let lname: String = r.get(1)?;
+        let is_women = r.get::<_, i64>(2)? != 0;
+        let team = bridge::LiveStandingTeam {
+            team_id: r.get(3)?,
+            name: r.get(4)?,
+            pos: r.get(5)?,
+            played: r.get(6)?,
+            won: r.get(7)?,
+            drawn: r.get(8)?,
+            lost: r.get(9)?,
+            gf: r.get(10)?,
+            ga: r.get(11)?,
+            gd: r.get(12)?,
+            pts: r.get(13)?,
+        };
+        by_lid
+            .entry(lid)
+            .or_insert_with(|| bridge::LiveLeagueStanding {
+                league_id: lid,
+                league_name: lname,
+                is_women,
+                teams: Vec::new(),
+                leaders: bridge::LiveLeagueLeaders::default(),
+            })
+            .teams
+            .push(team);
+    }
+    let mut out: Vec<bridge::LiveLeagueStanding> = by_lid.into_values().collect();
+    out.sort_by(|a, b| a.league_name.cmp(&b.league_name));
+    Ok(out)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LeagueChampionRow {
+    pub season_label: String,
+    pub ea_team_id: i64,
+    pub team_name: String,
+}
+
+#[tauri::command]
+pub fn list_league_champions(
+    state: State<'_, AppState>,
+    ea_league_id: i64,
+) -> Result<Vec<LeagueChampionRow>, AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT season_label, ea_team_id, team_name
+         FROM league_champions
+         WHERE ea_league_id = ?1
+         ORDER BY season_label DESC",
+    )?;
+    let rows = stmt.query_map([ea_league_id], |r| {
+        Ok(LeagueChampionRow {
+            season_label: r.get(0)?,
+            ea_team_id: r.get(1)?,
+            team_name: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[tauri::command]
+pub fn add_league_champion(
+    state: State<'_, AppState>,
+    ea_league_id: i64,
+    season_label: String,
+    ea_team_id: i64,
+    team_name: String,
+) -> Result<(), AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "INSERT INTO league_champions (ea_league_id, season_label, ea_team_id, team_name)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(ea_league_id, season_label) DO UPDATE SET
+            ea_team_id = excluded.ea_team_id,
+            team_name = excluded.team_name",
+        rusqlite::params![ea_league_id, season_label.trim(), ea_team_id, team_name.trim()],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_league_champion(
+    state: State<'_, AppState>,
+    ea_league_id: i64,
+    season_label: String,
+) -> Result<(), AppError> {
+    let guard = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "DELETE FROM league_champions WHERE ea_league_id = ?1 AND season_label = ?2",
+        rusqlite::params![ea_league_id, season_label],
     )?;
     Ok(())
 }
