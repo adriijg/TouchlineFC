@@ -44,6 +44,12 @@ pub fn run() {
             commands::record_transfer_in_db,
             commands::get_player_by_ea_id,
             commands::record_renewal_in_db,
+            commands::save_standings_snapshot,
+            commands::list_standings_seasons,
+            commands::get_standings_history,
+            commands::list_league_champions,
+            commands::add_league_champion,
+            commands::delete_league_champion,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

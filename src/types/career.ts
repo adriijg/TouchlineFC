@@ -116,6 +116,85 @@ export interface CareerDate {
   day: number;
   month: number;
   year: number;
+  hour?: number | null;
+  minute?: number | null;
+}
+
+export interface LiveFixture {
+  day: number;
+  month: number;
+  year: number;
+  match_time?: string | null;
+  home_team_id: number;
+  away_team_id: number;
+  home_name: string;
+  away_name: string;
+  comp_name: string;
+  is_home: boolean;
+  home_goals?: number | null;
+  away_goals?: number | null;
+  played: boolean;
+}
+
+export interface LiveStandingTeam {
+  team_id: number;
+  name: string;
+  pos: number;
+  played: number;
+  won: number;
+  drawn: number;
+  lost: number;
+  gf: number;
+  ga: number;
+  gd: number;
+  pts: number;
+}
+
+export interface LiveLeagueLeaderItem {
+  player_id: number;
+  name: string;
+  team_id: number;
+  team_name: string;
+  apps: number;
+  value: number;
+}
+
+export interface LiveLeagueLeaders {
+  scorers: LiveLeagueLeaderItem[];
+  assisters: LiveLeagueLeaderItem[];
+  clean_sheets: LiveLeagueLeaderItem[];
+  yellows: LiveLeagueLeaderItem[];
+  reds: LiveLeagueLeaderItem[];
+  ratings: LiveLeagueLeaderItem[];
+}
+
+export interface LiveLeagueStanding {
+  league_id: number;
+  league_name: string;
+  is_women: boolean;
+  teams: LiveStandingTeam[];
+  leaders?: LiveLeagueLeaders;
+}
+
+export interface LiveCompProgress {
+  season: number;
+  comp_name: string;
+  won_trophy: boolean;
+}
+
+export interface LeagueChampionRow {
+  season_label: string;
+  ea_team_id: number;
+  team_name: string;
+}
+
+export interface LiveMatchup {
+  home_team_id: number;
+  away_team_id: number;
+  home_name: string;
+  away_name: string;
+  comp_name: string;
+  is_home: boolean;
 }
 
 export interface LiveCompStat {
@@ -172,11 +251,16 @@ export interface CareerStatePayload {
   in_cm: boolean;
   user_team_id: number | null;
   user_team_name: string | null;
+  user_league_id?: number | null;
   transfer_budget: number | null;
   career_date: CareerDate | null;
   trigger_event: string | null;
   updated_at: number | null;
   squad: LiveSquadPlayer[];
+  fixtures?: LiveFixture[];
+  matchups?: LiveMatchup[];
+  standings?: LiveLeagueStanding[];
+  comp_progress?: LiveCompProgress[];
 }
 
 export interface BridgeCommand {

@@ -161,6 +161,50 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             blocked_until_day INTEGER NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS league_standings_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            ea_league_id INTEGER NOT NULL,
+            league_name TEXT NOT NULL,
+            is_women INTEGER NOT NULL DEFAULT 0,
+            ea_team_id INTEGER NOT NULL,
+            team_name TEXT NOT NULL,
+            pos INTEGER NOT NULL,
+            played INTEGER NOT NULL,
+            won INTEGER NOT NULL,
+            drawn INTEGER NOT NULL,
+            lost INTEGER NOT NULL,
+            gf INTEGER NOT NULL,
+            ga INTEGER NOT NULL,
+            gd INTEGER NOT NULL,
+            pts INTEGER NOT NULL,
+            saved_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(season_label, ea_league_id, ea_team_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_lsh_season ON league_standings_history(season_label, ea_league_id);
+
+        CREATE TABLE IF NOT EXISTS league_champions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ea_league_id INTEGER NOT NULL,
+            season_label TEXT NOT NULL,
+            ea_team_id INTEGER NOT NULL,
+            team_name TEXT NOT NULL,
+            UNIQUE(ea_league_id, season_label)
+        );
+
+        INSERT OR IGNORE INTO league_champions (ea_league_id, season_label, ea_team_id, team_name) VALUES
+            (53, '2031/32', 243, 'Real Madrid'),
+            (53, '2032/33', 240, 'Atlético de Madrid'),
+            (53, '2033/34', 240, 'Atlético de Madrid'),
+            (53, '2034/35', 241, 'FC Barcelona'),
+            (53, '2035/36', 240, 'Atlético de Madrid'),
+            (53, '2036/37', 240, 'Atlético de Madrid'),
+            (53, '2037/38', 240, 'Atlético de Madrid'),
+            (53, '2038/39', 241, 'FC Barcelona'),
+            (53, '2039/40', 241, 'FC Barcelona'),
+            (53, '2040/41', 243, 'Real Madrid');
+
         CREATE INDEX IF NOT EXISTS idx_teams_league ON teams(league_id);
         CREATE INDEX IF NOT EXISTS idx_players_team ON players(team_id);
         CREATE INDEX IF NOT EXISTS idx_players_ea_id ON players(ea_player_id);

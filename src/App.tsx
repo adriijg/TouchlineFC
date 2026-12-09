@@ -16,8 +16,10 @@ import type {
   ContractNegotiationReply,
   DefaultPaths,
   ImportSummary,
+  LeagueChampionRow,
   LeagueSummary,
   LiveEditorInfo,
+  LiveLeagueStanding,
   LiveSquadPlayer,
   PlayerRow,
   TeamSummary,
@@ -31,6 +33,22 @@ import {
   getPosLine,
   posIdToLabel,
 } from "./utils/media";
+
+type SquadSortKey =
+  | "name"
+  | "pos"
+  | "ovr"
+  | "pot"
+  | "apps"
+  | "min"
+  | "goals"
+  | "assists"
+  | "xg"
+  | "rating"
+  | "cards"
+  | "wage"
+  | "contract"
+  | "status";
 
 const B_TEAM_EA_ID = 112_264;
 
@@ -200,7 +218,22 @@ function livePlayerToFallbackRow(
   };
 }
 
-type HubTab = "club" | "squad" | "market" | "leagues" | "rules";
+type HubTab = "club" | "squad" | "calendar" | "market" | "leagues" | "rules";
+
+const MONTH_NAMES_ES = [
+  "Enero",
+  "Febrero",
+  "Marzo",
+  "Abril",
+  "Mayo",
+  "Junio",
+  "Julio",
+  "Agosto",
+  "Septiembre",
+  "Octubre",
+  "Noviembre",
+  "Diciembre",
+];
 
 const POSITIONS = [
   "POR",
@@ -348,8 +381,131 @@ export function App() {
 
   const [formation, setFormation] = useState<string>("4-3-3");
   const [squadOrder, setSquadOrder] = useState<number[]>([]);
+  const [squadSort, setSquadSort] = useState<{
+    key: SquadSortKey;
+    dir: "asc" | "desc";
+  } | null>(null);
   const [dragPlayerId, setDragPlayerId] = useState<number | null>(null);
   const [dragOverPlayerId, setDragOverPlayerId] = useState<number | null>(null);
+
+  const [calViewYear, setCalViewYear] = useState<number>(2025);
+  const [calViewMonth, setCalViewMonth] = useState<number>(8);
+  const [calInitialized, setCalInitialized] = useState<boolean>(false);
+
+  const [leaguesViewMode, setLeaguesViewMode] = useState<
+    "standings" | "history" | "directory"
+  >("standings");
+  const [standingsLeagueId, setStandingsLeagueId] = useState<number | null>(null);
+  const [leaderCategory, setLeaderCategory] = useState<
+    "scorers" | "assisters" | "clean_sheets" | "yellows" | "reds" | "ratings"
+  >("scorers");
+  const [historySeasons, setHistorySeasons] = useState<string[]>([]);
+  const [selectedHistorySeason, setSelectedHistorySeason] = useState<string>("");
+  const [historyStandings, setHistoryStandings] = useState<LiveLeagueStanding[]>([]);
+  const [leagueChampions, setLeagueChampions] = useState<LeagueChampionRow[]>([]);
+  const [newChampSeason, setNewChampSeason] = useState<string>("2041/42");
+  const [newChampTeamId, setNewChampTeamId] = useState<string>("");
+
+  useEffect(() => {
+    const cd = liveState?.career_date;
+    if (cd && !calInitialized) {
+      setCalViewYear(cd.year);
+      setCalViewMonth(cd.month);
+      setCalInitialized(true);
+    }
+  }, [liveState?.career_date, calInitialized]);
+
+  async function refreshStandingsHistory(preferredSeason?: string) {
+    if (!overview) return;
+    try {
+      const seasons = await invoke<string[]>("list_standings_seasons");
+      setHistorySeasons(seasons);
+      const target = preferredSeason ?? (selectedHistorySeason || seasons[0] || "");
+      if (target) {
+        setSelectedHistorySeason(target);
+        const rows = await invoke<LiveLeagueStanding[]>("get_standings_history", {
+          seasonLabel: target,
+        });
+        setHistoryStandings(rows);
+      } else {
+        setHistoryStandings([]);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    if (overview && activeTab === "leagues" && leaguesViewMode === "history") {
+      refreshStandingsHistory();
+    }
+  }, [overview, activeTab, leaguesViewMode]);
+
+  const activeStandingLeagueId = useMemo(() => {
+    const liveLeagues = (liveState?.standings ?? []).filter(
+      (l) => (l.is_women ? 1 : 0) === genderMode
+    );
+    const sourceLeagues =
+      leaguesViewMode === "history"
+        ? historyStandings.filter((l) => (l.is_women ? 1 : 0) === genderMode)
+        : liveLeagues;
+    const found =
+      sourceLeagues.find((l) => l.league_id === standingsLeagueId) ??
+      sourceLeagues.find((l) => l.league_id === liveState?.user_league_id) ??
+      sourceLeagues[0];
+    return found?.league_id ?? liveState?.user_league_id ?? 53;
+  }, [
+    liveState?.standings,
+    liveState?.user_league_id,
+    historyStandings,
+    leaguesViewMode,
+    standingsLeagueId,
+    genderMode,
+  ]);
+
+  async function refreshLeagueChampions(lid: number) {
+    if (!overview) return;
+    try {
+      const rows = await invoke<LeagueChampionRow[]>("list_league_champions", {
+        eaLeagueId: lid,
+      });
+      setLeagueChampions(rows);
+    } catch {
+      setLeagueChampions([]);
+    }
+  }
+
+  useEffect(() => {
+    if (overview && activeTab === "leagues" && activeStandingLeagueId) {
+      refreshLeagueChampions(activeStandingLeagueId);
+    }
+  }, [overview, activeTab, activeStandingLeagueId]);
+
+  async function handleSaveStandingsSnapshot() {
+    const st = liveState?.standings ?? [];
+    if (st.length === 0) return;
+    const cd = liveState?.career_date;
+    const y = cd ? (cd.month >= 7 ? cd.year : cd.year - 1) : refYear;
+    const seasonLabel = `${y}/${String((y + 1) % 100).padStart(2, "0")}`;
+    try {
+      const count = await invoke<number>("save_standings_snapshot", {
+        seasonLabel,
+        standings: st,
+      });
+      await refreshStandingsHistory(seasonLabel);
+      setNoticeModal({
+        tone: "success",
+        title: "Clasificaciones guardadas",
+        message: `Se han archivado ${st.length} ligas (${count} equipos) en la temporada ${seasonLabel}.`,
+      });
+    } catch (err) {
+      setNoticeModal({
+        tone: "error",
+        title: "Error al guardar clasificaciones",
+        message: String(err),
+      });
+    }
+  }
 
   async function refreshLauncher() {
     try {
@@ -753,9 +909,92 @@ export function App() {
 
   function handleFormationChange(nextForm: string) {
     setFormation(nextForm);
+    setSquadSort(null);
     const nextOrder = buildFormationOrder(liveState?.squad ?? [], nextForm);
     saveSquadOrder(nextOrder, nextForm);
   }
+
+  function toggleSquadSort(key: SquadSortKey) {
+    const defaultDir: "asc" | "desc" =
+      key === "name" || key === "pos" || key === "contract" ? "asc" : "desc";
+    setSquadSort((prev) => {
+      if (!prev || prev.key !== key) return { key, dir: defaultDir };
+      if (prev.dir === defaultDir) {
+        return { key, dir: defaultDir === "desc" ? "asc" : "desc" };
+      }
+      return null;
+    });
+  }
+
+  const displayedSquad = useMemo(() => {
+    const items = orderedSquad.map((player, squadIdx) => ({ player, squadIdx }));
+    if (!squadSort) return items;
+    const { key, dir } = squadSort;
+    const mult = dir === "asc" ? 1 : -1;
+    return [...items].sort((a, b) => {
+      const pa = a.player;
+      const pb = b.player;
+      let cmp = 0;
+      switch (key) {
+        case "name":
+          cmp = (pa.name ?? "").localeCompare(pb.name ?? "", "es");
+          break;
+        case "pos":
+          cmp = posIdToLabel(pa.position_id).localeCompare(
+            posIdToLabel(pb.position_id),
+            "es"
+          );
+          break;
+        case "ovr":
+          cmp = (pa.ovr ?? 0) - (pb.ovr ?? 0);
+          break;
+        case "pot":
+          cmp = (pa.pot ?? 0) - (pb.pot ?? 0);
+          break;
+        case "apps":
+          cmp = (pa.apps ?? 0) - (pb.apps ?? 0);
+          break;
+        case "min":
+          cmp = getLiveMinutes(pa) - getLiveMinutes(pb);
+          break;
+        case "goals":
+          cmp = (pa.goals ?? 0) - (pb.goals ?? 0);
+          break;
+        case "assists":
+          cmp = (pa.assists ?? 0) - (pb.assists ?? 0);
+          break;
+        case "xg":
+          cmp = Number(getLiveXg(pa)) - Number(getLiveXg(pb));
+          break;
+        case "rating": {
+          const ra = pa.avg_rating ? (pa.avg_rating > 10 ? pa.avg_rating / 10 : pa.avg_rating) : 0;
+          const rb = pb.avg_rating ? (pb.avg_rating > 10 ? pb.avg_rating / 10 : pb.avg_rating) : 0;
+          cmp = ra - rb;
+          break;
+        }
+        case "cards": {
+          const ca = (pa.yellow_cards ?? 0) + (pa.red_cards ?? 0) * 3;
+          const cb = (pb.yellow_cards ?? 0) + (pb.red_cards ?? 0) * 3;
+          cmp = ca - cb;
+          break;
+        }
+        case "wage":
+          cmp = (pa.wage ?? 0) - (pb.wage ?? 0);
+          break;
+        case "contract":
+          cmp = (pa.contract_until ?? 9999) - (pb.contract_until ?? 9999);
+          break;
+        case "status": {
+          const sa = (pa.transfer_listed ? 2 : 0) + (pa.loan_listed ? 1 : 0);
+          const sb = (pb.transfer_listed ? 2 : 0) + (pb.loan_listed ? 1 : 0);
+          cmp = sa - sb;
+          break;
+        }
+      }
+      if (cmp !== 0) return cmp * mult;
+      return a.squadIdx - b.squadIdx;
+    });
+  }, [orderedSquad, squadSort]);
 
   function handleDropPlayer(targetPid: number) {
     if (dragPlayerId === null || dragPlayerId === targetPid) {
@@ -1289,6 +1528,17 @@ export function App() {
             title="Plantilla"
           >
             {sidebarCollapsed ? "PL" : `Plantilla (${liveState?.squad.length ?? 0})`}
+          </button>
+          <button
+            type="button"
+            className={activeTab === "calendar" ? "nav-item active" : "nav-item"}
+            onClick={() => {
+              setActiveTab("calendar");
+              setDetailPlayer(null);
+            }}
+            title="Calendario"
+          >
+            {sidebarCollapsed ? "CL" : "Calendario"}
           </button>
           <button
             type="button"
@@ -2035,25 +2285,52 @@ export function App() {
                 <thead>
                   <tr>
                     <th style={{ width: 26 }}></th>
-                    <th>Rol</th>
-                    <th>Jugador</th>
-                    <th>Pos</th>
-                    <th>OVR</th>
-                    <th>POT</th>
-                    <th>PJ</th>
-                    <th>MIN</th>
-                    <th>G</th>
-                    <th>A</th>
-                    <th>xG</th>
-                    <th>Nota</th>
-                    <th>TA/TR</th>
-                    <th>Salario</th>
-                    <th>Fin</th>
-                    <th>Estado</th>
+                    <th
+                      className={`sortable-th${squadSort === null ? " active-sort" : ""}`}
+                      onClick={() => setSquadSort(null)}
+                      title="Volver al orden de formación / XI inicial"
+                    >
+                      Rol{squadSort === null && <span className="sort-ind">●</span>}
+                    </th>
+                    {(
+                      [
+                        { key: "name", label: "Jugador" },
+                        { key: "pos", label: "Pos" },
+                        { key: "ovr", label: "OVR" },
+                        { key: "pot", label: "POT" },
+                        { key: "apps", label: "PJ" },
+                        { key: "min", label: "MIN" },
+                        { key: "goals", label: "G" },
+                        { key: "assists", label: "A" },
+                        { key: "xg", label: "xG" },
+                        { key: "rating", label: "Nota" },
+                        { key: "cards", label: "TA/TR" },
+                        { key: "wage", label: "Salario" },
+                        { key: "contract", label: "Fin" },
+                        { key: "status", label: "Estado" },
+                      ] as { key: SquadSortKey; label: string }[]
+                    ).map((col) => {
+                      const isActive = squadSort?.key === col.key;
+                      return (
+                        <th
+                          key={col.key}
+                          className={`sortable-th${isActive ? " active-sort" : ""}`}
+                          onClick={() => toggleSquadSort(col.key)}
+                          title={`Ordenar por ${col.label}`}
+                        >
+                          {col.label}
+                          {isActive && (
+                            <span className="sort-ind">
+                              {squadSort.dir === "asc" ? "▲" : "▼"}
+                            </span>
+                          )}
+                        </th>
+                      );
+                    })}
                   </tr>
                 </thead>
                 <tbody>
-                  {orderedSquad.map((p, idx) => {
+                  {displayedSquad.map(({ player: p, squadIdx: idx }) => {
                     const posLabel = posIdToLabel(p.position_id);
                     const line = getPosLine(posLabel);
                     const face = getFaceUrl(assets, p.playerid);
@@ -2105,8 +2382,18 @@ export function App() {
                       >
                         <td
                           className="drag-handle"
-                          title="Mantén pulsado y arrastra para mover"
+                          style={
+                            squadSort !== null
+                              ? { opacity: 0.25, cursor: "not-allowed" }
+                              : undefined
+                          }
+                          title={
+                            squadSort !== null
+                              ? "Pulsa en Rol o Auto-11 para volver al orden manual y arrastrar"
+                              : "Mantén pulsado y arrastra para intercambiar posición"
+                          }
                           onMouseDown={(e) => {
+                            if (squadSort !== null) return;
                             e.preventDefault();
                             e.stopPropagation();
                             setDragPlayerId(p.playerid);
@@ -2580,54 +2867,743 @@ export function App() {
           </div>
         )}
 
-        {activeTab === "leagues" && (
-          <>
-            <header className="toolbar">
-              <select
-                value={selectedLeague ?? ""}
-                onChange={(e) =>
-                  setSelectedLeague(e.target.value ? Number(e.target.value) : null)
-                }
-              >
-                <option value="">Todas las ligas ({leagues.length})</option>
-                {leagues.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.name} ({l.teams_count} clubes)
-                  </option>
-                ))}
-              </select>
-            </header>
+        {activeTab === "leagues" && (() => {
+          const liveLeagues = (liveState?.standings ?? []).filter(
+            (l) => (l.is_women ? 1 : 0) === genderMode
+          );
+          const sourceLeagues =
+            leaguesViewMode === "history"
+              ? historyStandings.filter((l) => (l.is_women ? 1 : 0) === genderMode)
+              : liveLeagues;
+          const activeStanding =
+            sourceLeagues.find((l) => l.league_id === standingsLeagueId) ??
+            sourceLeagues.find((l) => l.league_id === liveState?.user_league_id) ??
+            sourceLeagues[0] ??
+            null;
 
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Club</th>
-                    <th>Media (OVR)</th>
-                    <th>Jugadores</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {teams.map((t) => {
-                    const crest = getCrestUrl(assets, t.ea_team_id);
-                    return (
-                      <tr key={t.id}>
-                        <td>
-                          <div className="team-cell">
-                            {crest && <img src={crest} alt="" className="club-crest-xs" />}
-                            <strong>{t.name}</strong>
-                          </div>
-                        </td>
-                        <td className="num">{t.ovr}</td>
-                        <td className="num muted">{t.players_count}</td>
-                      </tr>
+          return (
+            <section className="panel-scroll form-stack">
+              <header className="section-head squad-toolbar">
+                <div>
+                  <h2>Ligas y Clasificaciones</h2>
+                  <small className="muted">
+                    Consulta las tablas reales en vivo de EA FC 25, archívalas por temporada o
+                    explora el directorio de clubes.
+                  </small>
+                </div>
+                <div className="pill-select">
+                  <button
+                    type="button"
+                    className={leaguesViewMode === "standings" ? "active" : ""}
+                    onClick={() => setLeaguesViewMode("standings")}
+                  >
+                    Clasificación en Vivo
+                  </button>
+                  <button
+                    type="button"
+                    className={leaguesViewMode === "history" ? "active" : ""}
+                    onClick={() => setLeaguesViewMode("history")}
+                  >
+                    Histórico ({historySeasons.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={leaguesViewMode === "directory" ? "active" : ""}
+                    onClick={() => setLeaguesViewMode("directory")}
+                  >
+                    Directorio
+                  </button>
+                </div>
+              </header>
+
+              {leaguesViewMode !== "directory" && (
+                <>
+                  <header className="toolbar squad-toolbar">
+                    <div className="squad-toolbar-group">
+                      {leaguesViewMode === "history" && (
+                        <select
+                          value={selectedHistorySeason}
+                          onChange={async (e) => {
+                            const s = e.target.value;
+                            setSelectedHistorySeason(s);
+                            await refreshStandingsHistory(s);
+                          }}
+                        >
+                          {historySeasons.length === 0 ? (
+                            <option value="">Sin temporadas guardadas</option>
+                          ) : (
+                            historySeasons.map((s) => (
+                              <option key={s} value={s}>
+                                Temporada {s}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      )}
+                      <select
+                        value={activeStanding?.league_id ?? ""}
+                        onChange={(e) =>
+                          setStandingsLeagueId(e.target.value ? Number(e.target.value) : null)
+                        }
+                      >
+                        {sourceLeagues.length === 0 ? (
+                          <option value="">Sin ligas sincronizadas</option>
+                        ) : (
+                          sourceLeagues.map((l) => (
+                            <option key={l.league_id} value={l.league_id}>
+                              {l.league_name} ({l.teams.length})
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    {leaguesViewMode === "standings" && (
+                      <div className="squad-toolbar-group">
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={handleSaveStandingsSnapshot}
+                          disabled={liveLeagues.length === 0}
+                        >
+                          Guardar en Histórico
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => sendBridgeAction("sync_state")}
+                        >
+                          Sincronizar FC 25
+                        </button>
+                      </div>
+                    )}
+                  </header>
+
+                  {!activeStanding ? (
+                    <div className="card">
+                      <p className="muted" style={{ margin: 0 }}>
+                        {leaguesViewMode === "history"
+                          ? "Aún no has guardado ninguna temporada en el histórico. Usa 'Guardar en Histórico' desde Clasificación en Vivo."
+                          : "Carga tu Modo Carrera en EA FC 25 y pulsa 'Sincronizar FC 25' para ver las clasificaciones reales de todas las ligas."}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="league-hub-grid">
+                      <div className="table-wrap">
+                        <table className="compact-table">
+                          <thead>
+                            <tr>
+                              <th style={{ width: 42 }}>Pos</th>
+                              <th>Club</th>
+                              <th>PJ</th>
+                              <th>G</th>
+                              <th>E</th>
+                              <th>P</th>
+                              <th>GF</th>
+                              <th>GC</th>
+                              <th>DG</th>
+                              <th>Pts</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {activeStanding.teams.map((tm, idx) => {
+                              const crest = getCrestUrl(assets, tm.team_id);
+                              const isUser = tm.team_id === liveState?.user_team_id;
+                              return (
+                                <tr
+                                  key={tm.team_id}
+                                  className={isUser ? "user-club-row" : undefined}
+                                >
+                                  <td className="num standings-pos">{idx + 1}</td>
+                                  <td>
+                                    <div className="team-cell">
+                                      {crest && (
+                                        <img src={crest} alt="" className="club-crest-xs" />
+                                      )}
+                                      <strong>{tm.name}</strong>
+                                    </div>
+                                  </td>
+                                  <td className="num">{tm.played}</td>
+                                  <td className="num">{tm.won}</td>
+                                  <td className="num muted">{tm.drawn}</td>
+                                  <td className="num muted">{tm.lost}</td>
+                                  <td className="num muted">{tm.gf}</td>
+                                  <td className="num muted">{tm.ga}</td>
+                                  <td className="num">
+                                    {tm.gd > 0 ? `+${tm.gd}` : tm.gd}
+                                  </td>
+                                  <td className="num standings-pts">{tm.pts}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div className="card form-stack">
+                        <h3 className="profile-section-title">
+                          Estadísticas de {activeStanding.league_name}
+                        </h3>
+                        <div className="leader-tabs">
+                          {(
+                            [
+                              { id: "scorers", label: "Goleadores" },
+                              { id: "assisters", label: "Asistentes" },
+                              { id: "clean_sheets", label: "P. a Cero" },
+                              { id: "yellows", label: "Amarillas" },
+                              { id: "reds", label: "Rojas" },
+                              { id: "ratings", label: "Mejor Nota" },
+                            ] as const
+                          ).map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              className={leaderCategory === tab.id ? "active" : ""}
+                              onClick={() => setLeaderCategory(tab.id)}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {(() => {
+                          const list = activeStanding.leaders?.[leaderCategory] ?? [];
+                          if (list.length === 0) {
+                            return (
+                              <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                                Sin estadísticas registradas todavía en esta categoría para{" "}
+                                {activeStanding.league_name}.
+                              </p>
+                            );
+                          }
+                          const valHeader =
+                            leaderCategory === "scorers"
+                              ? "Goles"
+                              : leaderCategory === "assisters"
+                                ? "Asist."
+                                : leaderCategory === "clean_sheets"
+                                  ? "P. Cero"
+                                  : leaderCategory === "yellows"
+                                    ? "TA"
+                                    : leaderCategory === "reds"
+                                      ? "TR"
+                                      : "Nota";
+                          return (
+                            <div className="table-wrap">
+                              <table className="compact-table">
+                                <thead>
+                                  <tr>
+                                    <th style={{ width: 32 }}>#</th>
+                                    <th>Jugador</th>
+                                    <th>Club</th>
+                                    <th>PJ</th>
+                                    <th>{valHeader}</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {list.map((it, rIdx) => {
+                                    const crest = getCrestUrl(assets, it.team_id);
+                                    const isUser = it.team_id === liveState?.user_team_id;
+                                    return (
+                                      <tr
+                                        key={`${it.player_id}-${rIdx}`}
+                                        className={isUser ? "user-club-row" : undefined}
+                                      >
+                                        <td className="num muted">{rIdx + 1}</td>
+                                        <td>
+                                          <strong>{it.name}</strong>
+                                        </td>
+                                        <td>
+                                          <div className="team-cell">
+                                            {crest && (
+                                              <img
+                                                src={crest}
+                                                alt=""
+                                                className="club-crest-xs"
+                                              />
+                                            )}
+                                            <span className="muted">{it.team_name}</span>
+                                          </div>
+                                        </td>
+                                        <td className="num muted">{it.apps}</td>
+                                        <td className="num leader-val">
+                                          {leaderCategory === "ratings"
+                                            ? formatMatchRating(it.value)
+                                            : Math.round(it.value)}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeStanding && (() => {
+                    const tallyMap = new Map<
+                      number,
+                      { team_id: number; team_name: string; titles: number }
+                    >();
+                    for (const ch of leagueChampions) {
+                      const cur = tallyMap.get(ch.ea_team_id) ?? {
+                        team_id: ch.ea_team_id,
+                        team_name: ch.team_name,
+                        titles: 0,
+                      };
+                      cur.titles += 1;
+                      tallyMap.set(ch.ea_team_id, cur);
+                    }
+                    const tally = Array.from(tallyMap.values()).sort(
+                      (a, b) => b.titles - a.titles || a.team_name.localeCompare(b.team_name, "es")
                     );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
+                    return (
+                      <div className="card form-stack">
+                        <div className="squad-toolbar">
+                          <div>
+                            <h3 className="profile-section-title" style={{ marginBottom: 2 }}>
+                              Historial de Campeones — {activeStanding.league_name}
+                            </h3>
+                            <small className="muted">
+                              Palmarés histórico de clubes ganadores de la liga con su escudo.
+                            </small>
+                          </div>
+                          <form
+                            className="squad-toolbar-group"
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              const tid =
+                                Number(newChampTeamId) ||
+                                activeStanding.teams[0]?.team_id ||
+                                0;
+                              const tm = activeStanding.teams.find((t) => t.team_id === tid);
+                              if (!tm || !newChampSeason.trim()) return;
+                              await invoke("add_league_champion", {
+                                eaLeagueId: activeStanding.league_id,
+                                seasonLabel: newChampSeason.trim(),
+                                eaTeamId: tm.team_id,
+                                teamName: tm.name,
+                              });
+                              await refreshLeagueChampions(activeStanding.league_id);
+                            }}
+                          >
+                            <input
+                              type="text"
+                              value={newChampSeason}
+                              onChange={(e) => setNewChampSeason(e.target.value)}
+                              placeholder="2041/42"
+                              style={{ width: 88, padding: "6px 8px" }}
+                            />
+                            <select
+                              value={newChampTeamId || String(activeStanding.teams[0]?.team_id ?? "")}
+                              onChange={(e) => setNewChampTeamId(e.target.value)}
+                            >
+                              {activeStanding.teams.map((t) => (
+                                <option key={t.team_id} value={t.team_id}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button type="submit" className="btn-secondary">
+                              + Añadir campeón
+                            </button>
+                          </form>
+                        </div>
+
+                        {tally.length > 0 && (
+                          <div className="champions-tally">
+                            {tally.map((t) => {
+                              const crest = getCrestUrl(assets, t.team_id);
+                              return (
+                                <div key={t.team_id} className="champion-tally-chip">
+                                  {crest && (
+                                    <img src={crest} alt="" className="club-crest-xs" />
+                                  )}
+                                  <span>{t.team_name}</span>
+                                  <strong>×{t.titles}</strong>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {leagueChampions.length === 0 ? (
+                          <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                            No hay campeones registrados todavía para {activeStanding.league_name}.
+                            Añade el primer ganador arriba.
+                          </p>
+                        ) : (
+                          <div className="champions-grid">
+                            {leagueChampions.map((ch) => {
+                              const crest = getCrestUrl(assets, ch.ea_team_id);
+                              return (
+                                <div
+                                  key={`${ch.season_label}-${ch.ea_team_id}`}
+                                  className="champion-season-card"
+                                >
+                                  <div className="team-cell">
+                                    {crest && (
+                                      <img src={crest} alt="" className="club-crest-xs" />
+                                    )}
+                                    <strong>{ch.team_name}</strong>
+                                  </div>
+                                  <div className="squad-toolbar-group">
+                                    <span className="champion-season-badge">
+                                      {ch.season_label}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn-link"
+                                      title="Eliminar registro"
+                                      onClick={async () => {
+                                        await invoke("delete_league_champion", {
+                                          eaLeagueId: activeStanding.league_id,
+                                          seasonLabel: ch.season_label,
+                                        });
+                                        await refreshLeagueChampions(activeStanding.league_id);
+                                      }}
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </>
+              )}
+
+              {leaguesViewMode === "directory" && (
+                <>
+                  <header className="toolbar">
+                    <select
+                      value={selectedLeague ?? ""}
+                      onChange={(e) =>
+                        setSelectedLeague(e.target.value ? Number(e.target.value) : null)
+                      }
+                    >
+                      <option value="">Todas las ligas ({leagues.length})</option>
+                      {leagues.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.name} ({l.teams_count} clubes)
+                        </option>
+                      ))}
+                    </select>
+                  </header>
+
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Club</th>
+                          <th>Media (OVR)</th>
+                          <th>Jugadores</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {teams.map((t) => {
+                          const crest = getCrestUrl(assets, t.ea_team_id);
+                          return (
+                            <tr key={t.id}>
+                              <td>
+                                <div className="team-cell">
+                                  {crest && <img src={crest} alt="" className="club-crest-xs" />}
+                                  <strong>{t.name}</strong>
+                                </div>
+                              </td>
+                              <td className="num">{t.ovr}</td>
+                              <td className="num muted">{t.players_count}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </section>
+          );
+        })()}
+
+        {activeTab === "calendar" && (() => {
+          const cd = liveState?.career_date;
+          const isSummerOpen = cd ? cd.month === 7 || cd.month === 8 : false;
+          const isWinterOpen = cd ? cd.month === 1 : false;
+          const isDeadlineDay = cd
+            ? (cd.month === 8 && cd.day === 31) || (cd.month === 1 && cd.day === 31)
+            : false;
+
+          const daysInMonth = new Date(calViewYear, calViewMonth, 0).getDate();
+          // Lunes = 0 ... Domingo = 6
+          const firstJsDay = new Date(calViewYear, calViewMonth - 1, 1).getDay();
+          const leadingEmpty = (firstJsDay + 6) % 7;
+
+          const fixtures = liveState?.fixtures ?? [];
+          const fixturesInMonth = fixtures.filter(
+            (f) => f.year === calViewYear && f.month === calViewMonth
+          );
+
+          const shiftCalMonth = (delta: number) => {
+            let m = calViewMonth + delta;
+            let y = calViewYear;
+            if (m < 1) {
+              m = 12;
+              y -= 1;
+            } else if (m > 12) {
+              m = 1;
+              y += 1;
+            }
+            setCalViewYear(y);
+            setCalViewMonth(m);
+          };
+
+          const hasExactHour = typeof cd?.hour === "number" && cd.hour >= 0 && cd.hour <= 24;
+          const hoursLeft = hasExactHour ? Math.max(0, 24 - (cd!.hour as number)) : 24;
+          const minsLeft =
+            hasExactHour && typeof cd?.minute === "number" && cd.minute > 0
+              ? 60 - cd.minute
+              : 0;
+          const clockText = hasExactHour
+            ? `${String(minsLeft > 0 ? Math.max(0, hoursLeft - 1) : hoursLeft).padStart(2, "0")}:${String(minsLeft).padStart(2, "0")}`
+            : "24:00 → 00:00";
+
+          return (
+            <section className="panel-scroll form-stack">
+              <header className="section-head">
+                <div>
+                  <h2>Calendario del Modo Carrera</h2>
+                  <small className="muted">
+                    {cd
+                      ? `Fecha actual en EA FC 25: ${cd.day} de ${MONTH_NAMES_ES[cd.month - 1] ?? cd.month} de ${cd.year}`
+                      : "Carga tu Modo Carrera y pulsa Sincronizar FC 25 para ver la fecha actual."}
+                  </small>
+                </div>
+                <div className="squad-toolbar-group">
+                  {cd && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => {
+                        setCalViewYear(cd.year);
+                        setCalViewMonth(cd.month);
+                      }}
+                    >
+                      Ir a hoy ({cd.day}/{cd.month}/{cd.year})
+                    </button>
+                  )}
+                  <button type="button" onClick={() => sendBridgeAction("sync_state")}>
+                    Sincronizar FC 25
+                  </button>
+                </div>
+              </header>
+
+              {isDeadlineDay && cd && (
+                <div className="deadline-banner">
+                  <div>
+                    <strong style={{ color: "#fbbf24", fontSize: "1.02rem" }}>
+                      ÚLTIMO DÍA DE MERCADO (DEADLINE DAY)
+                    </strong>
+                    <div className="muted" style={{ fontSize: "0.86rem", marginTop: 2 }}>
+                      {cd.month === 8 ? "Cierre de mercado de verano" : "Cierre de mercado de invierno"} ·{" "}
+                      El reloj corre hasta las <strong>00:00</strong>.
+                    </div>
+                  </div>
+                  <div className="deadline-clock">
+                    <span className="deadline-clock-digits">{clockText}</span>
+                    <small className="muted">
+                      {hasExactHour ? "Tiempo restante hasta 00:00" : "Ventana de 24h activa"}
+                    </small>
+                  </div>
+                </div>
+              )}
+
+              {!isDeadlineDay && cd && (
+                <div className="card" style={{ padding: "10px 14px" }}>
+                  <strong>
+                    {isSummerOpen
+                      ? `Mercado de Verano abierto (${31 - cd.day} día(s) para el cierre)`
+                      : isWinterOpen
+                        ? `Mercado de Invierno abierto (${31 - cd.day} día(s) para el cierre)`
+                        : "Mercado de fichajes cerrado"}
+                  </strong>
+                  <small className="muted" style={{ display: "block", marginTop: 2 }}>
+                    {isSummerOpen
+                      ? "El 31 de Agosto se activará el reloj de 24h hasta las 00:00."
+                      : isWinterOpen
+                        ? "El 31 de Enero se activará el reloj de 24h hasta las 00:00."
+                        : cd.month < 7
+                          ? "Próxima ventana: 1 de Julio (Mercado de Verano)."
+                          : "Próxima ventana: 1 de Enero (Mercado de Invierno)."}
+                  </small>
+                </div>
+              )}
+
+              <div className="calendar-split">
+                <div className="card">
+                  <div className="cal-nav">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => shiftCalMonth(-1)}
+                    >
+                      ← Mes anterior
+                    </button>
+                    <strong>
+                      {MONTH_NAMES_ES[calViewMonth - 1] ?? calViewMonth} {calViewYear}
+                    </strong>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => shiftCalMonth(1)}
+                    >
+                      Mes siguiente →
+                    </button>
+                  </div>
+
+                  <div className="cal-grid">
+                    {["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"].map((d) => (
+                      <div key={d} className="cal-weekday">
+                        {d}
+                      </div>
+                    ))}
+                    {Array.from({ length: leadingEmpty }, (_, i) => (
+                      <div key={`empty-${i}`} className="cal-day is-empty" />
+                    ))}
+                    {Array.from({ length: daysInMonth }, (_, i) => {
+                      const dNum = i + 1;
+                      const isToday =
+                        cd?.year === calViewYear &&
+                        cd?.month === calViewMonth &&
+                        cd?.day === dNum;
+                      const isDayDeadline =
+                        (calViewMonth === 8 && dNum === 31) ||
+                        (calViewMonth === 1 && dNum === 31);
+                      const dayFixtures = fixturesInMonth.filter((f) => f.day === dNum);
+                      const cls = [
+                        "cal-day",
+                        isToday ? "is-today" : "",
+                        isDayDeadline ? "is-deadline" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ");
+                      return (
+                        <div key={dNum} className={cls}>
+                          <div className="cal-day-head">
+                            <span>{dNum}</span>
+                            {isToday && <span className="cal-tag cal-tag-today">HOY</span>}
+                          </div>
+                          {isDayDeadline && (
+                            <span className="cal-tag cal-tag-deadline">
+                              DEADLINE 24h
+                            </span>
+                          )}
+                          {dayFixtures.map((fx, fi) => {
+                            const rival = fx.is_home ? fx.away_name : fx.home_name;
+                            const prefix = fx.is_home ? "vs" : "@";
+                            return (
+                              <span
+                                key={fi}
+                                className="cal-tag cal-tag-match"
+                                title={`${fx.comp_name}: ${fx.home_name} - ${fx.away_name}`}
+                              >
+                                {prefix} {rival}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="card form-stack">
+                  <h3 className="profile-section-title">Próximos Partidos</h3>
+                  {fixtures.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                      EA FC 25 no expone las fechas de los próximos partidos de Modo Carrera en{" "}
+                      <code>LE.db</code>. Aquí aparecerán los cruces sorteados (abajo) y el
+                      historial de partidos que vayas completando.
+                    </p>
+                  ) : (
+                    <ul className="fixture-list">
+                      {fixtures.slice(0, 10).map((fx, idx) => (
+                        <li key={idx} className="fixture-item">
+                          <div className="fixture-item-top">
+                            <span>
+                              {fx.day}/{fx.month}/{fx.year}
+                              {fx.match_time ? ` · ${fx.match_time}` : ""}
+                            </span>
+                            <span>{fx.comp_name}</span>
+                          </div>
+                          <strong>
+                            {fx.home_name}{" "}
+                            {fx.played && fx.home_goals !== null && fx.away_goals !== null
+                              ? `${fx.home_goals} - ${fx.away_goals}`
+                              : "vs"}{" "}
+                            {fx.away_name}
+                          </strong>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {(liveState?.matchups?.length ?? 0) > 0 && (
+                    <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                      <h4 style={{ margin: "0 0 8px", fontSize: "0.85rem" }}>
+                        Cruces de Competición (sin fecha asignada)
+                      </h4>
+                      <ul className="fixture-list">
+                        {liveState!.matchups!.slice(0, 8).map((mx, idx) => (
+                          <li key={idx} className="fixture-item">
+                            <div className="fixture-item-top">
+                              <span>{mx.is_home ? "Local" : "Visitante"}</span>
+                              <span>{mx.comp_name}</span>
+                            </div>
+                            <strong>
+                              {mx.home_name} vs {mx.away_name}
+                            </strong>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                    <h4 style={{ margin: "0 0 8px", fontSize: "0.85rem" }}>
+                      Fechas clave de mercado
+                    </h4>
+                    <ul className="fixture-list">
+                      <li className="fixture-item">
+                        <div className="fixture-item-top">
+                          <span>1 Jul – 31 Ago</span>
+                          <span>Verano</span>
+                        </div>
+                        <small className="muted">
+                          Último día (31 Ago): reloj de 24h hasta las 00:00.
+                        </small>
+                      </li>
+                      <li className="fixture-item">
+                        <div className="fixture-item-top">
+                          <span>1 Ene – 31 Ene</span>
+                          <span>Invierno</span>
+                        </div>
+                        <small className="muted">
+                          Último día (31 Ene): reloj de 24h hasta las 00:00.
+                        </small>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {activeTab === "rules" && (
           <section className="panel-scroll form-stack">

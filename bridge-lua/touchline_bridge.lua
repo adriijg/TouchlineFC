@@ -103,7 +103,8 @@ local function collect_user_squad(user_team_id)
             or (cf.releaseclause and "releaseclause")
             or (cf.buyoutclause and "buyoutclause")
             or nil
-        local f_role = (cf.squadrole and "squadrole")
+        local f_role = (cf.playerrole and "playerrole")
+            or (cf.squadrole and "squadrole")
             or (cf.player_role and "player_role")
             or (cf.role and "role")
             or (cf.teamrole and "teamrole")
@@ -462,22 +463,452 @@ local function export_career_state(trigger_event)
     if GetCurrentDate then
         local ok_d, d = pcall(GetCurrentDate)
         if ok_d and type(d) == "table" then
-            cdate = { day = d.day, month = d.month, year = d.year }
+            cdate = {
+                day = d.day,
+                month = d.month,
+                year = d.year,
+                hour = tonumber(d.hour or d.hours),
+                minute = tonumber(d.minute or d.minutes),
+            }
         end
     end
 
+    local fixtures = {}
+    if user_team_id and user_team_id > 0 and LE and LE.db then
+        local function ea_days_to_ymd(days)
+            -- 1582-10-15 -> Julian Day Number 2299161
+            local jdn = math.floor(days) + 2299161
+            local a = jdn + 32044
+            local b = math.floor((4 * a + 3) / 146097)
+            local c = a - math.floor((146097 * b) / 4)
+            local d = math.floor((4 * c + 3) / 1461)
+            local e = c - math.floor((1461 * d) / 4)
+            local m = math.floor((5 * e + 2) / 153)
+            local day = e - math.floor((153 * m + 2) / 5) + 1
+            local month = m + 3 - 12 * math.floor(m / 10)
+            local year = 100 * b + d - 4800 + math.floor(m / 10)
+            return { year = year, month = month, day = day }
+        end
+
+        local function unpack_ea_date(raw_val)
+            local n = tonumber(raw_val)
+            if not n or n <= 0 then return nil end
+            if n >= 19000101 and n <= 21001231 then
+                local y = math.floor(n / 10000)
+                local m = math.floor((n % 10000) / 100)
+                local day = n % 100
+                return { year = y, month = m, day = day }
+            end
+            if n >= 100000 and n <= 250000 then
+                return ea_days_to_ymd(n)
+            end
+            return nil
+        end
+
+        local ftbl = LE.db:GetTable("fixtures")
+        if ftbl and ftbl.fields then
+            local ff = ftbl.fields
+            local f_h = ff.hometeamid and "hometeamid" or nil
+            local f_a = ff.awayteamid and "awayteamid" or nil
+            if f_h and f_a then
+                local r = safe_first_record(ftbl)
+                while r > 0 and #fixtures < 40 do
+                    local ok_h, hid = pcall(function() return tonumber(ftbl:GetRecordFieldValue(r, f_h)) end)
+                    local ok_a, aid = pcall(function() return tonumber(ftbl:GetRecordFieldValue(r, f_a)) end)
+                    if ok_h and ok_a and (hid == user_team_id or aid == user_team_id) then
+                        local fd, fm, fy = nil, nil, nil
+                        if ff.fixturedate then
+                            local ok_dt, dt_raw = pcall(function() return ftbl:GetRecordFieldValue(r, "fixturedate") end)
+                            if ok_dt then
+                                local u = unpack_ea_date(dt_raw)
+                                if u then fd, fm, fy = u.day, u.month, u.year end
+                            end
+                        end
+                        local mtime = nil
+                        if ff.fixturetime then
+                            local ok_tm, tm_raw = pcall(function() return tonumber(ftbl:GetRecordFieldValue(r, "fixturetime")) end)
+                            if ok_tm and tm_raw and tm_raw >= 0 then
+                                local hh = math.floor(tm_raw / 3600) % 24
+                                local mm = math.floor((tm_raw % 3600) / 60)
+                                mtime = string.format("%02d:%02d", hh, mm)
+                            end
+                        end
+                        local hname = (GetTeamName and pcall(GetTeamName, hid)) and GetTeamName(hid) or ("Equipo #" .. tostring(hid))
+                        local aname = (GetTeamName and pcall(GetTeamName, aid)) and GetTeamName(aid) or ("Equipo #" .. tostring(aid))
+                        local cname = "Partido"
+                        if ff.competitionid then
+                            local ok_c, cid = pcall(function() return tonumber(ftbl:GetRecordFieldValue(r, "competitionid")) end)
+                            if ok_c and cid and cid > 0 then
+                                if GetCompetitionNameByID then
+                                    local ok_cn, cn = pcall(GetCompetitionNameByID, cid)
+                                    if ok_cn and type(cn) == "string" and cn ~= "" and not cn:match("^C%d+$") then
+                                        cname = cn
+                                    end
+                                end
+                                if cname == "Partido" and GetCompetitionNameByObjID then
+                                    local ok_cn, cn = pcall(GetCompetitionNameByObjID, cid)
+                                    if ok_cn and type(cn) == "string" and cn ~= "" then cname = cn end
+                                end
+                            end
+                        end
+                        if fd and fm and fy then
+                            table.insert(fixtures, {
+                                day = fd,
+                                month = fm,
+                                year = fy,
+                                match_time = mtime,
+                                home_team_id = hid,
+                                away_team_id = aid,
+                                home_name = hname,
+                                away_name = aname,
+                                comp_name = cname,
+                                is_home = (hid == user_team_id),
+                                played = false,
+                            })
+                        end
+                    end
+                    r = ftbl:GetNextValidRecord()
+                end
+            end
+        end
+
+        local matchups = {}
+        local cmtbl = LE.db:GetTable("competitionmatchups")
+        if cmtbl and cmtbl.fields and cmtbl.fields.hometeamid and cmtbl.fields.awayteamid then
+            local r = safe_first_record(cmtbl)
+            while r > 0 and #matchups < 20 do
+                local ok_h, hid = pcall(function() return tonumber(cmtbl:GetRecordFieldValue(r, "hometeamid")) end)
+                local ok_a, aid = pcall(function() return tonumber(cmtbl:GetRecordFieldValue(r, "awayteamid")) end)
+                if ok_h and ok_a and (hid == user_team_id or aid == user_team_id) then
+                    local hname = (GetTeamName and pcall(GetTeamName, hid)) and GetTeamName(hid) or ("Equipo #" .. tostring(hid))
+                    local aname = (GetTeamName and pcall(GetTeamName, aid)) and GetTeamName(aid) or ("Equipo #" .. tostring(aid))
+                    local cname = "Competición"
+                    if cmtbl.fields.competitionid then
+                        local ok_c, cid = pcall(function() return tonumber(cmtbl:GetRecordFieldValue(r, "competitionid")) end)
+                        if ok_c and cid and cid > 0 and GetCompetitionNameByID then
+                            local ok_cn, cn = pcall(GetCompetitionNameByID, cid)
+                            if ok_cn and type(cn) == "string" and cn ~= "" and not cn:match("^C%d+$") then
+                                cname = cn
+                            end
+                        end
+                    end
+                    table.insert(matchups, {
+                        home_team_id = hid,
+                        away_team_id = aid,
+                        home_name = hname,
+                        away_name = aname,
+                        comp_name = cname,
+                        is_home = (hid == user_team_id),
+                    })
+                end
+                r = cmtbl:GetNextValidRecord()
+            end
+        end
+        TOUCHLINE_MATCHUPS_TMP = matchups
+    end
+
+    local matchups = TOUCHLINE_MATCHUPS_TMP or {}
+    TOUCHLINE_MATCHUPS_TMP = nil
     local squad = collect_user_squad(user_team_id)
+
+    -- Clasificaciones en vivo de todas las ligas (leagues + leagueteamlinks)
+    local standings = {}
+    local user_league_id = nil
+    if LE and LE.db then
+        local league_meta = {}
+        local intl_leagues = { [78] = true, [2136] = true, [383] = true }
+        local lg_tbl = LE.db:GetTable("leagues")
+        if lg_tbl and lg_tbl.fields and lg_tbl.fields.leagueid then
+            local lf = lg_tbl.fields
+            local r = safe_first_record(lg_tbl)
+            while r > 0 do
+                local ok_l, lid = pcall(function() return tonumber(lg_tbl:GetRecordFieldValue(r, "leagueid")) end)
+                if ok_l and lid and lid > 0 then
+                    local is_intl = false
+                    if lf.isinternationalleague then
+                        local ok_i, iv = pcall(function() return tonumber(lg_tbl:GetRecordFieldValue(r, "isinternationalleague")) end)
+                        if ok_i and iv == 1 then is_intl = true end
+                    end
+                    if is_intl then
+                        intl_leagues[lid] = true
+                    else
+                        local lname = nil
+                        if GetCompetitionNameByID then
+                            local ok_cn, cn = pcall(GetCompetitionNameByID, lid)
+                            if ok_cn and type(cn) == "string" and cn ~= "" and not cn:match("^C%d+$") then
+                                lname = cn
+                            end
+                        end
+                        if (not lname or lname == "") and lf.leaguename then
+                            local ok_ln, ln = pcall(function() return tostring(lg_tbl:GetRecordFieldValue(r, "leaguename")) end)
+                            if ok_ln and ln ~= "" and ln ~= "nil" then lname = ln end
+                        end
+                        local is_women = false
+                        if lf.iswomencompetition then
+                            local ok_w, wv = pcall(function() return tonumber(lg_tbl:GetRecordFieldValue(r, "iswomencompetition")) end)
+                            if ok_w and wv == 1 then is_women = true end
+                        end
+                        league_meta[lid] = {
+                            name = lname or ("Liga #" .. tostring(lid)),
+                            is_women = is_women,
+                        }
+                    end
+                end
+                r = lg_tbl:GetNextValidRecord()
+            end
+        end
+
+        local standings_by_lid = {}
+        local team_to_lid = {}
+        local ltl_tbl = LE.db:GetTable("leagueteamlinks")
+        if ltl_tbl and ltl_tbl.fields and ltl_tbl.fields.leagueid and ltl_tbl.fields.teamid then
+            local tf = ltl_tbl.fields
+            local function rnum(rec, fname)
+                if not fname or not tf[fname] then return 0 end
+                local ok_v, v = pcall(function() return tonumber(ltl_tbl:GetRecordFieldValue(rec, fname)) end)
+                return (ok_v and v) and v or 0
+            end
+            local r = safe_first_record(ltl_tbl)
+            while r > 0 do
+                local lid = rnum(r, "leagueid")
+                local tid = rnum(r, "teamid")
+                if lid > 0 and tid > 0 and not intl_leagues[lid] and tid ~= 111592 and tid ~= 131368 and tid ~= 112264 then
+                    team_to_lid[tid] = lid
+                    if not standings_by_lid[lid] then
+                        local meta = league_meta[lid]
+                        standings_by_lid[lid] = {
+                            league_id = lid,
+                            league_name = (meta and meta.name) or ("Liga #" .. tostring(lid)),
+                            is_women = (meta and meta.is_women) or false,
+                            teams = {},
+                            leaders = {
+                                scorers = {},
+                                assisters = {},
+                                clean_sheets = {},
+                                yellows = {},
+                                reds = {},
+                                ratings = {},
+                            },
+                        }
+                    end
+                    local w = rnum(r, "homewins") + rnum(r, "awaywins")
+                    local d = rnum(r, "homedraws") + rnum(r, "awaydraws")
+                    local l = rnum(r, "homelosses") + rnum(r, "awaylosses")
+                    local gf = rnum(r, "homegf") + rnum(r, "awaygf")
+                    local ga = rnum(r, "homega") + rnum(r, "awayga")
+                    local nmp = rnum(r, "nummatchesplayed")
+                    local played = (nmp > 0) and nmp or (w + d + l)
+                    local pos = rnum(r, "currenttableposition")
+                    local pts = rnum(r, "points")
+                    local tname = (GetTeamName and pcall(GetTeamName, tid)) and GetTeamName(tid) or ("Equipo #" .. tostring(tid))
+                    table.insert(standings_by_lid[lid].teams, {
+                        team_id = tid,
+                        name = tname,
+                        pos = pos,
+                        played = played,
+                        won = w,
+                        drawn = d,
+                        lost = l,
+                        gf = gf,
+                        ga = ga,
+                        gd = gf - ga,
+                        pts = pts,
+                    })
+                    if user_team_id and tid == user_team_id then
+                        user_league_id = lid
+                    end
+                end
+                r = ltl_tbl:GetNextValidRecord()
+            end
+        end
+
+        -- Líderes estadísticos por liga desde GetPlayersStats()
+        if GetPlayersStats then
+            local gk_pids = {}
+            local pl_tbl = LE.db:GetTable("players")
+            if pl_tbl and pl_tbl.fields and pl_tbl.fields.playerid and pl_tbl.fields.preferredposition1 then
+                local pr = safe_first_record(pl_tbl)
+                while pr > 0 do
+                    local ok_p, ppid = pcall(function() return tonumber(pl_tbl:GetRecordFieldValue(pr, "playerid")) end)
+                    local ok_pos, ppos = pcall(function() return tonumber(pl_tbl:GetRecordFieldValue(pr, "preferredposition1")) end)
+                    if ok_p and ok_pos and ppid and ppos == 0 then
+                        gk_pids[ppid] = true
+                    end
+                    pr = pl_tbl:GetNextValidRecord()
+                end
+            end
+
+            local ok_gs, all_ps = pcall(GetPlayersStats)
+            if ok_gs and type(all_ps) == "table" then
+                local per_league_rows = {}
+                local team_names_cache = {}
+                local function get_tname(tid)
+                    if not team_names_cache[tid] then
+                        team_names_cache[tid] = (GetTeamName and pcall(GetTeamName, tid)) and GetTeamName(tid) or ("Equipo #" .. tostring(tid))
+                    end
+                    return team_names_cache[tid]
+                end
+
+                for _, st in ipairs(all_ps) do
+                    local tid = tonumber(st.teamid)
+                    local pid = tonumber(st.playerid)
+                    local lid = tid and team_to_lid[tid] or nil
+                    if lid and pid and standings_by_lid[lid] then
+                        local lg = standings_by_lid[lid]
+                        local cid = tonumber(st.compobjid or st.competitionid or st.tournamentid)
+                        local cname = nil
+                        if cid and cid > 0 and GetCompetitionNameByObjID then
+                            local ok_cn, cn = pcall(GetCompetitionNameByObjID, cid)
+                            if ok_cn and type(cn) == "string" and cn ~= "" then cname = cn end
+                        end
+                        -- Si conocemos el nombre de competición y no coincide con el de la liga (ej. Champions/Copa), omitir de la tabla liguera
+                        local is_same_league = (not cname) or (cname == lg.league_name) or cname:match("^C%d+$")
+                        if is_same_league then
+                            local apps = tonumber(st.app) or 0
+                            local goals = tonumber(st.goals) or 0
+                            local assists = tonumber(st.assists) or 0
+                            local cs = tonumber(st.clean_sheets or st.cleansheets) or 0
+                            local yc = tonumber(st.yellow) or 0
+                            local rc = tonumber(st.red) or 0
+                            local avg_raw = tonumber(st.avg) or 0
+                            local rating = (apps > 0 and avg_raw > 0) and (math.floor((avg_raw / apps) * 100 + 0.5) / 100) or 0
+                            if apps > 0 or goals > 0 or assists > 0 or yc > 0 or rc > 0 or cs > 0 then
+                                per_league_rows[lid] = per_league_rows[lid] or {}
+                                local pname = (GetPlayerName and pcall(GetPlayerName, pid)) and GetPlayerName(pid) or ("Jugador #" .. tostring(pid))
+                                table.insert(per_league_rows[lid], {
+                                    player_id = pid,
+                                    name = pname,
+                                    team_id = tid,
+                                    team_name = get_tname(tid),
+                                    is_gk = (gk_pids[pid] == true),
+                                    apps = apps,
+                                    goals = goals,
+                                    assists = assists,
+                                    clean_sheets = cs,
+                                    yellow_cards = yc,
+                                    red_cards = rc,
+                                    avg_rating = rating,
+                                })
+                            end
+                        end
+                    end
+                end
+
+                local function top_n(rows, field, min_val, limit, only_gk)
+                    local filtered = {}
+                    for _, r in ipairs(rows) do
+                        if (r[field] or 0) >= min_val and (not only_gk or r.is_gk) then
+                            table.insert(filtered, r)
+                        end
+                    end
+                    table.sort(filtered, function(a, b)
+                        if a[field] ~= b[field] then return a[field] > b[field] end
+                        if a.apps ~= b.apps then return a.apps < b.apps end
+                        return a.name < b.name
+                    end)
+                    local out = {}
+                    for i = 1, math.min(limit, #filtered) do
+                        local item = filtered[i]
+                        table.insert(out, {
+                            player_id = item.player_id,
+                            name = item.name,
+                            team_id = item.team_id,
+                            team_name = item.team_name,
+                            apps = item.apps,
+                            value = item[field],
+                        })
+                    end
+                    return out
+                end
+
+                for lid, rows in pairs(per_league_rows) do
+                    local lg = standings_by_lid[lid]
+                    lg.leaders = {
+                        scorers = top_n(rows, "goals", 1, 15, false),
+                        assisters = top_n(rows, "assists", 1, 15, false),
+                        clean_sheets = top_n(rows, "clean_sheets", 1, 12, true),
+                        yellows = top_n(rows, "yellow_cards", 1, 12, false),
+                        reds = top_n(rows, "red_cards", 1, 12, false),
+                        ratings = top_n(rows, "avg_rating", 1, 12, false),
+                    }
+                end
+            end
+        end
+
+        for _, lg in pairs(standings_by_lid) do
+            if #lg.teams >= 2 then
+                table.sort(lg.teams, function(a, b)
+                    if a.pts ~= b.pts then return a.pts > b.pts end
+                    if a.gd ~= b.gd then return a.gd > b.gd end
+                    if a.gf ~= b.gf then return a.gf > b.gf end
+                    if a.pos > 0 and b.pos > 0 and a.pos ~= b.pos then return a.pos < b.pos end
+                    return a.name < b.name
+                end)
+                for idx, tm in ipairs(lg.teams) do
+                    tm.pos = idx
+                end
+                table.insert(standings, lg)
+            end
+        end
+        table.sort(standings, function(a, b) return a.league_name < b.league_name end)
+    end
+
+    local comp_progress = {}
+    if user_team_id and user_team_id > 0 and LE and LE.db then
+        local cp_tbl = LE.db:GetTable("career_competitionprogress")
+        if cp_tbl and cp_tbl.fields and cp_tbl.fields.teamid then
+            local cpf = cp_tbl.fields
+            local r = safe_first_record(cp_tbl)
+            while r > 0 do
+                local ok_t, tid = pcall(function() return tonumber(cp_tbl:GetRecordFieldValue(r, "teamid")) end)
+                if ok_t and tid == user_team_id then
+                    local objid = cpf.compobjid and (pcall(function() return tonumber(cp_tbl:GetRecordFieldValue(r, "compobjid")) end) and tonumber(cp_tbl:GetRecordFieldValue(r, "compobjid")) or 0) or 0
+                    local season = cpf.season and (tonumber(cp_tbl:GetRecordFieldValue(r, "season")) or 1) or 1
+                    local won = cpf.hasteamwon and (tonumber(cp_tbl:GetRecordFieldValue(r, "hasteamwon")) == 1) or false
+                    local cname = nil
+                    if objid > 0 and GetCompetitionNameByObjID then
+                        local ok_cn, cn = pcall(GetCompetitionNameByObjID, objid)
+                        if ok_cn and type(cn) == "string" and cn ~= "" and not cn:match("^C%d+$") then cname = cn end
+                    end
+                    if not cname and cpf.compshortname then
+                        local ok_sn, sn = pcall(function() return tostring(cp_tbl:GetRecordFieldValue(r, "compshortname")) end)
+                        if ok_sn and sn ~= "" and sn ~= "nil" then
+                            local stripped = sn:match("^C(%d+)$")
+                            if stripped and GetCompetitionNameByID then
+                                local ok_cn, cn = pcall(GetCompetitionNameByID, tonumber(stripped))
+                                if ok_cn and type(cn) == "string" and cn ~= "" then cname = cn end
+                            end
+                            if not cname then cname = sn end
+                        end
+                    end
+                    if cname then
+                        table.insert(comp_progress, {
+                            season = season,
+                            comp_name = cname,
+                            won_trophy = won,
+                        })
+                    end
+                end
+                r = cp_tbl:GetNextValidRecord()
+            end
+        end
+    end
 
     local ok_w, err_w = write_json_atomic(STATE_FILE, {
         schema_version = 1,
         in_cm = true,
         user_team_id = user_team_id,
         user_team_name = user_team_name,
+        user_league_id = user_league_id,
         transfer_budget = transfer_budget,
         career_date = cdate,
         trigger_event = trigger_event or "manual",
         updated_at = safe_time(),
         squad = squad,
+        fixtures = fixtures,
+        matchups = matchups,
+        standings = standings,
+        comp_progress = comp_progress,
     })
 
     if ok_w then

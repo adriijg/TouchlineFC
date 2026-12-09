@@ -7,9 +7,10 @@ $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($LeScriptsDir)) {
     $candidates = @(
+        "F:\Programas\FC 25 LE v25.4.1\lua\scripts",
+        "D:\Programas\FC 25 LE v25.4.1\lua\scripts",
         "C:\FC 25 Live Editor\lua\scripts",
-        "C:\Program Files\FC 25 Live Editor\lua\scripts",
-        "D:\Programas\FC 25 LE v25.4.1\lua\scripts"
+        "C:\Program Files\FC 25 Live Editor\lua\scripts"
     )
     foreach ($c in $candidates) {
         if (Test-Path $c) {
@@ -47,6 +48,14 @@ $autorunSrc = Join-Path $BridgeLuaDir "touchline_autorun.lua"
 $autorunDest = Join-Path $LeAutorunDir "touchline_autorun.lua"
 Copy-Item -Path $autorunSrc -Destination $autorunDest -Force
 Write-Host "Copiado: touchline_autorun.lua -> $autorunDest"
+
+$leDataAutorun = "C:\FC 25 Live Editor\lua\autorun"
+if (Test-Path "C:\FC 25 Live Editor") {
+    New-Item -ItemType Directory -Force -Path $leDataAutorun | Out-Null
+    $leDataAutorunDest = Join-Path $leDataAutorun "touchline_autorun.lua"
+    Copy-Item -Path $autorunSrc -Destination $leDataAutorunDest -Force
+    Write-Host "Copiado: touchline_autorun.lua -> $leDataAutorunDest"
+}
 
 Set-Content -Path (Join-Path $BridgeDir "bridge_script_path.txt") -Value $mainBridgeDest -NoNewline -Encoding UTF8
 

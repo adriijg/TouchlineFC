@@ -4,9 +4,9 @@ Este documento recoge las funcionalidades pendientes e ideas de diseño propuest
 
 ---
 
-## 1. Histórico de clasificaciones y competiciones
-- Guardar al cierre de cada temporada (y/o jornada) las tablas finales de todas las ligas (`career_standings`), campeones, descensos, ascensos y rondas alcanzadas en copas y competiciones europeas (`career_competitionprogress`).
-- Vista en el HUB (**Ligas y Equipos** / **Histórico**) para consultar clasificaciones de temporadas pasadas y palmarés de cada club.
+## 1. Histórico de clasificaciones y competiciones *(Parcialmente implementado)*
+- ✅ Clasificaciones en vivo de todas las ligas (`leagueteamlinks`) y progreso de copas del club (`career_competitionprogress`), con archivado manual por temporada en SQLite (`league_standings_history`) y visor de **Histórico** en **Ligas y Equipos**.
+- Pendiente: archivado automático al cierre de temporada y clasificaciones completas de eliminatorias europeas/copas.
 
 ## 2. Histórico de estadísticas de cada jugador (todos los equipos)
 - Archivar temporada a temporada las estadísticas de **todos** los jugadores de la base de datos en `player_season_stats` (`PJ`, `MIN`, `G`, `A`, `xG`, `Nota media`, `TA/TR`, porterías a cero, premios/MVP).
