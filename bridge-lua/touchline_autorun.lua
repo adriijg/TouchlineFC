@@ -14,7 +14,11 @@ local function resolve_bridge_script()
     if ok_f and f then
         local p = f:read("*l")
         pcall(function() f:close() end)
-        if p and p ~= "" then return p end
+        if p then
+            -- Quitar BOM UTF-8 (\xEF\xBB\xBF) y espacios/saltos si existieran
+            p = p:gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
+            if p ~= "" then return p end
+        end
     end
     if LE and LE.data and LE.data ~= "" then
         local candidate = LE.data .. "\\lua\\scripts\\touchline_bridge.lua"
@@ -42,6 +46,7 @@ local function run_bridge(mode, trigger_name)
 end
 
 local last_cmd_check = 0
+local last_auto_sync = 0
 
 local function has_pending_command()
     local now = (os and type(os.clock) == "function") and os.clock() or 0
@@ -66,15 +71,21 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
             if ok_n and n then ev_name = n end
         end
 
+        local now = (os and type(os.clock) == "function") and os.clock() or 0
         if ev_name == "POST_LOAD_PREPARE"
             or ev_name == "ENTERED_HUB_FIRST_TIME"
             or ev_name == "DAY_PASSED"
             or ev_name == "ABOUT_TO_ENTER_PREMATCH" then
+            last_auto_sync = now
             run_bridge("sync", ev_name)
         elseif ev_name == "USER_MATCH_COMPLETED_IN_TOURNAMENT" then
+            last_auto_sync = now
             run_bridge("match_completed", ev_name)
         elseif has_pending_command() then
             run_bridge("command_check", ev_name)
+        elseif (now - last_auto_sync) >= 12 then
+            last_auto_sync = now
+            run_bridge("sync", ev_name)
         end
     end
 

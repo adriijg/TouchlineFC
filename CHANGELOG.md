@@ -4,6 +4,30 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 ### Añadido
+- **Histórico por Temporada de Jugadores, Historial de Fichajes y Badges en Plantilla (`src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`, `src/App.tsx`, `src/App.css`):**
+  - Badges visuales `TRANSF.` y `CEDIBLE` junto al nombre del jugador en **Plantilla** y en la cabecera de su **Ficha**, con actualización optimista instantánea (`toggleSquadListing`) al marcar/desmarcar desde el menú contextual.
+  - Tabla SQLite `player_season_history` y archivado automático (`save_player_season_snapshot`) por temporada (`YYYY/YY`), con bloque **Histórico por Temporada** dentro de la **Ficha del Jugador**.
+  - Tabla SQLite `club_transfer_history` y nueva vista **Historial** dentro de **HUB de Fichajes** con lectura directa de memoria de `FCECareerModeTransferManager` (fichajes y cesiones de tu club y de clubes de la IA en EA FC 25, con filtro **Todos (incl. IA)** / **Solo mi club**), además de registro automático de operaciones en Touchline FC, filtros por temporada y balance económico (`Total gastado`, `Total ingresado`, `Balance neto`).
+- **Simulador Realista de Lesiones y Enfermería (`src-tauri/src/engine/injuries.rs`, `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`, `src/App.tsx`):**
+  - Motor realista de lesiones (`simulate_realistic_injuries`) ponderado por carga de minutos jugados y `fatigue_multiplier`: más frecuentes que EA FC 25 por defecto pero mayoritariamente cortas (62% leves de 3–10 días, 28% moderadas de 11–28 días y 10% graves de 30–88 días).
+  - Persistencia en SQLite (`player_injuries`), evaluación automática diaria al avanzar fecha y sincronización en vivo con EA FC 25 (`set_fitness` a `15` durante la baja y restauración automática a `95` al recibir el alta médica).
+  - Panel de **Enfermería** y botón **Simular parte médico** en **Plantilla**, con avisos en **Buzón** (`injury_report`, `recovery_report`), badge de baja en la tabla y opción **Infiltrar / Forzar** (con 35% de riesgo de recaída).
+  - Ajuste en caliente de parámetros de lesiones del motor de partidos de EA FC 25 (`apply_injury_gameplay` vía `GameplayAttribulator` en `bridge-lua/touchline_bridge.lua`) con controles de **Frecuencia** y **Gravedad** en **Enfermería**.
+- **Negociación de ofertas entrantes, cesiones y Sistema de Promesas (`src-tauri/src/engine/inbox.rs`, `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`, `src/App.tsx`, `src/App.css`):**
+  - Selección realista de clubes compradores/cesionarios desde SQLite comprobando **necesidad táctica en la posición** (cantidad y mejor OVR en ese puesto) y **capacidad presupuestaria/nivel deportivo** real, excluyendo selecciones nacionales.
+  - Sustitución de los botones directos por **Negociar** con modales interactivos:
+    - **Oferta de traspaso entrante** (`negotiate_incoming_transfer`): ajuste por porcentajes de contraoferta, cláusula de futura venta (%) y medidor de paciencia del club comprador.
+    - **Oferta de cesión entrante** (`negotiate_incoming_loan`): negociación más exigente con duración (6 meses / 1 año / 2 años), reparto salarial (%) y opción de compra (sin opción / opcional / obligatoria + importe).
+  - **Sistema de Promesas (`player_promises`):** al prometer minutos a un jugador descontento se registra su línea base de minutos con un plazo de 30 días; al simular o evaluar promesas, si cumple los minutos agradece el cumplimiento (`promise_kept`), y si expira el plazo sin jugar pierde la confianza en el mánager y pide salir del club (`broken_promise`).
+### Corregido
+- **Estabilidad en renovaciones y traspasos en vivo (`bridge-lua/touchline_bridge.lua`):**
+  - Comprobación obligatoria de `IsInCM()` y acotación segura (`safe_set_int_field` dentro del rango `min`/`depth` de `fld_desc`) en `renew_contract` para evitar corrupción de bitfields y cuelgues del juego al renovar contratos.
+  - Resolución en vivo del club real desde `teamplayerlinks` y limpieza previa (`DeletePresignedContract` / `TerminateLoan`) antes de ejecutar `TransferPlayer` o `LoanPlayer`.
+### Añadido (anterior)
+- **Sistema de Mensajería / Buzón (`src-tauri/src/engine/inbox.rs`, `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`, `bridge-lua/touchline_bridge.lua`, `src/App.tsx`, `src/App.css`):**
+  - Generador contextual de mensajes (`generate_inbox_batch`) a partir de la plantilla en vivo y el presupuesto del club: ofertas entrantes de traspaso (`transfer_offer`), ofertas de cesión (`loan_offer`), solicitudes de renovación (`renewal_request`), avisos de jugadores descontentos (`unhappy_player`) e informes de directiva/ojeo (`board_report`).
+  - Persistencia en SQLite (`inbox_messages`) con estado (`unread`, `read`, `accepted`, `rejected`, `archived`), filtros por estado y contador de no leídos en la barra lateral.
+  - Vista **Buzón** en 2 paneles con acciones reales conectadas al puente de EA FC 25: aceptar venta (`sell_player`, que ejecuta `TransferPlayer` y suma el ingreso al presupuesto de fichajes), aceptar cesión (`loan_player`), abrir negociación de renovación, declarar transferible/cedible, prometer minutos o ir a la ficha del jugador.
 - **Clasificaciones en Vivo e Histórico (`src/App.tsx`, `src/App.css`, `bridge-lua/touchline_bridge.lua`, `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`):**
   - Exportación en vivo de las tablas de todas las ligas (`leagues` + `leagueteamlinks`), progreso de copas (`career_competitionprogress`) y líderes por liga desde `GetPlayersStats()` (`Goleadores`, `Asistentes`, `Porterías a Cero`, `Amarillas`, `Rojas`, `Mejor Nota`).
   - Pestaña **Ligas y Clasificaciones** renovada en 2 columnas (tabla clasificatoria con numeración limpia `1..N` + líderes estadísticos filtrables por liga) con modos **Clasificación en Vivo**, **Histórico** por temporada (guardado en SQLite `league_standings_history`), **Historial de Campeones / Palmarés** con escudo (`league_champions`, pre-cargado con los últimos 10 campeones de LALIGA) y **Directorio** de clubes.

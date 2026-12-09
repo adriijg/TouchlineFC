@@ -182,6 +182,111 @@ export interface LiveCompProgress {
   won_trophy: boolean;
 }
 
+export interface InboxMessage {
+  id: number;
+  created_at: string;
+  in_game_date: string;
+  category: string;
+  sender_name: string;
+  sender_team_id: number | null;
+  ea_player_id: number | null;
+  player_name: string | null;
+  subject: string;
+  body: string;
+  payload_json: string;
+  status: string;
+  requires_action: boolean;
+}
+
+export interface PlayerPromise {
+  id: number;
+  ea_player_id: number;
+  player_name: string;
+  promise_type: string;
+  baseline_minutes: number;
+  baseline_matches: number;
+  target_delta_minutes: number;
+  created_date: string;
+  deadline_date: string;
+  status: "active" | "kept" | "broken" | string;
+  resolved_date: string;
+}
+
+export interface IncomingTransferReply {
+  outcome: "accepted" | "counter" | "rejected" | string;
+  club_offer: number;
+  patience_left: number;
+  message: string;
+}
+
+export interface IncomingLoanReply {
+  outcome: "accepted" | "counter" | "rejected" | string;
+  club_wage_split_pct: number;
+  patience_left: number;
+  message: string;
+}
+
+export interface PlayerInjury {
+  id: number;
+  ea_player_id: number;
+  player_name: string;
+  injury_name: string;
+  severity: "mild" | "moderate" | "severe" | string;
+  cause: string;
+  start_date: string;
+  expected_return_date: string;
+  duration_days: number;
+  status: "active" | "recovered" | "rushed" | string;
+  resolved_date: string;
+}
+
+export interface InjurySyncResponse {
+  injuries: PlayerInjury[];
+  newly_injured_ids: number[];
+  newly_recovered_ids: number[];
+}
+
+export interface RushRecoveryResponse {
+  outcome: "rushed" | "relapse" | string;
+  message: string;
+  injuries: PlayerInjury[];
+}
+
+export interface PlayerSeasonHistoryRow {
+  id: number;
+  season_label: string;
+  ea_player_id: number;
+  player_name: string;
+  ea_team_id: number;
+  team_name: string;
+  ovr: number;
+  apps: number;
+  minutes_played: number;
+  goals: number;
+  assists: number;
+  xg: number;
+  avg_rating: number;
+  yellow_cards: number;
+  red_cards: number;
+  clean_sheets: number;
+}
+
+export interface ClubTransferHistoryRow {
+  id: number;
+  season_label: string;
+  in_game_date: string;
+  ea_player_id: number;
+  player_name: string;
+  from_team_id: number | null;
+  from_team_name: string;
+  to_team_id: number | null;
+  to_team_name: string;
+  fee: number;
+  wage: number;
+  transfer_type: "signing" | "sale" | "loan_in" | "loan_out" | "free" | "release" | string;
+  notes: string;
+}
+
 export interface LeagueChampionRow {
   season_label: string;
   ea_team_id: number;
@@ -261,6 +366,34 @@ export interface CareerStatePayload {
   matchups?: LiveMatchup[];
   standings?: LiveLeagueStanding[];
   comp_progress?: LiveCompProgress[];
+  transfer_history?: LiveTransferHistoryItem[];
+  all_player_stats?: LiveSeasonStatEntry[];
+}
+
+export interface LiveSeasonStatEntry {
+  ea_player_id: number;
+  player_name: string;
+  ea_team_id: number;
+  team_name: string;
+  apps: number;
+  goals: number;
+  assists: number;
+  clean_sheets: number;
+  yellow_cards: number;
+  red_cards: number;
+  avg_rating: number;
+}
+
+export interface LiveTransferHistoryItem {
+  ea_player_id: number;
+  player_name: string;
+  from_team_id: number | null;
+  from_team_name: string;
+  to_team_id: number | null;
+  to_team_name: string;
+  fee: number;
+  transfer_type: string;
+  in_game_date: string;
 }
 
 export interface BridgeCommand {

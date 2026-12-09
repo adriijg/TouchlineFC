@@ -177,6 +177,44 @@ pub struct LiveSquadPlayer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTransferHistoryItem {
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub from_team_id: Option<i64>,
+    pub from_team_name: String,
+    pub to_team_id: Option<i64>,
+    pub to_team_name: String,
+    #[serde(default)]
+    pub fee: i64,
+    #[serde(default)]
+    pub transfer_type: String,
+    #[serde(default)]
+    pub in_game_date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSeasonStatEntry {
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub ea_team_id: i64,
+    pub team_name: String,
+    #[serde(default)]
+    pub apps: i64,
+    #[serde(default)]
+    pub goals: i64,
+    #[serde(default)]
+    pub assists: i64,
+    #[serde(default)]
+    pub clean_sheets: i64,
+    #[serde(default)]
+    pub yellow_cards: i64,
+    #[serde(default)]
+    pub red_cards: i64,
+    #[serde(default)]
+    pub avg_rating: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerStatePayload {
     pub schema_version: Option<i64>,
     pub in_cm: bool,
@@ -198,6 +236,10 @@ pub struct CareerStatePayload {
     pub standings: Vec<LiveLeagueStanding>,
     #[serde(default)]
     pub comp_progress: Vec<LiveCompProgress>,
+    #[serde(default)]
+    pub transfer_history: Vec<LiveTransferHistoryItem>,
+    #[serde(default)]
+    pub all_player_stats: Vec<LiveSeasonStatEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,11 +389,37 @@ pub fn write_command(
         payload,
         created_at: ts,
     };
-    let json = serde_json::to_string_pretty(&cmd)
+    let final_path = bridge_dir.join("command.json");
+    let mut queue: Vec<BridgeCommand> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(&final_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != "{}" {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(arr) = val.get("queue").and_then(|q| q.as_array()) {
+                    for item in arr {
+                        if let Ok(existing) = serde_json::from_value::<BridgeCommand>(item.clone()) {
+                            queue.push(existing);
+                        }
+                    }
+                } else if let Ok(existing) = serde_json::from_value::<BridgeCommand>(val) {
+                    queue.push(existing);
+                }
+            }
+        }
+    }
+    queue.push(cmd.clone());
+
+    let out_val = if queue.len() == 1 {
+        serde_json::to_value(&cmd)
+    } else {
+        Ok(serde_json::json!({ "queue": queue }))
+    }
+    .map_err(|e| AppError::Message(format!("Error serializando comando: {e}")))?;
+
+    let json = serde_json::to_string_pretty(&out_val)
         .map_err(|e| AppError::Message(format!("Error serializando comando: {e}")))?;
 
     let tmp_path = bridge_dir.join("command.json.tmp");
-    let final_path = bridge_dir.join("command.json");
     std::fs::write(&tmp_path, json)?;
     std::fs::rename(&tmp_path, &final_path)?;
     Ok(cmd)

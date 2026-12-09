@@ -184,6 +184,98 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
 
         CREATE INDEX IF NOT EXISTS idx_lsh_season ON league_standings_history(season_label, ea_league_id);
 
+        CREATE TABLE IF NOT EXISTS inbox_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            in_game_date TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL,
+            sender_name TEXT NOT NULL,
+            sender_team_id INTEGER,
+            ea_player_id INTEGER,
+            player_name TEXT,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'unread',
+            requires_action INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_messages(status, id DESC);
+
+        CREATE TABLE IF NOT EXISTS player_promises (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            promise_type TEXT NOT NULL,
+            baseline_minutes INTEGER NOT NULL DEFAULT 0,
+            baseline_matches INTEGER NOT NULL DEFAULT 0,
+            target_delta_minutes INTEGER NOT NULL DEFAULT 180,
+            created_date TEXT NOT NULL DEFAULT '',
+            deadline_date TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            resolved_date TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_promises_player ON player_promises(ea_player_id, status);
+
+        CREATE TABLE IF NOT EXISTS player_injuries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            injury_name TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            cause TEXT NOT NULL DEFAULT 'Sobrecarga competitiva',
+            start_date TEXT NOT NULL,
+            expected_return_date TEXT NOT NULL,
+            duration_days INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            resolved_date TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_injuries_player ON player_injuries(ea_player_id, status);
+
+        CREATE TABLE IF NOT EXISTS player_season_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            ea_team_id INTEGER NOT NULL DEFAULT 0,
+            team_name TEXT NOT NULL DEFAULT '',
+            ovr INTEGER NOT NULL DEFAULT 0,
+            apps INTEGER NOT NULL DEFAULT 0,
+            minutes_played INTEGER NOT NULL DEFAULT 0,
+            goals INTEGER NOT NULL DEFAULT 0,
+            assists INTEGER NOT NULL DEFAULT 0,
+            xg REAL NOT NULL DEFAULT 0.0,
+            avg_rating REAL NOT NULL DEFAULT 0.0,
+            yellow_cards INTEGER NOT NULL DEFAULT 0,
+            red_cards INTEGER NOT NULL DEFAULT 0,
+            clean_sheets INTEGER NOT NULL DEFAULT 0,
+            saved_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(season_label, ea_player_id, ea_team_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_psh_player ON player_season_history(ea_player_id, season_label DESC);
+
+        CREATE TABLE IF NOT EXISTS club_transfer_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            in_game_date TEXT NOT NULL DEFAULT '',
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            from_team_id INTEGER,
+            from_team_name TEXT NOT NULL DEFAULT '',
+            to_team_id INTEGER,
+            to_team_name TEXT NOT NULL DEFAULT '',
+            fee INTEGER NOT NULL DEFAULT 0,
+            wage INTEGER NOT NULL DEFAULT 0,
+            transfer_type TEXT NOT NULL DEFAULT 'signing',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_cth_season ON club_transfer_history(season_label, id DESC);
+
         CREATE TABLE IF NOT EXISTS league_champions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ea_league_id INTEGER NOT NULL,

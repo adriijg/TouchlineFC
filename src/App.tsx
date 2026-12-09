@@ -12,16 +12,25 @@ import type {
   CareerRules,
   CareerStatePayload,
   ClubNegotiationReply,
+  ClubTransferHistoryRow,
   CommandAckPayload,
   ContractNegotiationReply,
   DefaultPaths,
   ImportSummary,
+  InboxMessage,
+  IncomingLoanReply,
+  IncomingTransferReply,
+  InjurySyncResponse,
   LeagueChampionRow,
   LeagueSummary,
   LiveEditorInfo,
   LiveLeagueStanding,
   LiveSquadPlayer,
+  PlayerInjury,
+  PlayerPromise,
   PlayerRow,
+  PlayerSeasonHistoryRow,
+  RushRecoveryResponse,
   TeamSummary,
 } from "./types/career";
 import {
@@ -218,7 +227,14 @@ function livePlayerToFallbackRow(
   };
 }
 
-type HubTab = "club" | "squad" | "calendar" | "market" | "leagues" | "rules";
+type HubTab =
+  | "club"
+  | "inbox"
+  | "squad"
+  | "calendar"
+  | "market"
+  | "leagues"
+  | "rules";
 
 const MONTH_NAMES_ES = [
   "Enero",
@@ -406,6 +422,69 @@ export function App() {
   const [newChampSeason, setNewChampSeason] = useState<string>("2041/42");
   const [newChampTeamId, setNewChampTeamId] = useState<string>("");
 
+  const [inboxMessages, setInboxMessages] = useState<InboxMessage[]>([]);
+  const [selectedInboxId, setSelectedInboxId] = useState<number | null>(null);
+  const [inboxFilter, setInboxFilter] = useState<
+    "all" | "unread" | "offers" | "players"
+  >("all");
+  const [playerPromises, setPlayerPromises] = useState<PlayerPromise[]>([]);
+  const [playerInjuries, setPlayerInjuries] = useState<PlayerInjury[]>([]);
+  const [showInfirmary, setShowInfirmary] = useState<boolean>(false);
+  const [detailSeasonHistory, setDetailSeasonHistory] = useState<PlayerSeasonHistoryRow[]>([]);
+  const [transferHistory, setTransferHistory] = useState<ClubTransferHistoryRow[]>([]);
+  const [marketViewMode, setMarketViewMode] = useState<"market" | "history">("market");
+  const [transferHistorySeason, setTransferHistorySeason] = useState<string>("");
+  const [transferHistoryScope, setTransferHistoryScope] = useState<"all" | "club">("all");
+  const [marketRefreshTick, setMarketRefreshTick] = useState<number>(0);
+
+  const activeInjuriesMap = useMemo(() => {
+    const map = new Map<number, PlayerInjury>();
+    for (const inj of playerInjuries) {
+      if (inj.status === "active" && !map.has(inj.ea_player_id)) {
+        map.set(inj.ea_player_id, inj);
+      }
+    }
+    return map;
+  }, [playerInjuries]);
+
+  const [incomingTransferModal, setIncomingTransferModal] = useState<{
+    msg: InboxMessage;
+    buyerTeamId: number;
+    buyerTeamName: string;
+    playerName: string;
+    eaPlayerId: number;
+    playerWage: number;
+    initialOffer: number;
+    currentOffer: number;
+    maxFee: number;
+    askedFee: number;
+    sellOnPct: number;
+    patienceLeft: number;
+    round: number;
+    status: "negotiating" | "agreed" | "rejected";
+    replyMessage: string;
+  } | null>(null);
+
+  const [incomingLoanModal, setIncomingLoanModal] = useState<{
+    msg: InboxMessage;
+    buyerTeamId: number;
+    buyerTeamName: string;
+    playerName: string;
+    eaPlayerId: number;
+    playerWage: number;
+    estimatedValue: number;
+    loanMonths: number;
+    currentWageSplitPct: number;
+    askedWageSplitPct: number;
+    maxWageSplitPct: number;
+    buyOptionType: "none" | "optional" | "mandatory";
+    buyOptionFee: number;
+    patienceLeft: number;
+    round: number;
+    status: "negotiating" | "agreed" | "rejected";
+    replyMessage: string;
+  } | null>(null);
+
   useEffect(() => {
     const cd = liveState?.career_date;
     if (cd && !calInitialized) {
@@ -434,6 +513,368 @@ export function App() {
       // ignore
     }
   }
+
+  async function refreshPromises() {
+    if (!overview) return;
+    try {
+      const list = await invoke<PlayerPromise[]>("list_player_promises");
+      setPlayerPromises(list);
+    } catch {
+      // ignore
+    }
+  }
+
+  function getCurrentSeasonLabel(): string {
+    const cd = liveState?.career_date;
+    if (!cd) return `${refYear}/${String((refYear + 1) % 100).padStart(2, "0")}`;
+    const startY = cd.month >= 7 ? cd.year : cd.year - 1;
+    return `${startY}/${String((startY + 1) % 100).padStart(2, "0")}`;
+  }
+
+  async function refreshTransferHistory() {
+    if (!overview) return;
+    try {
+      const list = await invoke<ClubTransferHistoryRow[]>("list_transfer_history", {
+        seasonLabel: null,
+      });
+      setTransferHistory(list);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function recordClubTransfer(entry: {
+    eaPlayerId: number;
+    playerName: string;
+    fromTeamId: number | null;
+    fromTeamName: string;
+    toTeamId: number | null;
+    toTeamName: string;
+    fee: number;
+    wage: number;
+    transferType: string;
+    notes?: string;
+  }) {
+    if (!overview) return;
+    const cd = liveState?.career_date;
+    const inGameDate = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
+    try {
+      await invoke("add_transfer_history_entry", {
+        seasonLabel: getCurrentSeasonLabel(),
+        inGameDate,
+        eaPlayerId: entry.eaPlayerId,
+        playerName: entry.playerName,
+        fromTeamId: entry.fromTeamId,
+        fromTeamName: entry.fromTeamName,
+        toTeamId: entry.toTeamId,
+        toTeamName: entry.toTeamName,
+        fee: entry.fee,
+        wage: entry.wage,
+        transferType: entry.transferType,
+        notes: entry.notes ?? "",
+      });
+      await refreshTransferHistory();
+      setMarketRefreshTick((t) => t + 1);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function toggleSquadListing(
+    eaPlayerId: number,
+    kind: "transfer_list" | "loan_list",
+    listed: boolean
+  ) {
+    setLiveState((prev) =>
+      prev
+        ? {
+            ...prev,
+            squad: prev.squad.map((p) =>
+              p.playerid === eaPlayerId
+                ? {
+                    ...p,
+                    transfer_listed: kind === "transfer_list" ? listed : p.transfer_listed,
+                    loan_listed: kind === "loan_list" ? listed : p.loan_listed,
+                  }
+                : p
+            ),
+          }
+        : prev
+    );
+    await sendBridgeAction(kind, { ea_player_id: eaPlayerId, listed });
+  }
+
+  async function refreshInjuries() {
+    if (!overview) return;
+    try {
+      const list = await invoke<PlayerInjury[]>("list_player_injuries");
+      setPlayerInjuries(list);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function applyInjuryBridgeFitness(injuredIds: number[], recoveredIds: number[]) {
+    const updates = [
+      ...injuredIds.map((pid) => ({ ea_player_id: pid, fitness: 5 })),
+      ...recoveredIds.map((pid) => ({ ea_player_id: pid, fitness: 95 })),
+    ];
+    if (updates.length === 0) return;
+    await sendBridgeAction("set_fitness_batch", { updates });
+  }
+
+  async function refreshInbox() {
+    if (!overview) return;
+    try {
+      const msgs = await invoke<InboxMessage[]>("list_inbox_messages", {
+        includeArchived: false,
+      });
+      setInboxMessages(msgs);
+      if (msgs.length > 0 && !msgs.some((m) => m.id === selectedInboxId)) {
+        setSelectedInboxId(msgs[0].id);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    if (overview) {
+      refreshInbox();
+      refreshPromises();
+      refreshInjuries();
+      refreshTransferHistory();
+    } else {
+      setInboxMessages([]);
+      setSelectedInboxId(null);
+      setPlayerPromises([]);
+      setPlayerInjuries([]);
+      setTransferHistory([]);
+    }
+  }, [overview]);
+
+  useEffect(() => {
+    if (!overview || !detailPlayer) {
+      setDetailSeasonHistory([]);
+      return;
+    }
+    invoke<PlayerSeasonHistoryRow[]>("get_player_season_history", {
+      eaPlayerId: detailPlayer.ea_player_id,
+    })
+      .then(setDetailSeasonHistory)
+      .catch(() => setDetailSeasonHistory([]));
+  }, [overview, detailPlayer?.ea_player_id]);
+
+  useEffect(() => {
+    if (!overview || !liveState?.in_cm || liveState.squad.length === 0) return;
+    const seasonLabel = getCurrentSeasonLabel();
+    invoke("save_player_season_snapshot", {
+      squad: liveState.squad,
+      seasonLabel,
+      eaTeamId: liveState.user_team_id ?? 0,
+      teamName: liveState.user_team_name ?? overview.career_name ?? "Mi Club",
+    }).catch(() => {});
+  }, [overview, liveState?.in_cm, liveState?.squad, liveState?.career_date?.year, liveState?.career_date?.month]);
+
+  useEffect(() => {
+    if (!overview || !liveState?.in_cm || !liveState.all_player_stats?.length) return;
+    invoke("save_all_players_season_snapshot", {
+      entries: liveState.all_player_stats,
+      seasonLabel: getCurrentSeasonLabel(),
+    }).catch(() => {});
+  }, [overview, liveState?.in_cm, liveState?.all_player_stats]);
+
+  useEffect(() => {
+    if (!overview || !liveState?.in_cm || !liveState.transfer_history?.length) return;
+    invoke<ClubTransferHistoryRow[]>("sync_live_transfer_history", {
+      items: liveState.transfer_history,
+      seasonLabel: getCurrentSeasonLabel(),
+      userTeamId: liveState.user_team_id ?? null,
+    })
+      .then((list) => {
+        setTransferHistory(list);
+        setMarketRefreshTick((t) => t + 1);
+      })
+      .catch(() => {});
+  }, [overview, liveState?.in_cm, liveState?.transfer_history]);
+
+  const lastInboxCareerDateRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!overview || !liveState?.in_cm || !liveState.career_date) {
+      if (!overview) lastInboxCareerDateRef.current = null;
+      return;
+    }
+    const cd = liveState.career_date;
+    const dateKey = `${cd.day}/${cd.month}/${cd.year}`;
+    if (lastInboxCareerDateRef.current === null) {
+      lastInboxCareerDateRef.current = dateKey;
+      // Al conectar, evaluamos promesas activas y altas médicas pendientes
+      invoke<PlayerPromise[]>("evaluate_player_promises", {
+        squad: liveState.squad ?? [],
+        inGameDate: dateKey,
+      })
+        .then((list) => {
+          setPlayerPromises(list);
+          refreshInbox();
+        })
+        .catch(() => {});
+      invoke<InjurySyncResponse>("evaluate_or_simulate_injuries", {
+        squad: liveState.squad ?? [],
+        inGameDate: dateKey,
+        rollNew: false,
+        guaranteeOne: false,
+      })
+        .then((res) => {
+          setPlayerInjuries(res.injuries);
+          const activeIds = res.injuries
+            .filter((i) => i.status === "active")
+            .map((i) => i.ea_player_id);
+          if (activeIds.length > 0 || res.newly_recovered_ids.length > 0) {
+            applyInjuryBridgeFitness(activeIds, res.newly_recovered_ids);
+          }
+          if (res.newly_recovered_ids.length > 0) refreshInbox();
+        })
+        .catch(() => {});
+      return;
+    }
+    if (lastInboxCareerDateRef.current !== dateKey) {
+      lastInboxCareerDateRef.current = dateKey;
+      invoke<InboxMessage[]>("simulate_inbox_messages", {
+        squad: liveState.squad ?? [],
+        userTeamId: liveState.user_team_id ?? null,
+        userTeamName: liveState.user_team_name ?? overview.career_name ?? "Mi Club",
+        inGameDate: dateKey,
+        currentYear: cd.year,
+      })
+        .then((msgs) => {
+          setInboxMessages(msgs);
+          refreshPromises();
+        })
+        .catch(() => {});
+      invoke<InjurySyncResponse>("evaluate_or_simulate_injuries", {
+        squad: liveState.squad ?? [],
+        inGameDate: dateKey,
+        rollNew: true,
+        guaranteeOne: false,
+      })
+        .then((res) => {
+          setPlayerInjuries(res.injuries);
+          applyInjuryBridgeFitness(res.newly_injured_ids, res.newly_recovered_ids);
+          if (res.newly_injured_ids.length > 0 || res.newly_recovered_ids.length > 0) {
+            refreshInbox();
+          }
+        })
+        .catch(() => {});
+    }
+  }, [overview, liveState?.in_cm, liveState?.career_date?.day, liveState?.career_date?.month, liveState?.career_date?.year]);
+
+  async function handleSimulateInbox() {
+    const cd = liveState?.career_date;
+    const inGameDate = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
+    try {
+      const msgs = await invoke<InboxMessage[]>("simulate_inbox_messages", {
+        squad: liveState?.squad ?? [],
+        userTeamId: liveState?.user_team_id ?? null,
+        userTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+        inGameDate,
+        currentYear: cd?.year ?? refYear,
+      });
+      setInboxMessages(msgs);
+      if (msgs.length > 0) setSelectedInboxId(msgs[0].id);
+      await refreshPromises();
+    } catch (err) {
+      setNoticeModal({
+        tone: "error",
+        title: "Error al simular mensajes",
+        message: String(err),
+      });
+    }
+  }
+
+  function openIncomingTransferNegotiation(
+    msg: InboxMessage,
+    payload: Record<string, unknown>,
+    linked?: LiveSquadPlayer
+  ) {
+    const offeredFee = Number(payload.offered_fee ?? 5_000_000);
+    const maxFee = Number(payload.max_fee ?? Math.round(offeredFee * 1.25));
+    const buyerTeamId = Number(payload.buyer_team_id ?? msg.sender_team_id ?? 0);
+    const buyerTeamName = String(payload.buyer_team_name ?? msg.sender_name);
+    setIncomingTransferModal({
+      msg,
+      buyerTeamId,
+      buyerTeamName,
+      playerName: msg.player_name ?? linked?.name ?? `Jugador #${msg.ea_player_id ?? ""}`,
+      eaPlayerId: msg.ea_player_id ?? 0,
+      playerWage: linked?.wage ?? 35_000,
+      initialOffer: offeredFee,
+      currentOffer: offeredFee,
+      maxFee,
+      askedFee: offeredFee,
+      sellOnPct: 0,
+      patienceLeft: 3,
+      round: 1,
+      status: "negotiating",
+      replyMessage: `${buyerTeamName} ha puesto sobre la mesa ${formatMoney(offeredFee)}. Puedes aceptar directamente o contraofertar.`,
+    });
+  }
+
+  function openIncomingLoanNegotiation(
+    msg: InboxMessage,
+    payload: Record<string, unknown>,
+    linked?: LiveSquadPlayer
+  ) {
+    const loanMonths = Number(payload.loan_months ?? 12);
+    const initSplit = Number(payload.wage_split_pct ?? 50);
+    const maxSplit = Number(payload.max_wage_split_pct ?? 75);
+    const estValue = Number(payload.estimated_value ?? 8_000_000);
+    const buyerTeamId = Number(payload.buyer_team_id ?? msg.sender_team_id ?? 0);
+    const buyerTeamName = String(payload.buyer_team_name ?? msg.sender_name);
+    setIncomingLoanModal({
+      msg,
+      buyerTeamId,
+      buyerTeamName,
+      playerName: msg.player_name ?? linked?.name ?? `Jugador #${msg.ea_player_id ?? ""}`,
+      eaPlayerId: msg.ea_player_id ?? 0,
+      playerWage: linked?.wage ?? 25_000,
+      estimatedValue: estValue,
+      loanMonths,
+      currentWageSplitPct: initSplit,
+      askedWageSplitPct: initSplit,
+      maxWageSplitPct: maxSplit,
+      buyOptionType: "none",
+      buyOptionFee: Math.round(estValue / 100_000) * 100_000,
+      patienceLeft: 3,
+      round: 1,
+      status: "negotiating",
+      replyMessage: `${buyerTeamName} propone ${loanMonths} meses asumiendo el ${initSplit}% del salario. Las cesiones son negociaciones duras: ajusta duración, reparto salarial o cláusula de compra.`,
+    });
+  }
+
+  async function selectInboxMessage(m: InboxMessage) {
+    setSelectedInboxId(m.id);
+    if (m.status === "unread") {
+      setInboxMessages((prev) =>
+        prev.map((x) => (x.id === m.id ? { ...x, status: "read" } : x))
+      );
+      invoke("set_inbox_message_status", { id: m.id, status: "read" }).catch(() => {});
+    }
+  }
+
+  async function updateInboxStatus(id: number, status: string) {
+    setInboxMessages((prev) =>
+      status === "archived"
+        ? prev.filter((x) => x.id !== id)
+        : prev.map((x) => (x.id === id ? { ...x, status } : x))
+    );
+    await invoke("set_inbox_message_status", { id, status }).catch(() => {});
+  }
+
+  const unreadInboxCount = useMemo(
+    () => inboxMessages.filter((m) => m.status === "unread").length,
+    [inboxMessages]
+  );
 
   useEffect(() => {
     if (overview && activeTab === "leagues" && leaguesViewMode === "history") {
@@ -568,6 +1009,7 @@ export function App() {
       }
       const actionLabels: Record<string, string> = {
         transfer_player: "Fichaje",
+        sell_player: "Venta de jugador",
         loan_player: "Cesión",
         release_player: "Jugador liberado",
         renew_contract: "Renovación de contrato",
@@ -576,6 +1018,9 @@ export function App() {
         transfer_list: "Lista de transferibles",
         loan_list: "Lista de cedibles",
         capture_faces: "Renders 3D capturados",
+        apply_injury_gameplay: "Sliders de lesiones en EA FC 25",
+        set_fitness: "Forma física actualizada",
+        set_fitness_batch: "Forma física actualizada",
       };
       const label = actionLabels[ev.payload.action];
       if (label) {
@@ -1328,6 +1773,7 @@ export function App() {
     attrRanges,
     sortBy,
     refYear,
+    marketRefreshTick,
   ]);
 
   const squadStats = useMemo(() => {
@@ -1517,6 +1963,21 @@ export function App() {
             title="Mi Club"
           >
             {sidebarCollapsed ? "MC" : "Mi Club"}
+          </button>
+          <button
+            type="button"
+            className={activeTab === "inbox" ? "nav-item active" : "nav-item"}
+            onClick={() => {
+              setActiveTab("inbox");
+              setDetailPlayer(null);
+            }}
+            title="Buzón de Mensajes"
+          >
+            {sidebarCollapsed
+              ? "BZ"
+              : unreadInboxCount > 0
+                ? `Buzón (${unreadInboxCount})`
+                : "Buzón"}
           </button>
           <button
             type="button"
@@ -1882,6 +2343,12 @@ export function App() {
                   </div>
 
                   <div className="detail-badges">
+                    {liveDetail?.transfer_listed && (
+                      <span className="squad-status-pill is-transfer">TRANSF.</span>
+                    )}
+                    {liveDetail?.loan_listed && (
+                      <span className="squad-status-pill is-loan">CEDIBLE</span>
+                    )}
                     <span className="ovr-box">
                       <small>OVR</small>
                       {liveDetail?.ovr ?? detailPlayer.ovr}
@@ -2159,6 +2626,78 @@ export function App() {
                     </div>
                   )}
                 </div>
+
+                <div className="card">
+                  <h3 className="profile-section-title">Histórico por Temporada</h3>
+                  {detailSeasonHistory.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                      Aún no hay temporadas archivadas para este jugador. Se registran automáticamente al sincronizar tu Modo Carrera.
+                    </p>
+                  ) : (() => {
+                    const isGk =
+                      detailPlayer.position === "POR" ||
+                      detailPlayer.position === "GK" ||
+                      liveDetail?.position_id === 0;
+                    return (
+                      <div className="table-wrap">
+                        <table className="compact-table">
+                          <thead>
+                            <tr>
+                              <th>Temp.</th>
+                              <th>Club</th>
+                              <th className="num">OVR</th>
+                              <th className="num">PJ</th>
+                              <th className="num">MIN</th>
+                              <th className="num">G</th>
+                              <th className="num">A</th>
+                              <th className="num">xG</th>
+                              <th className="num">Nota</th>
+                              <th className="num">TA/TR</th>
+                              {isGk && <th className="num">P.0</th>}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {detailSeasonHistory.map((row) => {
+                              const crest = getCrestUrl(assets, row.ea_team_id);
+                              return (
+                                <tr key={row.id}>
+                                  <td><strong>{row.season_label}</strong></td>
+                                  <td>
+                                    <div className="team-cell">
+                                      {crest && (
+                                        <img src={crest} alt="" className="club-crest-xs" />
+                                      )}
+                                      <span>{row.team_name || "Club"}</span>
+                                    </div>
+                                  </td>
+                                  <td className="num">{row.ovr || "—"}</td>
+                                  <td className="num">{row.apps > 0 ? row.apps : "—"}</td>
+                                  <td className="num muted">
+                                    {row.apps > 0 ? `${row.minutes_played}'` : "—"}
+                                  </td>
+                                  <td className="num">{row.apps > 0 ? row.goals : "—"}</td>
+                                  <td className="num">{row.apps > 0 ? row.assists : "—"}</td>
+                                  <td className="num">{row.apps > 0 ? row.xg.toFixed(2) : "—"}</td>
+                                  <td className="num">
+                                    {row.apps > 0 ? formatMatchRating(row.avg_rating) : "—"}
+                                  </td>
+                                  <td className="num muted">
+                                    {row.apps > 0 ? `${row.yellow_cards}/${row.red_cards}` : "—"}
+                                  </td>
+                                  {isGk && (
+                                    <td className="num muted">
+                                      {row.apps > 0 ? row.clean_sheets : "—"}
+                                    </td>
+                                  )}
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  })()}
+                </div>
               </section>
             );
           })()
@@ -2230,6 +2769,477 @@ export function App() {
           </section>
         )}
 
+        {activeTab === "inbox" && (() => {
+          const filteredMsgs = inboxMessages.filter((m) => {
+            if (inboxFilter === "unread") return m.status === "unread";
+            if (inboxFilter === "offers") {
+              return m.category === "transfer_offer" || m.category === "loan_offer";
+            }
+            if (inboxFilter === "players") {
+              return (
+                m.category === "renewal_request" ||
+                m.category === "unhappy_player" ||
+                m.category === "broken_promise" ||
+                m.category === "promise_kept" ||
+                m.category === "injury_report" ||
+                m.category === "recovery_report"
+              );
+            }
+            return true;
+          });
+          const activeMsg =
+            filteredMsgs.find((m) => m.id === selectedInboxId) ?? filteredMsgs[0] ?? null;
+          let parsedPayload: Record<string, unknown> = {};
+          if (activeMsg) {
+            try {
+              parsedPayload = JSON.parse(activeMsg.payload_json || "{}");
+            } catch {
+              parsedPayload = {};
+            }
+          }
+
+          const categoryLabel = (cat: string) => {
+            switch (cat) {
+              case "transfer_offer":
+                return "Oferta";
+              case "loan_offer":
+                return "Cesión";
+              case "renewal_request":
+                return "Renovación";
+              case "unhappy_player":
+                return "Jugador";
+              case "broken_promise":
+                return "Promesa rota";
+              case "promise_kept":
+                return "Promesa";
+              case "injury_report":
+                return "Parte médico";
+              case "recovery_report":
+                return "Alta médica";
+              case "board_report":
+                return "Directiva";
+              default:
+                return "Aviso";
+            }
+          };
+
+          const linkedSquadPlayer = activeMsg?.ea_player_id
+            ? liveState?.squad.find((s) => s.playerid === activeMsg.ea_player_id)
+            : undefined;
+          const activePromiseForPlayer = activeMsg?.ea_player_id
+            ? playerPromises.find(
+                (pr) => pr.ea_player_id === activeMsg.ea_player_id && pr.status === "active"
+              )
+            : undefined;
+          const isPendingDecision =
+            activeMsg &&
+            activeMsg.requires_action &&
+            activeMsg.status !== "accepted" &&
+            activeMsg.status !== "rejected";
+
+          return (
+            <section className="panel-scroll form-stack" style={{ height: "100%" }}>
+              <header className="section-head squad-toolbar">
+                <div>
+                  <h2>Buzón de Mensajes</h2>
+                  <small className="muted">
+                    Ofertas entrantes de otros clubes, peticiones de renovación y avisos de tu
+                    plantilla.
+                  </small>
+                </div>
+                <div className="squad-toolbar-group">
+                  <button type="button" onClick={handleSimulateInbox}>
+                    Simular mensajes
+                  </button>
+                </div>
+              </header>
+
+              <div className="inbox-split">
+                <div className="inbox-list-pane">
+                  <div className="pill-select">
+                    {(
+                      [
+                        { id: "all", label: `Todos (${inboxMessages.length})` },
+                        { id: "unread", label: `Sin leer (${unreadInboxCount})` },
+                        { id: "offers", label: "Ofertas" },
+                        { id: "players", label: "Jugadores" },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        className={inboxFilter === f.id ? "active" : ""}
+                        onClick={() => setInboxFilter(f.id)}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="inbox-scroll">
+                    {filteredMsgs.length === 0 ? (
+                      <div className="card">
+                        <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                          No hay mensajes en esta categoría. Pulsa{" "}
+                          <strong>Simular mensajes</strong> para generar actividad realista de
+                          mercado y vestuario.
+                        </p>
+                      </div>
+                    ) : (
+                      filteredMsgs.map((m) => {
+                        const crest = getCrestUrl(assets, m.sender_team_id);
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={`inbox-item${activeMsg?.id === m.id ? " active" : ""}${
+                              m.status === "unread" ? " is-unread" : ""
+                            }`}
+                            onClick={() => selectInboxMessage(m)}
+                          >
+                            <div className="inbox-item-top">
+                              <span className={`inbox-cat-pill cat-${m.category}`}>
+                                {categoryLabel(m.category)}
+                              </span>
+                              <span>{m.in_game_date || "Hoy"}</span>
+                            </div>
+                            <strong style={{ fontSize: "0.88rem" }}>{m.subject}</strong>
+                            <div className="team-cell">
+                              {crest && <img src={crest} alt="" className="club-crest-xs" />}
+                              <small className="muted">{m.sender_name}</small>
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                <div className="card inbox-reader-pane">
+                  {!activeMsg ? (
+                    <p className="muted" style={{ margin: 0 }}>
+                      Selecciona un mensaje o pulsa <strong>Simular mensajes</strong> para recibir
+                      ofertas de traspaso, cesiones y peticiones de tus jugadores.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="squad-toolbar">
+                        <div className="team-cell">
+                          {getCrestUrl(assets, activeMsg.sender_team_id) && (
+                            <img
+                              src={getCrestUrl(assets, activeMsg.sender_team_id)!}
+                              alt=""
+                              className="club-crest-sm"
+                            />
+                          )}
+                          <div>
+                            <h3 style={{ margin: 0 }}>{activeMsg.subject}</h3>
+                            <small className="muted">
+                              De: <strong>{activeMsg.sender_name}</strong> ·{" "}
+                              {activeMsg.in_game_date || "Fecha actual"}
+                            </small>
+                          </div>
+                        </div>
+                        <span className={`inbox-cat-pill cat-${activeMsg.category}`}>
+                          {activeMsg.status === "accepted"
+                            ? "Aceptada"
+                            : activeMsg.status === "rejected"
+                              ? "Rechazada"
+                              : categoryLabel(activeMsg.category)}
+                        </span>
+                      </div>
+
+                      <div className="inbox-reader-body">{activeMsg.body}</div>
+
+                      {(typeof parsedPayload.offered_fee === "number" ||
+                        typeof parsedPayload.loan_months === "number" ||
+                        typeof parsedPayload.requested_wage === "number" ||
+                        activePromiseForPlayer) && (
+                        <div className="inbox-terms-box">
+                          {typeof parsedPayload.offered_fee === "number" && (
+                            <div>
+                              <small className="muted" style={{ display: "block" }}>
+                                Oferta económica
+                              </small>
+                              <strong style={{ color: "var(--accent)", fontSize: "1.05rem" }}>
+                                +{formatMoney(parsedPayload.offered_fee)}
+                              </strong>
+                            </div>
+                          )}
+                          {typeof parsedPayload.loan_months === "number" && (
+                            <div>
+                              <small className="muted" style={{ display: "block" }}>
+                                Duración cesión
+                              </small>
+                              <strong>{parsedPayload.loan_months} meses</strong>
+                            </div>
+                          )}
+                          {typeof parsedPayload.wage_split_pct === "number" && (
+                            <div>
+                              <small className="muted" style={{ display: "block" }}>
+                                Salario asumido
+                              </small>
+                              <strong>{parsedPayload.wage_split_pct}% club destino</strong>
+                            </div>
+                          )}
+                          {typeof parsedPayload.requested_wage === "number" && (
+                            <div>
+                              <small className="muted" style={{ display: "block" }}>
+                                Salario orientativo
+                              </small>
+                              <strong>{formatMoney(parsedPayload.requested_wage)}/sem</strong>
+                            </div>
+                          )}
+                          {linkedSquadPlayer && (
+                            <div>
+                              <small className="muted" style={{ display: "block" }}>
+                                Valoración actual
+                              </small>
+                              <strong>
+                                OVR {linkedSquadPlayer.ovr ?? "—"} / POT{" "}
+                                {linkedSquadPlayer.pot ?? "—"}
+                              </strong>
+                            </div>
+                          )}
+                          {activePromiseForPlayer && (
+                            <div>
+                              <small className="muted" style={{ display: "block" }}>
+                                Promesa activa (hasta {activePromiseForPlayer.deadline_date})
+                              </small>
+                              <strong style={{ color: "#facc15" }}>
+                                +{Math.max(0, (linkedSquadPlayer ? getLiveMinutes(linkedSquadPlayer) : activePromiseForPlayer.baseline_minutes) - activePromiseForPlayer.baseline_minutes)}&apos; / {activePromiseForPlayer.target_delta_minutes}&apos;
+                              </strong>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="modal-actions" style={{ justifyContent: "flex-start", flexWrap: "wrap" }}>
+                        {isPendingDecision &&
+                          activeMsg.category === "transfer_offer" &&
+                          activeMsg.ea_player_id && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openIncomingTransferNegotiation(
+                                    activeMsg,
+                                    parsedPayload,
+                                    linkedSquadPlayer
+                                  )
+                                }
+                              >
+                                Negociar
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-danger"
+                                onClick={() => updateInboxStatus(activeMsg.id, "rejected")}
+                              >
+                                Rechazar oferta
+                              </button>
+                            </>
+                          )}
+
+                        {isPendingDecision &&
+                          activeMsg.category === "loan_offer" &&
+                          activeMsg.ea_player_id && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openIncomingLoanNegotiation(
+                                    activeMsg,
+                                    parsedPayload,
+                                    linkedSquadPlayer
+                                  )
+                                }
+                              >
+                                Negociar
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-danger"
+                                onClick={() => updateInboxStatus(activeMsg.id, "rejected")}
+                              >
+                                Rechazar cesión
+                              </button>
+                            </>
+                          )}
+
+                        {isPendingDecision &&
+                          activeMsg.category === "renewal_request" &&
+                          linkedSquadPlayer && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  updateInboxStatus(activeMsg.id, "accepted");
+                                  startContractRenewal(linkedSquadPlayer);
+                                }}
+                              >
+                                Negociar renovación
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() => updateInboxStatus(activeMsg.id, "rejected")}
+                              >
+                                Posponer
+                              </button>
+                            </>
+                          )}
+
+                        {isPendingDecision &&
+                          activeMsg.category === "unhappy_player" &&
+                          activeMsg.ea_player_id && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await sendBridgeAction("loan_list", {
+                                    ea_player_id: activeMsg.ea_player_id,
+                                    listed: true,
+                                  });
+                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                }}
+                              >
+                                Declarar cedible
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={async () => {
+                                  await sendBridgeAction("transfer_list", {
+                                    ea_player_id: activeMsg.ea_player_id,
+                                    listed: true,
+                                  });
+                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                }}
+                              >
+                                Declarar transferible
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={async () => {
+                                  const cd = liveState?.career_date;
+                                  const inGameDate = cd
+                                    ? `${cd.day}/${cd.month}/${cd.year}`
+                                    : `${refYear}`;
+                                  const baseMin = linkedSquadPlayer
+                                    ? getLiveMinutes(linkedSquadPlayer)
+                                    : 0;
+                                  const baseApps = linkedSquadPlayer?.apps ?? 0;
+                                  try {
+                                    const updatedPromises = await invoke<PlayerPromise[]>(
+                                      "create_player_promise",
+                                      {
+                                        eaPlayerId: activeMsg.ea_player_id,
+                                        playerName:
+                                          activeMsg.player_name ??
+                                          linkedSquadPlayer?.name ??
+                                          "Jugador",
+                                        promiseType: "playing_time",
+                                        baselineMinutes: baseMin,
+                                        baselineMatches: baseApps,
+                                        targetDeltaMinutes: 180,
+                                        inGameDate,
+                                      }
+                                    );
+                                    setPlayerPromises(updatedPromises);
+                                  } catch {
+                                    // ignore
+                                  }
+                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                  setNoticeModal({
+                                    tone: "info",
+                                    title: "Promesa registrada",
+                                    message: `Has prometido a ${
+                                      activeMsg.player_name ?? "tu jugador"
+                                    } más minutos (+180' en los próximos 30 días).`,
+                                    details: [
+                                      "Si cumples su objetivo de minutos, mejorará su compromiso con el club.",
+                                      "Si pasa el plazo sin jugar lo prometido, perderá la confianza en ti y pedirá salir.",
+                                    ],
+                                  });
+                                }}
+                              >
+                                Prometer minutos
+                              </button>
+                            </>
+                          )}
+
+                        {isPendingDecision &&
+                          activeMsg.category === "broken_promise" &&
+                          activeMsg.ea_player_id && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn-danger"
+                                onClick={async () => {
+                                  await sendBridgeAction("transfer_list", {
+                                    ea_player_id: activeMsg.ea_player_id,
+                                    listed: true,
+                                  });
+                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                }}
+                              >
+                                Declarar transferible
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={async () => {
+                                  await sendBridgeAction("loan_list", {
+                                    ea_player_id: activeMsg.ea_player_id,
+                                    listed: true,
+                                  });
+                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                }}
+                              >
+                                Declarar cedible
+                              </button>
+                            </>
+                          )}
+
+                        {linkedSquadPlayer && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => openSquadPlayerProfile(linkedSquadPlayer)}
+                          >
+                            Ver ficha
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => updateInboxStatus(activeMsg.id, "archived")}
+                        >
+                          Archivar
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-link"
+                          onClick={async () => {
+                            const id = activeMsg.id;
+                            setInboxMessages((prev) => prev.filter((x) => x.id !== id));
+                            await invoke("delete_inbox_message", { id }).catch(() => {});
+                          }}
+                        >
+                          Eliminar
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            </section>
+          );
+        })()}
+
         {activeTab === "squad" && (
           <>
             <header className="section-head squad-toolbar">
@@ -2274,11 +3284,106 @@ export function App() {
                 >
                   Dorsales 1–25
                 </button>
+                <button
+                  type="button"
+                  className={showInfirmary ? "" : "btn-secondary"}
+                  onClick={() => setShowInfirmary((v) => !v)}
+                  title="Ver partes médicos activos, rehabilitación e infiltraciones"
+                >
+                  Enfermería ({activeInjuriesMap.size})
+                </button>
                 <button type="button" onClick={() => sendBridgeAction("sync_state")}>
                   Refrescar plantilla
                 </button>
               </div>
             </header>
+
+            {showInfirmary && (
+              <div className="card" style={{ marginBottom: 12 }}>
+                <div className="squad-toolbar" style={{ marginBottom: 8 }}>
+                  <div>
+                    <h3 style={{ margin: 0 }}>Enfermería del Club ({activeInjuriesMap.size} bajas activas)</h3>
+                    <small className="muted">
+                      Las lesiones y altas médicas se gestionan automáticamente al avanzar días/partidos en EA FC 25 (forma física en 5 durante la baja y restaurada a 95 al recuperarse).
+                    </small>
+                  </div>
+                </div>
+                {playerInjuries.filter((i) => i.status === "active").length === 0 ? (
+                  <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
+                    No hay jugadores lesionados actualmente. Pulsa <strong>Simular parte médico</strong> o avanza días/partidos en EA FC 25.
+                  </p>
+                ) : (
+                  <div className="form-stack" style={{ gap: 8 }}>
+                    {playerInjuries
+                      .filter((i) => i.status === "active")
+                      .map((inj) => (
+                        <div
+                          key={inj.id}
+                          className="inbox-terms-box"
+                          style={{ alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}
+                        >
+                          <div>
+                            <div className="team-cell" style={{ gap: 8 }}>
+                              <span className={`inbox-cat-pill ${inj.severity === "severe" ? "cat-broken_promise" : "cat-unhappy_player"}`}>
+                                {inj.severity === "mild" ? "Leve" : inj.severity === "moderate" ? "Moderada" : "Grave"} · {inj.duration_days}d
+                              </span>
+                              <strong>{inj.player_name}</strong>
+                            </div>
+                            <small className="muted">
+                              {inj.injury_name} · Causa: {inj.cause} · Alta prevista: <strong>{inj.expected_return_date}</strong>
+                            </small>
+                          </div>
+                          <div className="input-row" style={{ gap: 8 }}>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={async () => {
+                                const cd = liveState?.career_date;
+                                const d = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
+                                const updated = await invoke<PlayerInjury[]>("heal_player_injury", {
+                                  injuryId: inj.id,
+                                  inGameDate: d,
+                                });
+                                setPlayerInjuries(updated);
+                                await applyInjuryBridgeFitness([], [inj.ea_player_id]);
+                              }}
+                            >
+                              Dar alta
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-danger"
+                              title="Riesgo del 35% de recaída; si funciona vuelve al instante con fitness 85"
+                              onClick={async () => {
+                                const cd = liveState?.career_date;
+                                const d = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
+                                const res = await invoke<RushRecoveryResponse>("rush_player_recovery", {
+                                  injuryId: inj.id,
+                                  inGameDate: d,
+                                });
+                                setPlayerInjuries(res.injuries);
+                                if (res.outcome === "rushed") {
+                                  await sendBridgeAction("set_fitness", {
+                                    ea_player_id: inj.ea_player_id,
+                                    fitness: 85,
+                                  });
+                                }
+                                setNoticeModal({
+                                  tone: res.outcome === "relapse" ? "warning" : "success",
+                                  title: res.outcome === "relapse" ? "¡Recaída médica!" : "Infiltración aplicada",
+                                  message: res.message,
+                                });
+                              }}
+                            >
+                              Infiltrar / Forzar
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className={`table-wrap${dragPlayerId !== null ? " is-dragging-table" : ""}`}>
               <table className="compact-table">
@@ -2409,12 +3514,65 @@ export function App() {
                             {face ? (
                               <img src={face} alt="" className="face-thumb-xs" />
                             ) : (
-                              <div className="face-placeholder face-thumb-xs">
+                              <button
+                                type="button"
+                                className="face-placeholder face-thumb-xs"
+                                style={{ padding: 0, border: "none", cursor: "pointer" }}
+                                title="Clic para cambiar dorsal (disponibles 1–25 / 26–99)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setJerseyModal({
+                                    player: p,
+                                    value: String(p.jersey ?? ""),
+                                  });
+                                }}
+                              >
                                 {p.jersey ?? "—"}
-                              </div>
+                              </button>
+                            )}
+                            {face && (
+                              <button
+                                type="button"
+                                className="btn-step"
+                                style={{ padding: "1px 5px", fontSize: "0.7rem" }}
+                                title="Clic para cambiar dorsal (disponibles 1–25 / 26–99)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setJerseyModal({
+                                    player: p,
+                                    value: String(p.jersey ?? ""),
+                                  });
+                                }}
+                              >
+                                #{p.jersey ?? "—"}
+                              </button>
                             )}
                             <strong className="ellipsis">{p.name ?? `#${p.playerid}`}</strong>
                             {flag && <img src={flag} alt="" className="flag-icon" />}
+                            {p.transfer_listed && (
+                              <span
+                                className="squad-status-pill is-transfer"
+                                title="Declarado transferible"
+                              >
+                                TRANSF.
+                              </span>
+                            )}
+                            {p.loan_listed && (
+                              <span
+                                className="squad-status-pill is-loan"
+                                title="Declarado cedible"
+                              >
+                                CEDIBLE
+                              </span>
+                            )}
+                            {activeInjuriesMap.get(p.playerid) && (
+                              <span
+                                className="inbox-cat-pill cat-broken_promise"
+                                title={`${activeInjuriesMap.get(p.playerid)!.injury_name} (alta: ${activeInjuriesMap.get(p.playerid)!.expected_return_date})`}
+                              >
+                                +{activeInjuriesMap.get(p.playerid)!.duration_days}d
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td>
@@ -2461,7 +3619,228 @@ export function App() {
           </>
         )}
 
-        {activeTab === "market" && (
+        {activeTab === "market" && marketViewMode === "history" && (() => {
+          const seasons = Array.from(new Set(transferHistory.map((t) => t.season_label)));
+          const bySeason = transferHistory.filter(
+            (t) => !transferHistorySeason || t.season_label === transferHistorySeason
+          );
+          const parseDateSortKey = (dStr: string) => {
+            const parts = (dStr || "").trim().split("/");
+            if (parts.length === 3) {
+              const d = Number(parts[0]) || 0;
+              const m = Number(parts[1]) || 0;
+              const y = Number(parts[2]) || 0;
+              return y * 10_000 + m * 100 + d;
+            }
+            return 0;
+          };
+          const visible = (
+            transferHistoryScope === "club"
+              ? bySeason.filter(
+                  (t) => t.transfer_type !== "ai_transfer" && t.transfer_type !== "ai_loan"
+                )
+              : bySeason
+          )
+            .slice()
+            .sort((a, b) => {
+              const sCmp = b.season_label.localeCompare(a.season_label);
+              if (sCmp !== 0) return sCmp;
+              const dCmp = parseDateSortKey(b.in_game_date) - parseDateSortKey(a.in_game_date);
+              if (dCmp !== 0) return dCmp;
+              return b.id - a.id;
+            });
+          const totalSpent = bySeason
+            .filter((t) => t.transfer_type === "signing")
+            .reduce((acc, t) => acc + (t.fee ?? 0), 0);
+          const totalEarned = bySeason
+            .filter((t) => t.transfer_type === "sale")
+            .reduce((acc, t) => acc + (t.fee ?? 0), 0);
+          const netBalance = totalEarned - totalSpent;
+          const typeLabel = (tp: string) => {
+            switch (tp) {
+              case "signing":
+                return { text: "Fichaje", cls: "cat-renewal_request" };
+              case "sale":
+                return { text: "Venta", cls: "cat-transfer_offer" };
+              case "loan_in":
+                return { text: "Cesión (Entrada)", cls: "cat-loan_offer" };
+              case "loan_out":
+                return { text: "Cesión (Salida)", cls: "cat-unhappy_player" };
+              case "free":
+                return { text: "Agente libre", cls: "cat-promise_kept" };
+              case "release":
+                return { text: "Carta de libertad", cls: "cat-broken_promise" };
+              case "ai_transfer":
+                return { text: "Traspaso IA", cls: "cat-board_report" };
+              case "ai_loan":
+                return { text: "Cesión IA", cls: "cat-board_report" };
+              default:
+                return { text: tp, cls: "" };
+            }
+          };
+
+          return (
+            <section className="panel-scroll form-stack">
+              <header className="section-head squad-toolbar">
+                <div>
+                  <h2>HUB de Fichajes · Historial</h2>
+                  <small className="muted">
+                    Lectura directa de memoria del Modo Carrera (tu club y mercado IA) junto con tus operaciones en Touchline FC.
+                  </small>
+                </div>
+                <div className="squad-toolbar-group">
+                  <div className="pill-select">
+                    <button
+                      type="button"
+                      onClick={() => setMarketViewMode("market")}
+                    >
+                      Mercado de Jugadores
+                    </button>
+                    <button type="button" className="active">
+                      Historial ({transferHistory.length})
+                    </button>
+                  </div>
+                  <div className="pill-select">
+                    <button
+                      type="button"
+                      className={transferHistoryScope === "all" ? "active" : ""}
+                      onClick={() => setTransferHistoryScope("all")}
+                    >
+                      Todos (incl. IA)
+                    </button>
+                    <button
+                      type="button"
+                      className={transferHistoryScope === "club" ? "active" : ""}
+                      onClick={() => setTransferHistoryScope("club")}
+                    >
+                      Solo mi club
+                    </button>
+                  </div>
+                  <select
+                    value={transferHistorySeason}
+                    onChange={(e) => setTransferHistorySeason(e.target.value)}
+                  >
+                    <option value="">Todas las temporadas</option>
+                    {seasons.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </header>
+
+              <div className="live-stats-strip">
+                <div className="live-stat-card">
+                  <span>Movimientos</span>
+                  <strong>{visible.length}</strong>
+                </div>
+                <div className="live-stat-card">
+                  <span>Total gastado</span>
+                  <strong style={{ color: "#f87171" }}>-{formatMoney(totalSpent)}</strong>
+                </div>
+                <div className="live-stat-card">
+                  <span>Total ingresado</span>
+                  <strong style={{ color: "#4ade80" }}>+{formatMoney(totalEarned)}</strong>
+                </div>
+                <div className="live-stat-card">
+                  <span>Balance neto</span>
+                  <strong style={{ color: netBalance >= 0 ? "#4ade80" : "#f87171" }}>
+                    {netBalance >= 0 ? "+" : ""}
+                    {formatMoney(netBalance)}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="table-wrap">
+                <table className="compact-table">
+                  <thead>
+                    <tr>
+                      <th>Fecha / Temp.</th>
+                      <th>Operación</th>
+                      <th>Jugador</th>
+                      <th>Origen</th>
+                      <th>Destino</th>
+                      <th className="num">Importe</th>
+                      <th className="num">Salario</th>
+                      <th>Detalles</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visible.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="muted">
+                          Todavía no hay fichajes ni ventas registrados en esta carrera.
+                        </td>
+                      </tr>
+                    ) : (
+                      visible.map((t) => {
+                        const tl = typeLabel(t.transfer_type);
+                        return (
+                          <tr key={t.id}>
+                            <td className="muted">
+                              {t.in_game_date || "—"} · <small>{t.season_label}</small>
+                            </td>
+                            <td>
+                              <span className={`inbox-cat-pill ${tl.cls}`}>{tl.text}</span>
+                            </td>
+                            <td>
+                              <strong>{t.player_name}</strong>
+                            </td>
+                            <td>
+                              <div className="team-cell">
+                                {getCrestUrl(assets, t.from_team_id) && (
+                                  <img
+                                    src={getCrestUrl(assets, t.from_team_id)!}
+                                    alt=""
+                                    className="club-crest-xs"
+                                  />
+                                )}
+                                <span>{t.from_team_name || "Agente libre"}</span>
+                              </div>
+                            </td>
+                            <td>
+                              <div className="team-cell">
+                                {getCrestUrl(assets, t.to_team_id) && (
+                                  <img
+                                    src={getCrestUrl(assets, t.to_team_id)!}
+                                    alt=""
+                                    className="club-crest-xs"
+                                  />
+                                )}
+                                <span>{t.to_team_name || "Agente libre"}</span>
+                              </div>
+                            </td>
+                            <td className="num">
+                              {t.fee > 0 ? (
+                                <strong
+                                  style={{
+                                    color: t.transfer_type === "sale" ? "#4ade80" : "#f87171",
+                                  }}
+                                >
+                                  {t.transfer_type === "sale" ? "+" : "-"}
+                                  {formatMoney(t.fee)}
+                                </strong>
+                              ) : (
+                                "—"
+                              )}
+                            </td>
+                            <td className="num muted">
+                              {t.wage > 0 ? `${formatMoney(t.wage)}/sem` : "—"}
+                            </td>
+                            <td className="muted">{t.notes || "—"}</td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          );
+        })()}
+
+        {activeTab === "market" && marketViewMode === "market" && (
           <div className="market-split">
             <div className="market-main">
               <header className="section-head">
@@ -2472,7 +3851,23 @@ export function App() {
                     <strong>Clic derecho</strong> para fichar o pedir cesión.
                   </small>
                 </div>
-                <span className="badge">{players.length} resultados</span>
+                <div className="squad-toolbar-group">
+                  <div className="pill-select">
+                    <button type="button" className="active">
+                      Mercado
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        refreshTransferHistory();
+                        setMarketViewMode("history");
+                      }}
+                    >
+                      Historial ({transferHistory.length})
+                    </button>
+                  </div>
+                  <span className="badge">{players.length} resultados</span>
+                </div>
               </header>
 
               <div className="table-wrap">
@@ -3765,10 +5160,7 @@ export function App() {
                 onClick={() => {
                   const p = ctxMenu.squadPlayer!;
                   setCtxMenu(null);
-                  sendBridgeAction("transfer_list", {
-                    ea_player_id: p.playerid,
-                    listed: !p.transfer_listed,
-                  });
+                  toggleSquadListing(p.playerid, "transfer_list", !p.transfer_listed);
                 }}
               >
                 {ctxMenu.squadPlayer.transfer_listed
@@ -3780,10 +5172,7 @@ export function App() {
                 onClick={() => {
                   const p = ctxMenu.squadPlayer!;
                   setCtxMenu(null);
-                  sendBridgeAction("loan_list", {
-                    ea_player_id: p.playerid,
-                    listed: !p.loan_listed,
-                  });
+                  toggleSquadListing(p.playerid, "loan_list", !p.loan_listed);
                 }}
               >
                 {ctxMenu.squadPlayer.loan_listed ? "Quitar de cedibles" : "Cedible"}
@@ -3846,6 +5235,18 @@ export function App() {
                   const p = ctxMenu.squadPlayer!;
                   setCtxMenu(null);
                   sendBridgeAction("release_player", { ea_player_id: p.playerid });
+                  recordClubTransfer({
+                    eaPlayerId: p.playerid,
+                    playerName: p.name ?? `#${p.playerid}`,
+                    fromTeamId: liveState?.user_team_id ?? null,
+                    fromTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                    toTeamId: null,
+                    toTeamName: "Agente libre",
+                    fee: 0,
+                    wage: p.wage ?? 0,
+                    transferType: "release",
+                    notes: "Carta de libertad",
+                  });
                 }}
               >
                 Liberar jugador
@@ -3998,7 +5399,23 @@ export function App() {
                 <div className="money-control">
                   <div className="money-head">
                     <span>Oferta de traspaso</span>
-                    <strong className="money-big">{formatMoney(transferModal.fee)}</strong>
+                    <div className="input-row" style={{ alignItems: "center", gap: 8 }}>
+                      <strong className="money-big">{formatMoney(transferModal.fee)}</strong>
+                      <input
+                        type="number"
+                        min={100000}
+                        step={100000}
+                        value={transferModal.fee}
+                        onChange={(e) =>
+                          setTransferModal({
+                            ...transferModal,
+                            fee: Math.max(100_000, Number(e.target.value) || 100_000),
+                          })
+                        }
+                        style={{ width: 130, textAlign: "right" }}
+                        title="Escribir importe exacto en €"
+                      />
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -4018,6 +5435,7 @@ export function App() {
                       { label: "+500 K€", delta: 500_000 },
                       { label: "+1 M€", delta: 1_000_000 },
                       { label: "+5 M€", delta: 5_000_000 },
+                      { label: "+20 M€", delta: 20_000_000 },
                     ].map((b) => (
                       <button
                         key={b.label}
@@ -4077,9 +5495,25 @@ export function App() {
                 <div className="money-control">
                   <div className="money-head">
                     <span>Salario semanal</span>
-                    <strong className="money-big">
-                      {formatMoney(transferModal.wage)}/sem
-                    </strong>
+                    <div className="input-row" style={{ alignItems: "center", gap: 8 }}>
+                      <strong className="money-big">
+                        {formatMoney(transferModal.wage)}/sem
+                      </strong>
+                      <input
+                        type="number"
+                        min={1000}
+                        step={500}
+                        value={transferModal.wage}
+                        onChange={(e) =>
+                          setTransferModal({
+                            ...transferModal,
+                            wage: Math.max(1_000, Number(e.target.value) || 1_000),
+                          })
+                        }
+                        style={{ width: 115, textAlign: "right" }}
+                        title="Escribir salario semanal exacto en €"
+                      />
+                    </div>
                   </div>
                   <input
                     type="range"
@@ -4099,6 +5533,7 @@ export function App() {
                       { label: "+1 K€", delta: 1_000 },
                       { label: "+5 K€", delta: 5_000 },
                       { label: "+25 K€", delta: 25_000 },
+                      { label: "+50 K€", delta: 50_000 },
                     ].map((b) => (
                       <button
                         key={b.label}
@@ -4443,6 +5878,18 @@ export function App() {
                         wage: m.wage,
                         contractUntil: refYear + m.years,
                       }).catch(() => {});
+                      await recordClubTransfer({
+                        eaPlayerId: m.player.ea_player_id ?? 0,
+                        playerName: m.player.full_name,
+                        fromTeamId: m.player.ea_team_id ?? null,
+                        fromTeamName: m.player.team_name ?? "Agente libre",
+                        toTeamId: liveState?.user_team_id ?? null,
+                        toTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                        fee: m.fee,
+                        wage: m.wage,
+                        transferType: m.fee > 0 ? "signing" : "free",
+                        notes: `${m.years} años${m.sellOnPct > 0 ? ` · ${m.sellOnPct}% futura venta` : ""}`,
+                      });
                       if (ok) {
                         setNoticeModal({
                           tone: "success",
@@ -4495,6 +5942,18 @@ export function App() {
                         from_team_id: m.player.ea_team_id ?? 0,
                         loan_months: m.loanMonths,
                       });
+                      await recordClubTransfer({
+                        eaPlayerId: m.player.ea_player_id ?? 0,
+                        playerName: m.player.full_name,
+                        fromTeamId: m.player.ea_team_id ?? null,
+                        fromTeamName: m.player.team_name ?? "Club origen",
+                        toTeamId: liveState?.user_team_id ?? null,
+                        toTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                        fee: 0,
+                        wage: m.player.wage_est,
+                        transferType: "loan_in",
+                        notes: `Cesión ${m.loanMonths} meses`,
+                      });
                       if (ok) {
                         setNoticeModal({
                           tone: "success",
@@ -4531,15 +5990,31 @@ export function App() {
         const invalidOutfieldGkNum = !isGk && (parsedNum === 1 || parsedNum === 13);
         const invalidRange =
           !Number.isInteger(parsedNum) || parsedNum < 1 || parsedNum > 99;
+        const usedNumbers = new Set(
+          orderedSquad
+            .filter((o) => o.playerid !== jerseyModal.player.playerid && o.jersey)
+            .map((o) => o.jersey!)
+        );
+        const available1to25: number[] = [];
+        for (let n = 1; n <= 25; n++) {
+          if (!isGk && (n === 1 || n === 13)) continue;
+          if (!usedNumbers.has(n)) available1to25.push(n);
+        }
+        const available26to99: number[] = [];
+        for (let n = 26; n <= 99; n++) {
+          if (!usedNumbers.has(n)) available26to99.push(n);
+        }
+        const showingFallback26to99 = available1to25.length === 0;
+        const displayedChoices = showingFallback26to99 ? available26to99 : available1to25;
         const conflict = orderedSquad.find(
           (o) =>
             o.playerid !== jerseyModal.player.playerid && o.jersey === parsedNum
         );
         return (
           <div className="modal-backdrop" onClick={() => setJerseyModal(null)}>
-            <div className="card modal" onClick={(e) => e.stopPropagation()}>
+            <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
               <h3>
-                Dorsal de {jerseyModal.player.name ?? `#${jerseyModal.player.playerid}`}
+                Cambiar dorsal · {jerseyModal.player.name ?? `#${jerseyModal.player.playerid}`}
               </h3>
               <p className="muted">
                 Posición:{" "}
@@ -4548,21 +6023,23 @@ export function App() {
                   ? "Portero: dorsales recomendados 1, 13 o 25."
                   : "Jugador de campo: dorsales 2–25 (1 y 13 reservados a porteros)."}
               </p>
-              <label>
-                <span>Número de dorsal (1–99)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={99}
-                  value={jerseyModal.value}
-                  onChange={(e) =>
-                    setJerseyModal({ ...jerseyModal, value: e.target.value })
-                  }
-                />
-              </label>
-              {isGk && (
-                <div className="pill-select">
-                  {[1, 13, 25].map((n) => (
+
+              <div style={{ marginBottom: 10 }}>
+                <span className="filter-label" style={{ display: "block", marginBottom: 6 }}>
+                  {showingFallback26to99
+                    ? `Sin dorsales libres del 1–25 · Disponibles del 26–99 (${available26to99.length})`
+                    : `Dorsales disponibles del 1–25 (${available1to25.length})`}
+                </span>
+                <div
+                  className="pill-select"
+                  style={{
+                    flexWrap: "wrap",
+                    maxHeight: 160,
+                    overflowY: "auto",
+                    gap: 6,
+                  }}
+                >
+                  {displayedChoices.map((n) => (
                     <button
                       key={n}
                       type="button"
@@ -4575,7 +6052,20 @@ export function App() {
                     </button>
                   ))}
                 </div>
-              )}
+              </div>
+
+              <label>
+                <span>Número manual (1–99)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={99}
+                  value={jerseyModal.value}
+                  onChange={(e) =>
+                    setJerseyModal({ ...jerseyModal, value: e.target.value })
+                  }
+                />
+              </label>
               {invalidOutfieldGkNum && (
                 <small style={{ color: "#f87171" }}>
                   Regla de liga: un jugador de campo no puede llevar el dorsal 1 ni el 13.
@@ -4600,7 +6090,18 @@ export function App() {
                   disabled={invalidRange || invalidOutfieldGkNum}
                   onClick={async () => {
                     const pid = jerseyModal.player.playerid;
+                    const pname = jerseyModal.player.name ?? `#${pid}`;
                     setJerseyModal(null);
+                    setLiveState((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            squad: prev.squad.map((sp) =>
+                              sp.playerid === pid ? { ...sp, jersey: parsedNum } : sp
+                            ),
+                          }
+                        : prev
+                    );
                     const ok = await sendBridgeAction("set_jersey_number", {
                       updates: [{ ea_player_id: pid, jersey: parsedNum }],
                     });
@@ -4608,9 +6109,7 @@ export function App() {
                       setNoticeModal({
                         tone: "success",
                         title: "Dorsal actualizado",
-                        message: `Se ha asignado el dorsal #${parsedNum} a ${
-                          jerseyModal.player.name ?? `#${pid}`
-                        }.`,
+                        message: `Se ha asignado el dorsal #${parsedNum} a ${pname}.`,
                       });
                     }
                   }}
@@ -4622,6 +6121,576 @@ export function App() {
           </div>
         );
       })()}
+
+      {incomingTransferModal && (
+        <div className="modal-backdrop" onClick={() => setIncomingTransferModal(null)}>
+          <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 540 }}>
+            <div className="squad-toolbar" style={{ marginBottom: 10 }}>
+              <div className="team-cell">
+                {getCrestUrl(assets, incomingTransferModal.buyerTeamId) && (
+                  <img
+                    src={getCrestUrl(assets, incomingTransferModal.buyerTeamId)!}
+                    alt=""
+                    className="club-crest-sm"
+                  />
+                )}
+                <div>
+                  <h3 style={{ margin: 0 }}>Negociar venta · {incomingTransferModal.playerName}</h3>
+                  <small className="muted">
+                    Club comprador: <strong>{incomingTransferModal.buyerTeamName}</strong> · Paciencia:{" "}
+                    {"●".repeat(Math.max(0, incomingTransferModal.patienceLeft))}
+                    {"○".repeat(Math.max(0, 3 - incomingTransferModal.patienceLeft))}
+                  </small>
+                </div>
+              </div>
+            </div>
+
+            <div className="inbox-terms-box" style={{ marginBottom: 12 }}>
+              <div>
+                <small className="muted" style={{ display: "block" }}>Oferta actual del club</small>
+                <strong style={{ color: "var(--accent)", fontSize: "1.1rem" }}>
+                  +{formatMoney(incomingTransferModal.currentOffer)}
+                </strong>
+              </div>
+              <div>
+                <small className="muted" style={{ display: "block" }}>Tu contraoferta</small>
+                <strong style={{ fontSize: "1.1rem" }}>
+                  +{formatMoney(incomingTransferModal.askedFee)}
+                </strong>
+              </div>
+              <div>
+                <small className="muted" style={{ display: "block" }}>Futura venta</small>
+                <strong>{incomingTransferModal.sellOnPct}%</strong>
+              </div>
+            </div>
+
+            <p className="muted" style={{ fontSize: "0.86rem", marginBottom: 12 }}>
+              {incomingTransferModal.replyMessage}
+            </p>
+
+            {incomingTransferModal.status === "negotiating" && (
+              <div className="form-stack" style={{ marginBottom: 14 }}>
+                <div className="money-control">
+                  <div className="money-head">
+                    <span>Precio solicitado</span>
+                    <div className="input-row" style={{ alignItems: "center", gap: 8 }}>
+                      <strong className="money-big">
+                        {formatMoney(incomingTransferModal.askedFee)}
+                      </strong>
+                      <input
+                        type="number"
+                        min={100000}
+                        step={100000}
+                        value={incomingTransferModal.askedFee}
+                        onChange={(e) =>
+                          setIncomingTransferModal((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  askedFee: Math.max(100_000, Number(e.target.value) || 100_000),
+                                }
+                              : null
+                          )
+                        }
+                        style={{ width: 135, textAlign: "right" }}
+                        title="Escribir importe exacto en €"
+                      />
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={Math.max(100_000, Math.round(incomingTransferModal.initialOffer * 0.5))}
+                    max={Math.max(
+                      incomingTransferModal.initialOffer + 40_000_000,
+                      Math.round(incomingTransferModal.maxFee * 1.6)
+                    )}
+                    step={250000}
+                    value={incomingTransferModal.askedFee}
+                    onChange={(e) =>
+                      setIncomingTransferModal((prev) =>
+                        prev ? { ...prev, askedFee: Number(e.target.value) } : null
+                      )
+                    }
+                  />
+                  <div className="step-btns">
+                    {[
+                      { label: "-5 M€", delta: -5_000_000 },
+                      { label: "-1 M€", delta: -1_000_000 },
+                      { label: "-500 K€", delta: -500_000 },
+                      { label: "+500 K€", delta: 500_000 },
+                      { label: "+1 M€", delta: 1_000_000 },
+                      { label: "+5 M€", delta: 5_000_000 },
+                      { label: "+20 M€", delta: 20_000_000 },
+                    ].map((b) => (
+                      <button
+                        key={b.label}
+                        type="button"
+                        className="btn-step"
+                        onClick={() =>
+                          setIncomingTransferModal((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  askedFee: Math.max(100_000, prev.askedFee + b.delta),
+                                }
+                              : null
+                          )
+                        }
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label>
+                  Cláusula de futura venta (%)
+                  <div className="pill-select">
+                    {[0, 10, 15, 20].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        className={incomingTransferModal.sellOnPct === pct ? "active" : ""}
+                        onClick={() =>
+                          setIncomingTransferModal((prev) =>
+                            prev ? { ...prev, sellOnPct: pct } : null
+                          )
+                        }
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                  </div>
+                </label>
+              </div>
+            )}
+
+            <div className="modal-actions" style={{ flexWrap: "wrap" }}>
+              {incomingTransferModal.status !== "rejected" && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const m = incomingTransferModal;
+                    const finalFee = m.status === "agreed" ? m.askedFee : m.currentOffer;
+                    setIncomingTransferModal(null);
+                    const ok = await sendBridgeAction("sell_player", {
+                      ea_player_id: m.eaPlayerId,
+                      to_team_id: m.buyerTeamId,
+                      from_team_id: liveState?.user_team_id ?? 0,
+                      fee: finalFee,
+                      wage: m.playerWage,
+                      contract_years: 4,
+                    });
+                    await updateInboxStatus(m.msg.id, "accepted");
+                    await recordClubTransfer({
+                      eaPlayerId: m.eaPlayerId,
+                      playerName: m.playerName,
+                      fromTeamId: liveState?.user_team_id ?? null,
+                      fromTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                      toTeamId: m.buyerTeamId,
+                      toTeamName: m.buyerTeamName,
+                      fee: finalFee,
+                      wage: m.playerWage,
+                      transferType: "sale",
+                      notes: m.sellOnPct > 0 ? `${m.sellOnPct}% futura venta` : "Traspaso definitivo",
+                    });
+                    if (ok) {
+                      setNoticeModal({
+                        tone: "success",
+                        title: "¡Venta cerrada!",
+                        message: `${m.playerName} jugará en el ${m.buyerTeamName}.`,
+                        details: [
+                          `Ingreso en presupuesto: +${formatMoney(finalFee)}`,
+                          m.sellOnPct > 0
+                            ? `Cláusula de futura venta acordada: ${m.sellOnPct}%`
+                            : "Sin cláusula de futura venta",
+                          "Orden enviada a EA FC 25: haz clic o navega en el juego para aplicarla.",
+                        ],
+                      });
+                    }
+                  }}
+                >
+                  Aceptar {formatMoney(
+                    incomingTransferModal.status === "agreed"
+                      ? incomingTransferModal.askedFee
+                      : incomingTransferModal.currentOffer
+                  )}
+                </button>
+              )}
+
+              {incomingTransferModal.status === "negotiating" && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={async () => {
+                    const m = incomingTransferModal;
+                    const reply = await invoke<IncomingTransferReply>(
+                      "negotiate_incoming_transfer",
+                      {
+                        input: {
+                          initial_offer: m.currentOffer,
+                          max_fee: m.maxFee,
+                          asked_fee: m.askedFee,
+                          sell_on_pct: m.sellOnPct,
+                          patience_left: m.patienceLeft,
+                          round: m.round,
+                        },
+                      }
+                    );
+                    if (reply.outcome === "rejected") {
+                      await updateInboxStatus(m.msg.id, "rejected");
+                    }
+                    setIncomingTransferModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            currentOffer: reply.club_offer,
+                            patienceLeft: reply.patience_left,
+                            round: prev.round + 1,
+                            status:
+                              reply.outcome === "accepted"
+                                ? "agreed"
+                                : reply.outcome === "rejected"
+                                  ? "rejected"
+                                  : "negotiating",
+                            replyMessage: reply.message,
+                          }
+                        : null
+                    );
+                  }}
+                >
+                  Enviar contraoferta
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={async () => {
+                  const id = incomingTransferModal.msg.id;
+                  setIncomingTransferModal(null);
+                  await updateInboxStatus(id, "rejected");
+                }}
+              >
+                {incomingTransferModal.status === "rejected" ? "Cerrar" : "Romper y rechazar"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {incomingLoanModal && (
+        <div className="modal-backdrop" onClick={() => setIncomingLoanModal(null)}>
+          <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 560 }}>
+            <div className="squad-toolbar" style={{ marginBottom: 10 }}>
+              <div className="team-cell">
+                {getCrestUrl(assets, incomingLoanModal.buyerTeamId) && (
+                  <img
+                    src={getCrestUrl(assets, incomingLoanModal.buyerTeamId)!}
+                    alt=""
+                    className="club-crest-sm"
+                  />
+                )}
+                <div>
+                  <h3 style={{ margin: 0 }}>Negociar cesión · {incomingLoanModal.playerName}</h3>
+                  <small className="muted">
+                    Club destino: <strong>{incomingLoanModal.buyerTeamName}</strong> · Paciencia:{" "}
+                    {"●".repeat(Math.max(0, incomingLoanModal.patienceLeft))}
+                    {"○".repeat(Math.max(0, 3 - incomingLoanModal.patienceLeft))}
+                  </small>
+                </div>
+              </div>
+            </div>
+
+            <div className="inbox-terms-box" style={{ marginBottom: 12 }}>
+              <div>
+                <small className="muted" style={{ display: "block" }}>Duración</small>
+                <strong>{incomingLoanModal.loanMonths} meses</strong>
+              </div>
+              <div>
+                <small className="muted" style={{ display: "block" }}>Salario club destino</small>
+                <strong style={{ color: "var(--accent)" }}>
+                  {incomingLoanModal.askedWageSplitPct}% (
+                  {formatMoney(
+                    Math.round((incomingLoanModal.playerWage * incomingLoanModal.askedWageSplitPct) / 100)
+                  )}
+                  /sem)
+                </strong>
+              </div>
+              <div>
+                <small className="muted" style={{ display: "block" }}>Tu ahorro semanal</small>
+                <strong>
+                  {incomingLoanModal.currentWageSplitPct}% ofertado
+                </strong>
+              </div>
+            </div>
+
+            <p className="muted" style={{ fontSize: "0.86rem", marginBottom: 12 }}>
+              {incomingLoanModal.replyMessage}
+            </p>
+
+            {incomingLoanModal.status === "negotiating" && (
+              <div className="form-stack" style={{ marginBottom: 14 }}>
+                <label>
+                  Duración de la cesión
+                  <div className="pill-select">
+                    {[6, 12, 24].map((months) => (
+                      <button
+                        key={months}
+                        type="button"
+                        className={incomingLoanModal.loanMonths === months ? "active" : ""}
+                        onClick={() =>
+                          setIncomingLoanModal((prev) =>
+                            prev ? { ...prev, loanMonths: months } : null
+                          )
+                        }
+                      >
+                        {months === 6 ? "6 meses" : months === 12 ? "1 año" : "2 años"}
+                      </button>
+                    ))}
+                  </div>
+                </label>
+
+                <label>
+                  Reparto salarial que paga el {incomingLoanModal.buyerTeamName}
+                  <div className="input-row" style={{ flexWrap: "wrap" }}>
+                    {[30, 50, 60, 70, 80, 100].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        className={
+                          incomingLoanModal.askedWageSplitPct === pct ? "" : "btn-secondary"
+                        }
+                        onClick={() =>
+                          setIncomingLoanModal((prev) =>
+                            prev ? { ...prev, askedWageSplitPct: pct } : null
+                          )
+                        }
+                      >
+                        {pct}%
+                      </button>
+                    ))}
+                  </div>
+                </label>
+
+                <label>
+                  Opción de compra al terminar la cesión
+                  <div className="pill-select">
+                    {(
+                      [
+                        { id: "none", label: "Sin opción" },
+                        { id: "optional", label: "Opción de compra" },
+                        { id: "mandatory", label: "Compra obligatoria" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={incomingLoanModal.buyOptionType === opt.id ? "active" : ""}
+                        onClick={() =>
+                          setIncomingLoanModal((prev) =>
+                            prev ? { ...prev, buyOptionType: opt.id } : null
+                          )
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </label>
+
+                {incomingLoanModal.buyOptionType !== "none" && (
+                  <div className="money-control">
+                    <div className="money-head">
+                      <span>Importe de compra pactado</span>
+                      <div className="input-row" style={{ alignItems: "center", gap: 8 }}>
+                        <strong className="money-big">
+                          {formatMoney(incomingLoanModal.buyOptionFee)}
+                        </strong>
+                        <input
+                          type="number"
+                          min={200000}
+                          step={100000}
+                          value={incomingLoanModal.buyOptionFee}
+                          onChange={(e) =>
+                            setIncomingLoanModal((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    buyOptionFee: Math.max(
+                                      200_000,
+                                      Number(e.target.value) || 200_000
+                                    ),
+                                  }
+                                : null
+                            )
+                          }
+                          style={{ width: 135, textAlign: "right" }}
+                          title="Escribir importe exacto en €"
+                        />
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={200000}
+                      max={Math.max(10_000_000, incomingLoanModal.estimatedValue * 2)}
+                      step={250000}
+                      value={incomingLoanModal.buyOptionFee}
+                      onChange={(e) =>
+                        setIncomingLoanModal((prev) =>
+                          prev ? { ...prev, buyOptionFee: Number(e.target.value) } : null
+                        )
+                      }
+                    />
+                    <div className="step-btns">
+                      {[
+                        { label: "-5 M€", delta: -5_000_000 },
+                        { label: "-1 M€", delta: -1_000_000 },
+                        { label: "+1 M€", delta: 1_000_000 },
+                        { label: "+5 M€", delta: 5_000_000 },
+                        { label: "+20 M€", delta: 20_000_000 },
+                      ].map((b) => (
+                        <button
+                          key={b.label}
+                          type="button"
+                          className="btn-step"
+                          onClick={() =>
+                            setIncomingLoanModal((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    buyOptionFee: Math.max(
+                                      200_000,
+                                      prev.buyOptionFee + b.delta
+                                    ),
+                                  }
+                                : null
+                            )
+                          }
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="modal-actions" style={{ flexWrap: "wrap" }}>
+              {incomingLoanModal.status !== "rejected" && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const m = incomingLoanModal;
+                    const finalSplit =
+                      m.status === "agreed" ? m.askedWageSplitPct : m.currentWageSplitPct;
+                    setIncomingLoanModal(null);
+                    const ok = await sendBridgeAction("loan_player", {
+                      ea_player_id: m.eaPlayerId,
+                      to_team_id: m.buyerTeamId,
+                      from_team_id: liveState?.user_team_id ?? 0,
+                      loan_months: m.loanMonths,
+                    });
+                    await updateInboxStatus(m.msg.id, "accepted");
+                    await recordClubTransfer({
+                      eaPlayerId: m.eaPlayerId,
+                      playerName: m.playerName,
+                      fromTeamId: liveState?.user_team_id ?? null,
+                      fromTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                      toTeamId: m.buyerTeamId,
+                      toTeamName: m.buyerTeamName,
+                      fee: 0,
+                      wage: m.playerWage,
+                      transferType: "loan_out",
+                      notes: `${m.loanMonths}m · ${finalSplit}% ficha${
+                        m.buyOptionType !== "none" ? ` · ${m.buyOptionType === "mandatory" ? "Compra oblig." : "Opción compra"} ${formatMoney(m.buyOptionFee)}` : ""
+                      }`,
+                    });
+                    if (ok) {
+                      setNoticeModal({
+                        tone: "success",
+                        title: "¡Cesión acordada!",
+                        message: `${m.playerName} saldrá cedido al ${m.buyerTeamName}.`,
+                        details: [
+                          `Duración: ${m.loanMonths} meses`,
+                          `Reparto salarial: ${finalSplit}% asumido por ${m.buyerTeamName}`,
+                          m.buyOptionType === "none"
+                            ? "Sin opción de compra"
+                            : `${m.buyOptionType === "mandatory" ? "Compra obligatoria" : "Opción de compra"}: ${formatMoney(m.buyOptionFee)}`,
+                        ],
+                      });
+                    }
+                  }}
+                >
+                  Aceptar cesión (
+                  {incomingLoanModal.status === "agreed"
+                    ? incomingLoanModal.askedWageSplitPct
+                    : incomingLoanModal.currentWageSplitPct}
+                  %)
+                </button>
+              )}
+
+              {incomingLoanModal.status === "negotiating" && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={async () => {
+                    const m = incomingLoanModal;
+                    const reply = await invoke<IncomingLoanReply>("negotiate_incoming_loan", {
+                      input: {
+                        current_wage_split_pct: m.currentWageSplitPct,
+                        asked_wage_split_pct: m.askedWageSplitPct,
+                        max_wage_split_pct: m.maxWageSplitPct,
+                        loan_months: m.loanMonths,
+                        buy_option_type: m.buyOptionType,
+                        buy_option_fee: m.buyOptionFee,
+                        estimated_value: m.estimatedValue,
+                        patience_left: m.patienceLeft,
+                        round: m.round,
+                      },
+                    });
+                    if (reply.outcome === "rejected") {
+                      await updateInboxStatus(m.msg.id, "rejected");
+                    }
+                    setIncomingLoanModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            currentWageSplitPct: reply.club_wage_split_pct,
+                            patienceLeft: reply.patience_left,
+                            round: prev.round + 1,
+                            status:
+                              reply.outcome === "accepted"
+                                ? "agreed"
+                                : reply.outcome === "rejected"
+                                  ? "rejected"
+                                  : "negotiating",
+                            replyMessage: reply.message,
+                          }
+                        : null
+                    );
+                  }}
+                >
+                  Enviar propuesta
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={async () => {
+                  const id = incomingLoanModal.msg.id;
+                  setIncomingLoanModal(null);
+                  await updateInboxStatus(id, "rejected");
+                }}
+              >
+                {incomingLoanModal.status === "rejected" ? "Cerrar" : "Romper y rechazar"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {noticeModal && (
         <div className="modal-backdrop" onClick={() => setNoticeModal(null)}>
