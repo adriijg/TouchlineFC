@@ -240,6 +240,17 @@ export interface IncomingTransferReply {
   message: string;
 }
 
+export interface ClauseStayResult {
+  stays: boolean;
+  outcome: "stays" | "leaves" | string;
+  morale_delta: number;
+  reply: string;
+  context_note: string;
+  stay_score: number;
+  new_clause: number;
+  message: string;
+}
+
 export interface IncomingLoanReply {
   outcome: "accepted" | "counter" | "rejected" | string;
   club_wage_split_pct: number;

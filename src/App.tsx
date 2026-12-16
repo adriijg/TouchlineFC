@@ -20,6 +20,7 @@ import type {
   InboxMessage,
   IncomingLoanReply,
   IncomingTransferReply,
+  ClauseStayResult,
   InjurySyncResponse,
   LeagueChampionRow,
   LeagueSummary,
@@ -662,6 +663,14 @@ export function App() {
     round: number;
     status: "negotiating" | "agreed" | "rejected";
     replyMessage: string;
+    releaseClause: number | null;
+    buyerOvr: number | null;
+    clauseKind: "renewal" | "promise_renewal";
+    clauseWage: number;
+    clauseYears: number;
+    clauseNewClause: number;
+    clauseResult: ClauseStayResult | null;
+    clauseApplied: boolean;
   } | null>(null);
 
   const [incomingLoanModal, setIncomingLoanModal] = useState<{
@@ -1347,6 +1356,9 @@ export function App() {
     const maxFee = Number(payload.max_fee ?? Math.round(offeredFee * 1.25));
     const buyerTeamId = Number(payload.buyer_team_id ?? msg.sender_team_id ?? 0);
     const buyerTeamName = String(payload.buyer_team_name ?? msg.sender_name);
+    const releaseClauseRaw = Number(linked?.release_clause ?? payload.release_clause ?? 0);
+    const releaseClause = releaseClauseRaw > 0 ? releaseClauseRaw : null;
+    const wageNow = linked?.wage ?? 35_000;
     setIncomingTransferModal({
       msg,
       buyerTeamId,
@@ -1362,7 +1374,20 @@ export function App() {
       patienceLeft: 3,
       round: 1,
       status: "negotiating",
-      replyMessage: `${buyerTeamName} ha puesto sobre la mesa ${formatMoney(offeredFee)}. Puedes aceptar directamente o contraofertar.`,
+      replyMessage:
+        releaseClause && offeredFee >= releaseClause
+          ? `${buyerTeamName} ha pagado la cláusula de rescisión (${formatMoney(releaseClause)}): no puedes bloquear la venta, pero puedes hablar con el jugador para convencerle de quedarse.`
+          : `${buyerTeamName} ha puesto sobre la mesa ${formatMoney(offeredFee)}. Puedes aceptar directamente o contraofertar.`,
+      releaseClause,
+      buyerOvr: payload.buyer_ovr != null ? Number(payload.buyer_ovr) : null,
+      clauseKind: "renewal",
+      clauseWage: Math.round((wageNow * 1.2) / 500) * 500,
+      clauseYears: 4,
+      clauseNewClause: releaseClause
+        ? Math.round((releaseClause * 1.5) / 1_000_000) * 1_000_000
+        : 0,
+      clauseResult: null,
+      clauseApplied: false,
     });
   }
 
@@ -4964,7 +4989,8 @@ export function App() {
                 m.category === "recovery_report" ||
                 m.category === "sanction_alert" ||
                 m.category === "match_summary" ||
-                m.category === "player_talk"
+                m.category === "player_talk" ||
+                m.category === "clause_stay"
               );
             }
             return true;
@@ -5006,6 +5032,8 @@ export function App() {
                 return "Resumen partido";
               case "player_talk":
                 return "Charla";
+              case "clause_stay":
+                return "Cláusula";
               default:
                 return "Aviso";
             }
@@ -5207,7 +5235,9 @@ export function App() {
                                 Promesa activa (hasta {activePromiseForPlayer.deadline_date})
                               </small>
                               <strong style={{ color: "#facc15" }}>
-                                +{Math.max(0, (linkedSquadPlayer ? getLiveMinutes(linkedSquadPlayer) : activePromiseForPlayer.baseline_minutes) - activePromiseForPlayer.baseline_minutes)}&apos; / {activePromiseForPlayer.target_delta_minutes}&apos;
+                                {activePromiseForPlayer.promise_type === "renewal"
+                                  ? "Renovación prometida"
+                                  : `+${Math.max(0, (linkedSquadPlayer ? getLiveMinutes(linkedSquadPlayer) : activePromiseForPlayer.baseline_minutes) - activePromiseForPlayer.baseline_minutes)}' / ${activePromiseForPlayer.target_delta_minutes}'`}
                               </strong>
                             </div>
                           )}
@@ -9719,7 +9749,243 @@ export function App() {
               {incomingTransferModal.replyMessage}
             </p>
 
-            {incomingTransferModal.status === "negotiating" && (
+            {(() => {
+              const m = incomingTransferModal;
+              const clausePaid =
+                m.releaseClause != null &&
+                m.releaseClause > 0 &&
+                (m.currentOffer >= m.releaseClause ||
+                  (m.status === "agreed" && m.askedFee >= m.releaseClause));
+              if (!clausePaid) return null;
+              const res = m.clauseResult;
+              return (
+                <div
+                  className="neg-msg"
+                  style={{
+                    marginBottom: 12,
+                    borderColor: "rgba(245, 158, 11, 0.55)",
+                    color: "#fde68a",
+                  }}
+                >
+                  <strong>⚠ Cláusula pagada ({formatMoney(m.releaseClause!)}).</strong>{" "}
+                  No puedes bloquear la venta, pero aún puedes hablar con {m.playerName} para
+                  convencerle de quedarse: renovándole ahora o prometiéndole la renovación.
+                  Él decide según su moral, minutos, rol y la mejora que le ofrezcas.
+                  {!res && (
+                    <div className="form-stack" style={{ marginTop: 10 }}>
+                      <div className="pill-select">
+                        <button
+                          type="button"
+                          className={m.clauseKind === "renewal" ? "active" : ""}
+                          onClick={() =>
+                            setIncomingTransferModal((prev) =>
+                              prev ? { ...prev, clauseKind: "renewal" } : null
+                            )
+                          }
+                        >
+                          Renovar ahora
+                        </button>
+                        <button
+                          type="button"
+                          className={m.clauseKind === "promise_renewal" ? "active" : ""}
+                          onClick={() =>
+                            setIncomingTransferModal((prev) =>
+                              prev ? { ...prev, clauseKind: "promise_renewal" } : null
+                            )
+                          }
+                        >
+                          Prometer renovación
+                        </button>
+                      </div>
+                      <label>
+                        Salario ofrecido ({formatMoney(m.clauseWage)}/sem · ahora{" "}
+                        {formatMoney(m.playerWage)}/sem)
+                        <input
+                          type="range"
+                          min={Math.max(1000, Math.round(m.playerWage * 0.8))}
+                          max={Math.round(m.playerWage * 2)}
+                          step={500}
+                          value={m.clauseWage}
+                          onChange={(e) =>
+                            setIncomingTransferModal((prev) =>
+                              prev ? { ...prev, clauseWage: Number(e.target.value) } : null
+                            )
+                          }
+                        />
+                      </label>
+                      <div className="input-row" style={{ flexWrap: "wrap", gap: 12 }}>
+                        <label>
+                          Años{" "}
+                          <select
+                            value={m.clauseYears}
+                            onChange={(e) =>
+                              setIncomingTransferModal((prev) =>
+                                prev ? { ...prev, clauseYears: Number(e.target.value) } : null
+                              )
+                            }
+                          >
+                            {[2, 3, 4, 5, 6].map((y) => (
+                              <option key={y} value={y}>
+                                {y}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        {m.clauseKind === "renewal" && (
+                          <label>
+                            Nueva cláusula{" "}
+                            <input
+                              type="number"
+                              min={m.releaseClause!}
+                              step={1000000}
+                              value={m.clauseNewClause}
+                              style={{ width: 140, textAlign: "right" }}
+                              onChange={(e) =>
+                                setIncomingTransferModal((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        clauseNewClause: Math.max(
+                                          prev.releaseClause ?? 0,
+                                          Number(e.target.value) || 0
+                                        ),
+                                      }
+                                    : null
+                                )
+                              }
+                            />
+                          </label>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const cd = liveState?.career_date;
+                          const squadNow = liveState?.squad ?? [];
+                          const topOvrs = squadNow
+                            .map((p) => p.ovr ?? 0)
+                            .filter((o) => o > 0)
+                            .sort((x, y) => y - x)
+                            .slice(0, 11);
+                          try {
+                            const result = await invoke<ClauseStayResult>(
+                              "convince_player_to_stay",
+                              {
+                                eaPlayerId: m.eaPlayerId,
+                                playerName: m.playerName,
+                                inGameDate: cd
+                                  ? `${cd.day}/${cd.month}/${cd.year}`
+                                  : `1/8/${refYear}`,
+                                seasonLabel: getCurrentSeasonLabel(),
+                                userTeamName:
+                                  liveState?.user_team_name ??
+                                  overview?.career_name ??
+                                  "Mi Club",
+                                buyerTeamId: m.buyerTeamId,
+                                buyerTeamName: m.buyerTeamName,
+                                buyerOvr: m.buyerOvr,
+                                userTeamOvr: topOvrs.length
+                                  ? Math.round(
+                                      topOvrs.reduce((acc, o) => acc + o, 0) / topOvrs.length
+                                    )
+                                  : null,
+                                clauseFee: m.releaseClause,
+                                offerKind: m.clauseKind,
+                                offeredWage: m.clauseWage,
+                                offeredYears: m.clauseYears,
+                                newClause: m.clauseNewClause,
+                                player:
+                                  squadNow.find((p) => p.playerid === m.eaPlayerId) ?? null,
+                                squad: squadNow,
+                              }
+                            );
+                            setIncomingTransferModal((prev) =>
+                              prev ? { ...prev, clauseResult: result } : null
+                            );
+                            refreshInbox();
+                            refreshNews();
+                            refreshPromises();
+                            refreshTalkDeltas();
+                          } catch (err) {
+                            setNoticeModal({
+                              tone: "warning",
+                              title: "No se pudo hablar con el jugador",
+                              message: String(err),
+                            });
+                          }
+                        }}
+                      >
+                        Hablar con {m.playerName} para que se quede
+                      </button>
+                    </div>
+                  )}
+                  {res && (
+                    <div style={{ marginTop: 10 }}>
+                      <p style={{ margin: "0 0 6px" }}>
+                        <strong>{res.stays ? "✅ Se queda." : "❌ Se va."}</strong> «{res.reply}»
+                      </p>
+                      <small className="muted">
+                        {res.context_note} Probabilidad estimada de quedarse: {res.stay_score}%.
+                      </small>
+                      {res.stays && (
+                        <div style={{ marginTop: 10 }}>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (m.clauseKind === "renewal" && !m.clauseApplied) {
+                                const nextYear = refYear + m.clauseYears;
+                                const ok = await sendBridgeAction("renew_contract", {
+                                  ea_player_id: m.eaPlayerId,
+                                  contract_until: nextYear,
+                                  wage: m.clauseWage,
+                                  release_clause: res.new_clause,
+                                });
+                                if (!ok) return;
+                                await invoke("record_renewal_in_db", {
+                                  eaPlayerId: m.eaPlayerId,
+                                  wage: m.clauseWage,
+                                  contractUntil: nextYear,
+                                }).catch(() => {});
+                              }
+                              await updateInboxStatus(m.msg.id, "rejected");
+                              setIncomingTransferModal(null);
+                              setNoticeModal({
+                                tone: "success",
+                                title:
+                                  m.clauseKind === "renewal"
+                                    ? "Renovación: orden enviada a EA FC 25"
+                                    : "Se queda con promesa de renovación",
+                                message:
+                                  m.clauseKind === "renewal"
+                                    ? `${m.playerName} renueva hasta ${refYear + m.clauseYears} con cláusula de ${formatMoney(res.new_clause)} y no sale al ${m.buyerTeamName}.`
+                                    : `${m.playerName} rechaza salir al ${m.buyerTeamName}; promesa de renovación registrada (90 días para cumplirla).`,
+                              });
+                              refreshInbox();
+                              refreshNews();
+                              refreshPromises();
+                            }}
+                          >
+                            {m.clauseKind === "renewal"
+                              ? "Aplicar renovación y cerrar"
+                              : "Cerrar: se queda"}
+                          </button>
+                        </div>
+                      )}
+                      {!res.stays && (
+                        <p className="muted" style={{ marginTop: 8 }}>
+                          No ha aceptado quedarse: la salida por cláusula sigue adelante si
+                          aceptas abajo.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+
+            {incomingTransferModal.status === "negotiating" &&
+              !(incomingTransferModal.releaseClause && incomingTransferModal.currentOffer >= incomingTransferModal.releaseClause) && (
               <div className="form-stack" style={{ marginBottom: 14 }}>
                 <div className="money-control">
                   <div className="money-head">
@@ -9817,12 +10083,17 @@ export function App() {
             )}
 
             <div className="modal-actions" style={{ flexWrap: "wrap" }}>
-              {incomingTransferModal.status !== "rejected" && (
+              {incomingTransferModal.status !== "rejected" && !incomingTransferModal.clauseResult?.stays && (
                 <button
                   type="button"
                   onClick={async () => {
                     const m = incomingTransferModal;
-                    const finalFee = m.status === "agreed" ? m.askedFee : m.currentOffer;
+                    const finalFee =
+                      m.releaseClause && m.currentOffer >= m.releaseClause
+                        ? m.releaseClause
+                        : m.status === "agreed"
+                          ? m.askedFee
+                          : m.currentOffer;
                     const win = getNextTransferWindow(liveState?.career_date);
                     if (!win.hasDate) {
                       setNoticeModal({
@@ -9946,7 +10217,7 @@ export function App() {
                 </button>
               )}
 
-              {incomingTransferModal.status === "negotiating" && (
+              {incomingTransferModal.status === "negotiating" && !(incomingTransferModal.releaseClause && incomingTransferModal.currentOffer >= incomingTransferModal.releaseClause) && (
                 <button
                   type="button"
                   className="btn-secondary"

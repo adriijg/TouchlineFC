@@ -26,6 +26,7 @@ const liveState={schema_version:1,in_cm:true,user_team_id:240,user_team_name:"Re
 const inbox=[
  {id:1,created_at:"",in_game_date:"16/12/2025",category:"sanction_alert",sender_name:"Competición",sender_team_id:null,ea_player_id:1005,player_name:"Pivote",subject:"Apercibido de sanción",body:"Pivote acumula 4 amarillas: la próxima le costará un partido.",payload_json:"{}",status:"unread",requires_action:false},
  {id:2,created_at:"",in_game_date:"11/12/2025",category:"match_summary",sender_name:"Cuerpo técnico",sender_team_id:null,ea_player_id:null,player_name:null,subject:"Resumen: Real Ejemplo 2-1 Otro FC",body:"Victoria en Copa del Rey con goles del Delantero y el Extremo Derecho.",payload_json:"{}",status:"read",requires_action:false},
+ {id:4,created_at:"",in_game_date:"16/12/2025",category:"transfer_offer",sender_name:"Rival FC",sender_team_id:241,ea_player_id:1009,player_name:"Delantero",subject:"Oferta formal por Delantero (80,0 M€)",body:"El Rival FC paga la cláusula de rescisión de Delantero (80,0 M€). El club no puede bloquear la salida, pero el jugador aún puede decidir quedarse.",payload_json:JSON.stringify({offered_fee:80000000,max_fee:80000000,buyer_team_id:241,buyer_team_name:"Rival FC",buyer_ovr:84,buyer_budget:120000000,estimated_value:65000000,release_clause:80000000,contract_years_left:2}),status:"unread",requires_action:true},
  {id:3,created_at:"",in_game_date:"15/12/2025",category:"player_talk",sender_name:"Delantero",sender_team_id:null,ea_player_id:1009,player_name:"Delantero",subject:"Respuesta de Delantero",body:"Gracias, míster. Seguiré trabajando para el equipo.",payload_json:"{}",status:"read",requires_action:false},
 ];
 const played=[{id:1,season_label:"2025/26",match_date_int:20251210,match_date:"10/12/2025",comp_id:99,comp_name:"Copa del Rey",user_team_name:"Real Ejemplo",home_team_name:"Real Ejemplo",away_team_name:"Otro FC",user_goals:2,opp_goals:1,is_home:true,source:"mock",home_possession:58,away_possession:42,home_shots:14,away_shots:8,home_shots_on_target:6,away_shots_on_target:3,events:[{minute:23,event_type:"goal",ea_player_id:1009,player_name:"Delantero",team_name:"Real Ejemplo",detail:""},{minute:71,event_type:"goal",ea_player_id:1008,player_name:"Extremo Derecho",team_name:"Real Ejemplo",detail:""}],players:squad.slice(0,11).map((p,i)=>({ea_player_id:p.playerid,player_name:p.name,position_id:p.position_id,minutes_played:90,goals:i===9?1:i===8?1:0,assists:i===10?1:0,yellow_cards:0,red_cards:0,clean_sheets:0,saves:i===0?3:0,rating:7.4,is_starter:true,is_motm:i===9}))}];
@@ -78,6 +79,7 @@ await page.addInitScript((m)=>{
         get_player_by_ea_id:null,
         list_news:m.news,generate_news_backfill:m.news,mark_news_read:null,
         list_talk_deltas:m.talkDeltas,
+        convince_player_to_stay:{stays:true,outcome:"stays",morale_delta:10,reply:"Me quedo, míster. Con la renovación firmada no necesito irme a ningún sitio.",context_note:"Renueva y se queda (+20% salarial, 4 años); pesaron tus 180' en los últimos 14 días.",stay_score:88,new_clause:120000000,message:"Delantero renueva y se queda pese a la cláusula pagada"},
         talk_to_player:{message:"Charla motivadora con Delantero",morale_delta:4,reply:"Gracias, míster. Con la nota que llevo y los minutos que estoy teniendo, quiero seguir empujando.",outcome:"positive",context_note:"Nota media reciente 7.40 y 180 minutos en 14 días.",promise_target_minutes:null},
         send_bridge_command:{id:"cmd-mock",action:args.action||"",created_at:1},
       };
@@ -109,4 +111,16 @@ const motivateBtn=page.locator("button.talk-btn",{hasText:"Motivar"}).first();
 if(await motivateBtn.count()){await motivateBtn.click();await page.waitForTimeout(900);}
 await page.screenshot({path:`${outDir}09-hablar-jugador.png`});
 console.log("09-hablar-jugador");
+// Cláusula pagada: Buzón -> oferta -> Negociar -> hablar para que se quede
+await page.mouse.click(30,30);await page.waitForTimeout(500);
+const inboxBtn=page.locator('button[title="Buzón de Mensajes"]').first();
+if(await inboxBtn.count()){await inboxBtn.click();await page.waitForTimeout(700);}
+const offerMsg=page.locator("text=Oferta formal por Delantero").first();
+if(await offerMsg.count()){await offerMsg.click();await page.waitForTimeout(500);}
+const negotiateBtn=page.getByRole("button",{name:"Negociar",exact:true}).first();
+if(await negotiateBtn.count()){await negotiateBtn.click();await page.waitForTimeout(700);}
+const talkBtn=page.locator("button",{hasText:"para que se quede"}).first();
+if(await talkBtn.count()){await talkBtn.click();await page.waitForTimeout(900);}
+await page.screenshot({path:`${outDir}10-clausula-convencer.png`});
+console.log("10-clausula-convencer");
 await browser.close();

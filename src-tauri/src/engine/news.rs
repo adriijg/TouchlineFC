@@ -465,6 +465,70 @@ pub fn sanction_news(
     }
 }
 
+/// Noticia de cláusula pagada: el jugador se queda (renueva/promesa) o sale.
+#[allow(clippy::too_many_arguments)]
+pub fn clause_stay_news(
+    season_label: &str,
+    in_game_date: &str,
+    ea_player_id: i64,
+    player_name: &str,
+    user_team_name: &str,
+    buyer_name: &str,
+    clause_fee: i64,
+    stays: bool,
+    renewed: bool,
+    source_id: Option<i64>,
+) -> NewsDraft {
+    let dedupe_key = format!(
+        "clause:{}:{ea_player_id}:{}:{}",
+        date_int_from_es(in_game_date),
+        buyer_name,
+        if stays { "stays" } else { "leaves" }
+    );
+    let fee_txt = if clause_fee > 0 {
+        format!(" ({})", money_short(clause_fee))
+    } else {
+        String::new()
+    };
+    let (headline, body) = if stays && renewed {
+        (
+            format!("{player_name} renueva y rechaza salir pese a la cláusula pagada"),
+            format!(
+                "El {buyer_name} pagó la cláusula de rescisión de {player_name}{fee_txt}, pero el jugador ha aceptado renovar con el {user_team_name} y se queda. La operación queda anulada el {in_game_date}."
+            ),
+        )
+    } else if stays {
+        (
+            format!("{player_name} se queda en el {user_team_name} tras la cláusula pagada"),
+            format!(
+                "El {buyer_name} pagó la cláusula de rescisión de {player_name}{fee_txt}, pero el jugador ha aceptado quedarse en el {user_team_name} con una promesa de renovación registrada el {in_game_date}."
+            ),
+        )
+    } else {
+        (
+            format!("{player_name} sale al {buyer_name} por su cláusula"),
+            format!(
+                "El {buyer_name} pagó la cláusula de rescisión de {player_name}{fee_txt} y el jugador ha decidido salir del {user_team_name}, pese al intento del club de retenerle el {in_game_date}."
+            ),
+        )
+    };
+    NewsDraft {
+        dedupe_key,
+        season_label: season_label.to_string(),
+        in_game_date: in_game_date.to_string(),
+        date_int: date_int_from_es(in_game_date),
+        category: "fichaje".to_string(),
+        importance: 3,
+        source_type: "clause_stay".to_string(),
+        source_id,
+        headline,
+        body,
+        payload_json: serde_json::json!({ "nav": "market", "ea_player_id": ea_player_id }).to_string(),
+        ea_player_id: Some(ea_player_id),
+        ea_team_id: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

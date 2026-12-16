@@ -30,6 +30,11 @@ pub struct TalkContext {
     pub injured_severe: bool,
     pub injured_any: bool,
     pub has_active_promise: bool,
+    pub age: Option<i64>,
+    pub wage: Option<i64>,
+    pub ovr: Option<i64>,
+    pub pot: Option<i64>,
+    pub release_clause: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +94,11 @@ pub fn context_from_player(
         injured_severe,
         injured_any,
         has_active_promise,
+        age: p.age,
+        wage: p.wage,
+        ovr: p.ovr,
+        pot: p.pot,
+        release_clause: p.release_clause,
     }
 }
 
@@ -402,6 +412,195 @@ pub fn evaluate_talk(ctx: &TalkContext, talk_type: &str, prior_talks_30d: i64, s
     }
 }
 
+/// Oferta del mánager para retener a un jugador cuya cláusula han pagado.
+/// Pagar la cláusula = el club no puede bloquear la salida, pero el jugador
+/// aún decide: puede quedarse si le convence la renovación (o la promesa).
+#[derive(Debug, Clone)]
+pub struct ClauseStayOffer {
+    /// "renewal" (renueva ahora) | "promise_renewal" (promesa de renovar)
+    pub kind: String,
+    pub offered_wage: i64,
+    pub offered_years: i64,
+    pub new_clause: i64,
+    pub clause_fee: i64,
+    pub buyer_name: String,
+    pub buyer_ovr: Option<i64>,
+    pub user_team_ovr: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClauseStayOutcome {
+    pub stays: bool,
+    pub outcome: String, // "stays" | "leaves"
+    pub morale_delta: i64,
+    pub reply: String,
+    pub context_note: String,
+    /// Probabilidad estimada de quedarse (0-100) según el contexto real.
+    pub stay_score: i64,
+    pub new_clause: i64,
+}
+
+/// Puntuación 5-95 de quedarse, solo con datos reales de la partida:
+/// moral, minutos/rol, transferible, años de contrato, mejora salarial
+/// ofrecida, edad/ambición (POT-OVR si consta) y salto deportivo al
+/// comprador (OVR comprador vs OVR medio de tu equipo, si constan).
+pub fn clause_stay_score(ctx: &TalkContext, offer: &ClauseStayOffer) -> i64 {
+    let morale = ctx.morale.unwrap_or(65.0);
+    let mut score = 50.0 + (morale - 65.0) * 0.35;
+    // Minutos y rol: quien juega y cuenta se queda más fácil.
+    score += if ctx.minutes_14d >= 240 {
+        10.0
+    } else if ctx.minutes_14d >= 90 {
+        6.0
+    } else if ctx.minutes_14d < 30 {
+        -12.0
+    } else {
+        0.0
+    };
+    score += match ctx.squad_role {
+        Some(0) | Some(1) => 6.0,
+        Some(2) => 2.0,
+        Some(r) if r >= 4 => -6.0,
+        _ => 0.0,
+    };
+    if ctx.transfer_listed {
+        score -= 25.0; // el club ya le enseñó la puerta
+    } else if ctx.loan_listed {
+        score -= 10.0;
+    }
+    if let Some(until) = ctx.contract_until {
+        let years_left = until - ctx.current_year;
+        if years_left <= 1 {
+            score -= 8.0;
+        } else if years_left >= 4 {
+            score += 5.0;
+        }
+    }
+    // Mejora salarial ofrecida frente a su ficha actual (si consta).
+    let uplift = match ctx.wage.filter(|w| *w > 0) {
+        Some(w) => offer.offered_wage as f64 / w as f64,
+        None => 1.0,
+    };
+    let wage_points = if uplift >= 1.30 {
+        18.0
+    } else if uplift >= 1.15 {
+        12.0
+    } else if uplift >= 1.05 {
+        6.0
+    } else if uplift < 1.0 {
+        -10.0
+    } else {
+        0.0
+    };
+    if offer.kind == "promise_renewal" {
+        // Palabras, no contrato: vale la mitad y parte con desventaja.
+        score += wage_points * 0.5 - 8.0;
+    } else {
+        score += wage_points;
+        if offer.offered_years >= 4 {
+            score += 3.0;
+        }
+        // Una cláusula nueva desorbitada le hace sentirse atrapado.
+        if let Some(old) = ctx.release_clause.filter(|c| *c > 0) {
+            if offer.new_clause > old.saturating_mul(5) / 2 {
+                score -= 5.0;
+            }
+        }
+    }
+    // Edad y ambición: joven con techo por explotar mira fuera; veterano,
+    // estabilidad.
+    match ctx.age {
+        Some(a) if a >= 32 => score += 6.0,
+        Some(a) if a >= 28 => score += 3.0,
+        Some(a) if a <= 23 => {
+            let headroom = match (ctx.ovr, ctx.pot) {
+                (Some(o), Some(p)) => p - o,
+                _ => 0,
+            };
+            score -= if headroom >= 5 { 8.0 } else { 3.0 };
+        }
+        _ => {}
+    }
+    // Salto deportivo al comprador, solo si constan ambos OVR.
+    if let (Some(buyer), Some(user)) = (offer.buyer_ovr, offer.user_team_ovr) {
+        let diff = buyer - user;
+        if diff >= 3 {
+            score -= (diff as f64 * 2.0).min(12.0);
+        } else if diff <= -3 {
+            score += 6.0;
+        }
+    }
+    score.round().clamp(5.0, 95.0) as i64
+}
+
+/// Decide si se queda. La tirada es determinista con `seed` (semilla de
+/// carrera+jugador+comprador+cláusula en el comando): repetir la misma
+/// oferta da el mismo resultado y mejorarla solo puede ayudar, sin reroll.
+pub fn evaluate_clause_stay(ctx: &TalkContext, offer: &ClauseStayOffer, seed: u64) -> ClauseStayOutcome {
+    let score = clause_stay_score(ctx, offer);
+    let mut rng = Rng::new(seed);
+    let roll = rng.next_f64() * 100.0;
+    let stays = roll < score as f64;
+    let uplift_pct = match ctx.wage.filter(|w| *w > 0) {
+        Some(w) => ((offer.offered_wage as f64 / w as f64) - 1.0) * 100.0,
+        None => 0.0,
+    };
+    let dato = if ctx.minutes_14d >= 90 {
+        format!("tus {}' en los últimos 14 días", ctx.minutes_14d)
+    } else if ctx.minutes_14d < 30 {
+        format!("tus escasos {}' en los últimos 14 días", ctx.minutes_14d)
+    } else {
+        format!("tu moral del {:.0}%", ctx.morale.unwrap_or(65.0))
+    };
+    let (reply, note, delta) = if stays {
+        if offer.kind == "promise_renewal" {
+            (
+                pick(&mut rng, &[
+                    "Vale, míster. Me quedo, pero quiero esa renovación firmada pronto, no solo de palabra.",
+                    "Confío en ti. Rechazo salir ahora a cambio de la renovación prometida; no me falles.",
+                    "De acuerdo, sigo aquí. Espero que la renovación llegue en las próximas semanas.",
+                ]).to_string(),
+                format!("Se queda con promesa de renovación (+{uplift_pct:.0}% salarial prometido); pesaron {dato}."),
+                6,
+            )
+        } else {
+            (
+                pick(&mut rng, &[
+                    "Me quedo, míster. Con la renovación firmada no necesito irme a ningún sitio.",
+                    "Firmo y sigo. Este es mi sitio; a por todas esta temporada.",
+                    "Vale, renuevo. Que el club apueste así por mí me convence.",
+                ]).to_string(),
+                format!("Renueva y se queda (+{uplift_pct:.0}% salarial, {} años); pesaron {dato}.", offer.offered_years),
+                10,
+            )
+        }
+    } else {
+        (
+            pick(&mut rng, &[
+                "Lo siento, míster. Han pagado mi cláusula y quiero probar en el nuevo club.",
+                "Agradezco la oferta, pero mi decisión está tomada: salgo ahora.",
+                "Necesito un cambio. Ni la renovación me hace cambiar de idea.",
+            ]).to_string(),
+            format!(
+                "Rechaza quedarse pese a la {} y sale al {}; pesaron {}.",
+                if offer.kind == "promise_renewal" { "promesa de renovación" } else { "renovación ofrecida" },
+                offer.buyer_name,
+                dato
+            ),
+            -4,
+        )
+    };
+    ClauseStayOutcome {
+        stays,
+        outcome: if stays { "stays".to_string() } else { "leaves".to_string() },
+        morale_delta: delta,
+        reply,
+        context_note: note,
+        stay_score: score,
+        new_clause: offer.new_clause,
+    }
+}
+
 /// Enfriamiento: cualquier charla bloquea 7 días in-game; el mismo tipo, 14.
 /// Devuelve Some(motivo) si está en enfriamiento.
 pub fn cooldown_block(last_any_days_ago: Option<i64>, last_same_type_days_ago: Option<i64>) -> Option<String> {
@@ -503,4 +702,73 @@ mod tests {
         starter.apps = 12;
         assert!(evaluate_talk(&starter, "discuss_exit", 0, 5).morale_delta < 0);
     }
+    fn clause_offer(kind: &str) -> ClauseStayOffer {
+        ClauseStayOffer {
+            kind: kind.into(),
+            offered_wage: 100_000,
+            offered_years: 4,
+            new_clause: 75_000_000,
+            clause_fee: 50_000_000,
+            buyer_name: "Comprador FC".into(),
+            buyer_ovr: None,
+            user_team_ovr: None,
+        }
+    }
+
+    #[test]
+    fn clause_stay_score_rewards_happy_starter_and_renewal() {
+        let mut happy = ctx();
+        happy.morale = Some(90.0);
+        happy.minutes_14d = 270;
+        happy.squad_role = Some(1);
+        happy.wage = Some(80_000);
+        happy.age = Some(29);
+        let renewal = clause_stay_score(&happy, &clause_offer("renewal"));
+        let promise = clause_stay_score(&happy, &clause_offer("promise_renewal"));
+        assert!(renewal >= 85, "titular feliz renovando: {renewal}");
+        assert!(promise < renewal, "la promesa vale menos que firmar");
+        let stays = (0..50).filter(|seed| evaluate_clause_stay(&happy, &clause_offer("renewal"), *seed).stays).count();
+        assert!(stays >= 40, "debería quedarse casi siempre: {stays}/50");
+    }
+
+    #[test]
+    fn clause_stay_score_punishes_listed_bench_and_stronger_buyer() {
+        let mut unhappy = ctx();
+        unhappy.morale = Some(35.0);
+        unhappy.minutes_14d = 0;
+        unhappy.squad_role = Some(4);
+        unhappy.transfer_listed = true;
+        unhappy.wage = Some(80_000);
+        unhappy.age = Some(21);
+        unhappy.ovr = Some(80);
+        unhappy.pot = Some(88);
+        let mut offer = clause_offer("promise_renewal");
+        offer.offered_wage = 80_000; // sin mejora
+        offer.buyer_ovr = Some(88);
+        offer.user_team_ovr = Some(80);
+        let score = clause_stay_score(&unhappy, &offer);
+        assert!(score <= 15, "transferible sin minutos: {score}");
+        let stays = (0..50).filter(|seed| evaluate_clause_stay(&unhappy, &offer, *seed).stays).count();
+        assert!(stays <= 12, "debería salir casi siempre: {stays}/50");
+    }
+
+    #[test]
+    fn clause_stay_is_deterministic_and_better_offer_never_hurts() {
+        let mut c = ctx();
+        c.morale = Some(65.0);
+        c.minutes_14d = 120;
+        c.wage = Some(80_000);
+        let weak = clause_offer("promise_renewal");
+        let mut strong = clause_offer("renewal");
+        strong.offered_wage = 120_000;
+        for seed in 0..100_u64 {
+            let a = evaluate_clause_stay(&c, &weak, seed);
+            let b = evaluate_clause_stay(&c, &weak, seed);
+            assert_eq!(a.stays, b.stays, "misma oferta, mismo resultado");
+            if a.stays {
+                assert!(evaluate_clause_stay(&c, &strong, seed).stays, "mejorar la oferta no puede empeorar");
+            }
+        }
+    }
+
 }

@@ -902,6 +902,12 @@ pub fn record_renewal_in_db(
         "UPDATE players SET wage = ?1, contract_until = ?2 WHERE ea_player_id = ?3",
         rusqlite::params![wage, contract_until, ea_player_id],
     )?;
+    // Si había promesa de renovación activa (p. ej. tras retenerle con la
+    // cláusula pagada), queda cumplida.
+    let _ = conn.execute(
+        "UPDATE player_promises SET status = 'kept' WHERE ea_player_id = ?1 AND promise_type = 'renewal' AND status = 'active'",
+        rusqlite::params![ea_player_id],
+    );
     Ok(())
 }
 
@@ -1372,7 +1378,41 @@ fn evaluate_promises_inner(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    for (pid_row, ea_pid, pname, _ptype, base_min, _base_apps, target_delta, created_date, deadline) in active {
+    for (pid_row, ea_pid, pname, ptype, base_min, _base_apps, target_delta, created_date, deadline) in active {
+        // Promesa de renovación: se cumple al registrar la renovación
+        // (record_renewal_in_db); si vence sin renovar, se rompe aquí.
+        if ptype == "renewal" {
+            let still_here = squad.iter().any(|x| x.playerid == ea_pid);
+            let expired = crate::engine::inbox::days_between_dd_mm_yyyy(&deadline, in_game_date)
+                .map(|d| d > 0)
+                .unwrap_or(false);
+            if !still_here {
+                conn.execute(
+                    "UPDATE player_promises SET status = 'cancelled', resolved_date = ?1 WHERE id = ?2",
+                    rusqlite::params![in_game_date, pid_row],
+                )?;
+            } else if expired {
+                conn.execute(
+                    "UPDATE player_promises SET status = 'broken', resolved_date = ?1 WHERE id = ?2",
+                    rusqlite::params![in_game_date, pid_row],
+                )?;
+                conn.execute(
+                    "INSERT INTO inbox_messages (
+                        in_game_date, category, sender_name, sender_team_id,
+                        ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                     ) VALUES (?1, 'broken_promise', ?2, NULL, ?3, ?2, ?4, ?5, ?6, 'unread', 1)",
+                    rusqlite::params![
+                        in_game_date,
+                        pname,
+                        ea_pid,
+                        format!("Promesa de renovación incumplida: {pname}"),
+                        format!("Míster, me quedé rechazando salir por mi cláusula a cambio de renovar, y la renovación no ha llegado. Has perdido mi confianza."),
+                        serde_json::json!({ "promise_id": pid_row, "promise_type": "renewal" }).to_string(),
+                    ],
+                )?;
+            }
+            continue;
+        }
         let Some(p) = squad.iter().find(|x| x.playerid == ea_pid) else {
             conn.execute(
                 "UPDATE player_promises SET status = 'cancelled', resolved_date = ?1 WHERE id = ?2",
@@ -4716,7 +4756,7 @@ fn generate_news_backfill_inner(
     // Promesas cumplidas/rotas
     if let Ok(mut stmt) = conn.prepare(
         "SELECT id, ea_player_id, player_name, status, resolved_date, deadline_date
-         FROM player_promises WHERE status IN ('kept', 'broken')",
+         FROM player_promises WHERE status IN ('kept', 'broken') AND promise_type != 'renewal'",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
@@ -6961,6 +7001,220 @@ pub fn talk_to_player(
         outcome: outcome.outcome.clone(),
         context_note: outcome.context_note.clone(),
         promise_target_minutes: outcome.promise_target_minutes,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClauseStayResult {
+    pub stays: bool,
+    pub outcome: String,
+    pub morale_delta: i64,
+    pub reply: String,
+    pub context_note: String,
+    pub stay_score: i64,
+    pub new_clause: i64,
+    pub message: String,
+}
+
+/// Cláusula pagada: el club no puede bloquear la salida, pero el mánager
+/// puede hablar con el jugador y ofrecerle renovar ahora o prometerle la
+/// renovación. Reutiliza charlas (player_talks + moral efectiva), promesas
+/// (player_promises tipo 'renewal'), Buzón y Noticias; sin sistemas nuevos.
+/// Tirada determinista por carrera+jugador+comprador+cláusula: repetir la
+/// misma oferta no rerollea y mejorarla solo puede ayudar.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn convince_player_to_stay(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    player_name: String,
+    in_game_date: String,
+    season_label: String,
+    user_team_name: String,
+    buyer_team_id: i64,
+    buyer_team_name: String,
+    buyer_ovr: Option<i64>,
+    user_team_ovr: Option<i64>,
+    clause_fee: i64,
+    offer_kind: String,
+    offered_wage: i64,
+    offered_years: i64,
+    new_clause: i64,
+    player: Option<bridge::LiveSquadPlayer>,
+    squad: Option<Vec<bridge::LiveSquadPlayer>>,
+) -> Result<ClauseStayResult, AppError> {
+    if ea_player_id <= 0 || clause_fee <= 0 || offered_wage <= 0 {
+        return Err(AppError::Message("Oferta de retención no válida".to_string()));
+    }
+    if !matches!(offer_kind.as_str(), "renewal" | "promise_renewal") {
+        return Err(AppError::Message(format!("Tipo de oferta no válido: {offer_kind}")));
+    }
+    let offered_years = offered_years.clamp(1, 6);
+    let new_clause = new_clause.max(clause_fee);
+    let live = player.or_else(|| {
+        squad
+            .as_ref()
+            .and_then(|sq| sq.iter().find(|p| p.playerid == ea_player_id).cloned())
+    });
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let (injured_severe, injured_any): (bool, bool) = conn
+        .query_row(
+            "SELECT
+                COALESCE(MAX(CASE WHEN severity = 'severe' THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM player_injuries WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? > 0)),
+        )
+        .unwrap_or((false, false));
+    let has_active_promise: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    let current_year: i64 = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+    let ctx = match &live {
+        Some(p) => crate::engine::talks::context_from_player(
+            p,
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+        ),
+        None => crate::engine::talks::TalkContext {
+            player_name: player_name.clone(),
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+            ..Default::default()
+        },
+    };
+    let offer = crate::engine::talks::ClauseStayOffer {
+        kind: offer_kind.clone(),
+        offered_wage,
+        offered_years,
+        new_clause,
+        clause_fee,
+        buyer_name: buyer_team_name.clone(),
+        buyer_ovr,
+        user_team_ovr,
+    };
+    // Sin fecha ni salario en la semilla: anti-reroll y monotonía.
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        "clause-stay",
+        (ea_player_id as u64)
+            ^ ((buyer_team_id as u64).wrapping_mul(0x9E37_79B9))
+            ^ (clause_fee as u64),
+    );
+    let outcome = crate::engine::talks::evaluate_clause_stay(&ctx, &offer, seed);
+    let renewed = outcome.stays && offer_kind == "renewal";
+    let subject = if outcome.stays {
+        if renewed {
+            format!("{player_name} renueva y se queda pese a la cláusula pagada")
+        } else {
+            format!("{player_name} se queda con promesa de renovación")
+        }
+    } else {
+        format!("{player_name} rechaza quedarse y sale por su cláusula")
+    };
+    conn.execute(
+        "INSERT INTO player_talks (ea_player_id, player_name, talk_type, in_game_date, morale_delta, message, outcome, context_note)
+         VALUES (?1, ?2, 'clause_stay', ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            ea_player_id,
+            player_name,
+            in_game_date,
+            outcome.morale_delta,
+            outcome.reply,
+            outcome.outcome,
+            outcome.context_note,
+        ],
+    )?;
+    let talk_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'clause_stay', ?2, ?3, ?4, ?2, ?5, ?6, ?7, 'unread', ?8)",
+        rusqlite::params![
+            in_game_date,
+            player_name,
+            buyer_team_id,
+            ea_player_id,
+            subject,
+            outcome.reply,
+            serde_json::json!({
+                "talk_type": "clause_stay",
+                "offer_kind": offer_kind,
+                "stays": outcome.stays,
+                "stay_score": outcome.stay_score,
+                "clause_fee": clause_fee,
+                "buyer_team_name": buyer_team_name,
+                "offered_wage": offered_wage,
+                "offered_years": offered_years,
+                "new_clause": outcome.new_clause,
+                "morale_delta": outcome.morale_delta,
+                "context_note": outcome.context_note,
+            })
+            .to_string(),
+            if outcome.stays { 0 } else { 1 },
+        ],
+    )?;
+    if outcome.stays && offer_kind == "promise_renewal" {
+        // Promesa registrada (90 días): se cumple al renovar de verdad.
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = 'renewal' AND status = 'active'",
+                [ea_player_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
+            conn.execute(
+                "INSERT INTO player_promises (
+                    ea_player_id, player_name, promise_type, baseline_minutes,
+                    baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+                 ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
+                rusqlite::params![ea_player_id, player_name, in_game_date, deadline],
+            )?;
+        }
+    }
+    insert_news_draft(
+        conn,
+        &crate::engine::news::clause_stay_news(
+            &season_label,
+            &in_game_date,
+            ea_player_id,
+            &player_name,
+            &user_team_name,
+            &buyer_team_name,
+            clause_fee,
+            outcome.stays,
+            renewed,
+            Some(talk_id),
+        ),
+    );
+    Ok(ClauseStayResult {
+        stays: outcome.stays,
+        outcome: outcome.outcome.clone(),
+        morale_delta: outcome.morale_delta,
+        reply: outcome.reply.clone(),
+        context_note: outcome.context_note.clone(),
+        stay_score: outcome.stay_score,
+        new_clause: outcome.new_clause,
+        message: subject,
     })
 }
 
