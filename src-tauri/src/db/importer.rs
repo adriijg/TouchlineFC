@@ -127,6 +127,7 @@ pub fn import_seed_csvs(
     let mut team_to_ea_league: HashMap<i64, i64> = HashMap::new();
     let mut non_club_teams: std::collections::HashSet<i64> =
         FREE_AGENT_TEAMS.into_iter().collect();
+    let mut national_teams: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let ltl_csv = seed_dir.join("leagueteamlinks.csv");
     if ltl_csv.exists() {
         let mut rdr = csv::Reader::from_path(&ltl_csv)?;
@@ -139,6 +140,9 @@ pub fn import_seed_csvs(
             ) {
                 if IGNORED_LEAGUES.contains(&lid) {
                     non_club_teams.insert(tid);
+                    if lid == 78 || lid == 2136 {
+                        national_teams.insert(tid);
+                    }
                 } else {
                     team_to_ea_league.insert(tid, lid);
                 }
@@ -222,8 +226,8 @@ pub fn import_seed_csvs(
         let mut rdr = csv::Reader::from_path(&teams_csv)?;
         let idx = header_index(rdr.headers()?);
         let mut stmt = tx.prepare(
-            "INSERT INTO teams (ea_team_id, league_id, name, budget, wage_budget, reputation, ovr, gender)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO teams (ea_team_id, league_id, name, budget, wage_budget, reputation, ovr, gender, is_national_team)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for rec in rdr.records() {
             let rec = rec?;
@@ -241,6 +245,14 @@ pub fn import_seed_csvs(
             let worth = get_i64(&rec, &idx, "clubworth").unwrap_or(10_000) * 1_000;
             let rep = get_i64(&rec, &idx, "internationalprestige").unwrap_or(5) * 10;
             let gender = get_i64(&rec, &idx, "gender").unwrap_or(0);
+            let is_nat = if national_teams.contains(&ea_tid)
+                || (1300..=1499).contains(&ea_tid)
+                || (113000..=113999).contains(&ea_tid)
+            {
+                1_i64
+            } else {
+                0_i64
+            };
 
             stmt.execute(params![
                 ea_tid,
@@ -250,7 +262,8 @@ pub fn import_seed_csvs(
                 worth / 40,
                 rep,
                 ovr,
-                gender
+                gender,
+                is_nat
             ])?;
             ea_team_to_internal.insert(ea_tid, tx.last_insert_rowid());
             teams_imported += 1;

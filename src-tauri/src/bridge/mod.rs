@@ -82,6 +82,29 @@ pub struct LiveLeagueLeaders {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveLeagueFixture {
+    #[serde(default)]
+    pub matchday: i64,
+    pub day: i64,
+    pub month: i64,
+    pub year: i64,
+    #[serde(default)]
+    pub date_int: i64,
+    #[serde(default)]
+    pub match_time: Option<String>,
+    pub home_team_id: i64,
+    pub away_team_id: i64,
+    pub home_name: String,
+    pub away_name: String,
+    #[serde(default)]
+    pub home_goals: Option<i64>,
+    #[serde(default)]
+    pub away_goals: Option<i64>,
+    #[serde(default)]
+    pub played: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveLeagueStanding {
     pub league_id: i64,
     pub league_name: String,
@@ -90,6 +113,8 @@ pub struct LiveLeagueStanding {
     pub teams: Vec<LiveStandingTeam>,
     #[serde(default)]
     pub leaders: LiveLeagueLeaders,
+    #[serde(default)]
+    pub fixtures: Vec<LiveLeagueFixture>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,9 +144,17 @@ pub struct LiveCompStat {
     pub goals: i64,
     pub assists: i64,
     pub avg_rating: Option<f64>,
+    #[serde(default)]
+    pub avg_raw: Option<f64>,
     pub yellow_cards: i64,
     pub red_cards: i64,
     pub clean_sheets: i64,
+    #[serde(default)]
+    pub saves: Option<i64>,
+    #[serde(default)]
+    pub motm: Option<i64>,
+    #[serde(default)]
+    pub goals_conceded: Option<i64>,
     pub xg: Option<f64>,
 }
 
@@ -132,6 +165,16 @@ pub struct LivePlayerMorale {
     pub playtime: Option<i64>,
     pub team_perf: Option<i64>,
     pub player_perf: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveMatchMinuteEntry {
+    pub date_int: i64,
+    pub mins: i64,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub position: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +197,10 @@ pub struct LiveSquadPlayer {
     pub apps: Option<i64>,
     #[serde(default)]
     pub minutes_played: Option<i64>,
+    #[serde(default)]
+    pub recent_minutes_14d: Option<i64>,
+    #[serde(default)]
+    pub match_minutes: Vec<LiveMatchMinuteEntry>,
     #[serde(default)]
     pub goals: Option<i64>,
     #[serde(default)]
@@ -215,13 +262,25 @@ pub struct LiveSeasonStatEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePlayerLink {
+    pub ea_player_id: i64,
+    pub ea_team_id: i64,
+    #[serde(default)]
+    pub jersey: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerStatePayload {
     pub schema_version: Option<i64>,
     pub in_cm: bool,
+    #[serde(default)]
+    pub partial: bool,
     pub user_team_id: Option<i64>,
     pub user_team_name: Option<String>,
     #[serde(default)]
     pub user_league_id: Option<i64>,
+    #[serde(default)]
+    pub is_national_team: bool,
     pub transfer_budget: Option<i64>,
     pub career_date: Option<CareerDate>,
     pub trigger_event: Option<String>,
@@ -240,6 +299,8 @@ pub struct CareerStatePayload {
     pub transfer_history: Vec<LiveTransferHistoryItem>,
     #[serde(default)]
     pub all_player_stats: Vec<LiveSeasonStatEntry>,
+    #[serde(default)]
+    pub player_links: Vec<LivePlayerLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

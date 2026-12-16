@@ -72,6 +72,10 @@ pub struct PlayerRow {
     pub id: i64,
     pub ea_player_id: Option<i64>,
     pub ea_team_id: Option<i64>,
+    pub first_name: String,
+    pub last_name: String,
+    pub common_name: String,
+    pub jersey_name: String,
     pub full_name: String,
     pub team_name: String,
     pub position: String,
@@ -173,6 +177,7 @@ pub fn list_teams(
          LEFT JOIN leagues l ON l.id = t.league_id
          LEFT JOIN players p ON p.team_id = t.id AND p.gender = ?2
          WHERE t.league_id = ?1 AND t.gender = ?2
+           AND t.is_national_team = 0
            AND (l.ea_league_id IS NULL OR l.ea_league_id NOT IN (78, 2136, 383))
            AND (t.ea_team_id IS NULL OR t.ea_team_id NOT IN (111592, 131368))
          GROUP BY t.id
@@ -184,6 +189,7 @@ pub fn list_teams(
          LEFT JOIN players p ON p.team_id = t.id AND p.gender = ?1
          WHERE t.gender = ?1
            AND t.league_id IS NOT NULL
+           AND t.is_national_team = 0
            AND (l.ea_league_id IS NULL OR l.ea_league_id NOT IN (78, 2136, 383))
            AND (t.ea_team_id IS NULL OR t.ea_team_id NOT IN (111592, 131368))
          GROUP BY t.id
@@ -295,20 +301,21 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
     let mut sql = String::from(
         "SELECT p.id, p.ea_player_id,
                 CASE
-                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383)
+                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.is_national_team = 1 OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383)
                     THEN NULL
                     ELSE t.ea_team_id
                 END AS club_ea_team_id,
                 p.full_name,
                 CASE
-                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383)
+                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.is_national_team = 1 OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383)
                     THEN 'Agente Libre'
                     ELSE t.name
                 END AS team_name,
                 p.position, p.secondary_positions, p.nationality_id, p.nationality, p.birth_date, p.ovr, p.pot,
                 p.skill_moves, p.weak_foot, p.preferred_foot, p.height, p.weight,
                 p.jersey_number, p.contract_until, p.attributes_json,
-                p.market_value, p.wage
+                p.market_value, p.wage,
+                p.first_name, p.last_name, p.common_name, p.jersey_name
          FROM players p
          LEFT JOIN teams t ON t.id = p.team_id
          LEFT JOIN leagues l ON l.id = t.league_id
@@ -474,6 +481,10 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
             id: r.get(0)?,
             ea_player_id: r.get(1)?,
             ea_team_id: club_ea_team_id,
+            first_name: r.get::<_, String>(22).unwrap_or_default(),
+            last_name: r.get::<_, String>(23).unwrap_or_default(),
+            common_name: r.get::<_, String>(24).unwrap_or_default(),
+            jersey_name: r.get::<_, String>(25).unwrap_or_default(),
             full_name: r.get(3)?,
             team_name,
             position: r.get(5)?,
@@ -519,7 +530,8 @@ pub fn get_player_by_ea_id(
                 p.position, p.secondary_positions, p.nationality_id, p.nationality, p.birth_date,
                 p.ovr, p.pot, p.skill_moves, p.weak_foot, p.preferred_foot, p.height, p.weight,
                 p.jersey_number, p.contract_until, p.attributes_json,
-                p.market_value, p.wage
+                p.market_value, p.wage,
+                p.first_name, p.last_name, p.common_name, p.jersey_name
          FROM players p
          LEFT JOIN teams t ON t.id = p.team_id
          LEFT JOIN leagues l ON l.id = t.league_id
@@ -550,6 +562,10 @@ pub fn get_player_by_ea_id(
             id: r.get(0)?,
             ea_player_id: r.get(1)?,
             ea_team_id: club_ea_team_id,
+            first_name: r.get::<_, String>(22).unwrap_or_default(),
+            last_name: r.get::<_, String>(23).unwrap_or_default(),
+            common_name: r.get::<_, String>(24).unwrap_or_default(),
+            jersey_name: r.get::<_, String>(25).unwrap_or_default(),
             full_name: r.get(3)?,
             team_name,
             position: r.get(5)?,

@@ -82,6 +82,10 @@ export interface PlayerRow {
   id: number;
   ea_player_id: number | null;
   ea_team_id: number | null;
+  first_name?: string;
+  last_name?: string;
+  common_name?: string;
+  jersey_name?: string;
   full_name: string;
   team_name: string;
   position: string;
@@ -168,12 +172,29 @@ export interface LiveLeagueLeaders {
   ratings: LiveLeagueLeaderItem[];
 }
 
+export interface LiveLeagueFixture {
+  matchday: number;
+  day: number;
+  month: number;
+  year: number;
+  date_int: number;
+  match_time?: string | null;
+  home_team_id: number;
+  away_team_id: number;
+  home_name: string;
+  away_name: string;
+  home_goals?: number | null;
+  away_goals?: number | null;
+  played: boolean;
+}
+
 export interface LiveLeagueStanding {
   league_id: number;
   league_name: string;
   is_women: boolean;
   teams: LiveStandingTeam[];
   leaders?: LiveLeagueLeaders;
+  fixtures?: LiveLeagueFixture[];
 }
 
 export interface LiveCompProgress {
@@ -231,13 +252,29 @@ export interface PlayerInjury {
   ea_player_id: number;
   player_name: string;
   injury_name: string;
-  severity: "mild" | "moderate" | "severe" | string;
+  severity: "knock" | "mild" | "moderate" | "severe" | string;
   cause: string;
   start_date: string;
   expected_return_date: string;
   duration_days: number;
+  remaining_days: number;
   status: "active" | "recovered" | "rushed" | string;
   resolved_date: string;
+  injury_zone: string;
+  fitness_impact: number;
+  fitness_restored: boolean;
+  is_infiltrated?: boolean;
+  infiltrated_on_date?: string;
+}
+
+export interface PlayerMedicalProfile {
+  ea_player_id: number;
+  label: string;
+  proneness_factor: number;
+  total_injuries: number;
+  severe_knee_history: boolean;
+  weak_zone: string | null;
+  note: string;
 }
 
 export interface InjurySyncResponse {
@@ -271,6 +308,20 @@ export interface PlayerSeasonHistoryRow {
   clean_sheets: number;
 }
 
+export interface PriorClubSeasonStat {
+  ea_player_id: number;
+  apps: number;
+  minutes_played: number;
+  goals: number;
+  assists: number;
+  xg: number;
+  avg_rating_weighted: number;
+  yellow_cards: number;
+  red_cards: number;
+  clean_sheets: number;
+  team_names: string;
+}
+
 export interface ClubTransferHistoryRow {
   id: number;
   season_label: string;
@@ -287,10 +338,60 @@ export interface ClubTransferHistoryRow {
   notes: string;
 }
 
+export interface PlayerMovementRow {
+  id: number;
+  season_label: string;
+  in_game_date: string;
+  ea_player_id: number;
+  player_name: string;
+  from_team_id: number | null;
+  from_team_name: string;
+  to_team_id: number | null;
+  to_team_name: string;
+  fee: number;
+  wage: number;
+  contract_years: number;
+  loan_months: number;
+  buy_option_type: "none" | "optional" | "mandatory" | string;
+  buy_option_fee: number;
+  sell_on_pct: number;
+  movement_type: string;
+  notes: string;
+}
+
 export interface LeagueChampionRow {
   season_label: string;
   ea_team_id: number;
   team_name: string;
+}
+
+export interface PendingTransferRow {
+  id: number;
+  season_label: string;
+  agreed_date: string;
+  effective_date: string;
+  effective_date_int: number;
+  action: "transfer_player" | "sell_player" | "loan_player" | string;
+  transfer_type: "signing" | "sale" | "loan_in" | "loan_out" | string;
+  ea_player_id: number;
+  db_player_id: number | null;
+  player_name: string;
+  from_team_id: number | null;
+  from_team_name: string;
+  to_team_id: number | null;
+  to_team_name: string;
+  fee: number;
+  signing_bonus: number;
+  wage: number;
+  contract_years: number;
+  release_clause: number;
+  loan_months: number;
+  buy_option_type: string;
+  buy_option_fee: number;
+  sell_on_pct: number;
+  notes: string;
+  status: string;
+  executed_date: string;
 }
 
 export interface LiveMatchup {
@@ -310,9 +411,13 @@ export interface LiveCompStat {
   goals: number;
   assists: number;
   avg_rating?: number | null;
+  avg_raw?: number | null;
   yellow_cards: number;
   red_cards: number;
   clean_sheets: number;
+  saves?: number | null;
+  motm?: number | null;
+  goals_conceded?: number | null;
   xg?: number | null;
 }
 
@@ -322,6 +427,13 @@ export interface LivePlayerMorale {
   playtime?: number | null;
   team_perf?: number | null;
   player_perf?: number | null;
+}
+
+export interface LiveMatchMinuteEntry {
+  date_int: number;
+  mins: number;
+  rating?: number | null;
+  position?: number | null;
 }
 
 export interface LiveSquadPlayer {
@@ -339,6 +451,8 @@ export interface LiveSquadPlayer {
   loan_listed: boolean;
   apps?: number;
   minutes_played?: number | null;
+  recent_minutes_14d?: number | null;
+  match_minutes?: LiveMatchMinuteEntry[];
   goals?: number;
   assists?: number;
   avg_rating?: number | null;
@@ -354,9 +468,11 @@ export interface LiveSquadPlayer {
 export interface CareerStatePayload {
   schema_version: number | null;
   in_cm: boolean;
+  partial?: boolean;
   user_team_id: number | null;
   user_team_name: string | null;
   user_league_id?: number | null;
+  is_national_team?: boolean;
   transfer_budget: number | null;
   career_date: CareerDate | null;
   trigger_event: string | null;
@@ -368,6 +484,13 @@ export interface CareerStatePayload {
   comp_progress?: LiveCompProgress[];
   transfer_history?: LiveTransferHistoryItem[];
   all_player_stats?: LiveSeasonStatEntry[];
+  player_links?: LivePlayerLink[];
+}
+
+export interface LivePlayerLink {
+  ea_player_id: number;
+  ea_team_id: number;
+  jersey: number;
 }
 
 export interface LiveSeasonStatEntry {
@@ -446,4 +569,49 @@ export interface ContractNegotiationReply {
   counter_bonus: number | null;
   patience_left: number;
   message: string;
+}
+
+export interface PlayedMatchPlayerRow {
+  id: number;
+  match_id: number;
+  ea_player_id: number;
+  player_name: string;
+  position_id: number | null;
+  minutes_played: number;
+  goals: number;
+  assists: number;
+  yellow_cards: number;
+  red_cards: number;
+  clean_sheets: number;
+  saves: number;
+  rating: number | null;
+  is_motm: boolean;
+}
+
+export interface PlayedMatchRow {
+  id: number;
+  season_label: string;
+  match_date_int: number;
+  match_date: string;
+  comp_id: number;
+  comp_name: string;
+  user_team_name: string;
+  home_team_name: string;
+  away_team_name: string;
+  user_goals: number | null;
+  opp_goals: number | null;
+  is_home: boolean | null;
+  source: string;
+  players: PlayedMatchPlayerRow[];
+}
+
+export interface PlayerMatchMinuteRecord {
+  match_date_int: number;
+  match_date: string;
+  minsplayed: number;
+  rating: number | null;
+  position_id: number | null;
+  comp_id: number | null;
+  comp_name: string | null;
+  score_label: string | null;
 }

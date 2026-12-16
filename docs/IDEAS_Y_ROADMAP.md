@@ -1,47 +1,130 @@
-# Touchline FC — Ideas y Hoja de Ruta Futura
+# Touchline FC — Hoja de Ruta y Visión del Producto (Estilo Football Manager)
 
-Este documento recoge las funcionalidades pendientes e ideas de diseño propuestas para próximas versiones de **Touchline FC**.
+Este documento centraliza la arquitectura visual, las funcionalidades planificadas y los ajustes pendientes de **Touchline FC**, organizados por secciones y prioridad para ir implementándolos paso a paso.
+
+> **Leyenda de estado:**
+> - `[x]` Implementado y operativo
+> - `[~]` Parcialmente implementado (falta ampliar o reenfocar)
+> - `[ ]` Pendiente de implementar
+> - **Prioridades:** `P1` (Esencial / Siguiente bloque) · `P2` (Importante) · `P3` (Pulido / Largo plazo)
 
 ---
 
-## 1. Histórico de clasificaciones y competiciones *(Parcialmente implementado)*
-- ✅ Clasificaciones en vivo de todas las ligas (`leagueteamlinks`) y progreso de copas del club (`career_competitionprogress`), con archivado manual por temporada en SQLite (`league_standings_history`) y visor de **Histórico** en **Ligas y Equipos**.
-- Pendiente: archivado automático al cierre de temporada y clasificaciones completas de eliminatorias europeas/copas.
+## 1. Visión General y Estructura de Navegación (Estilo FM)
 
-## 2. Histórico de estadísticas de cada jugador (todos los equipos) *(Implementado para tu plantilla)*
-- ✅ Archivado automático por temporada (`player_season_history`) con `PJ`, `MIN`, `G`, `A`, `xG`, `Nota media`, `TA/TR` y porterías a cero, visible en el bloque **Histórico por Temporada** de la **Ficha del Jugador**.
-- ✅ Historial completo de movimientos del club (`club_transfer_history`) en **HUB de Fichajes → Historial** (fichajes, ventas, cesiones, agentes libres y cartas de libertad con balance económico).
-- Pendiente: archivar automáticamente también estadísticas simuladas de jugadores de otros clubes.
+La aplicación evolucionará hacia una navegación por bloques inspirada directamente en **Football Manager**, separando claramente el trabajo diario, la plantilla, el mercado, la identidad del club y la trayectoria histórica:
 
-## 3. Simulación de estadísticas de otros jugadores y otras ligas
-- **Problema actual:** EA FC 25 solo detalla en tiempo real las estadísticas de las competiciones que disputa el club del usuario.
-- **Solución:** Motor de simulación en paralelo (Rust + `rayon`) que simule las estadísticas individuales (`PJ`, `MIN`, `G`, `A`, `xG`, `Nota`) de los jugadores de las demás ligas según su OVR, posición, rol, reputación del equipo y resultados de su liga.
+1. **Inicio / HUB** *(Portada principal)*
+2. **Buzón**
+3. **Plantilla** *(y Táctica)*
+4. **Fichajes** *(Mercado de la temporada actual)*
+5. **Club** *(Identidad, directiva, afición y objetivos)*
+6. **Carrera** *(Trayectoria histórica de tus temporadas)*
+7. **Calendario** *(Agenda, próximos 5 partidos y ficha de partidos disputados)*
+8. **Competiciones** *(Clasificaciones de ligas, Champions League, copas y partidos)*
 
-## 4. Sistema de mensajería (Buzón / Inbox) *(Implementado)*
-- Buzón interactivo estilo *Football Manager* donde **jugadores, representantes y otros clubes** puedan contactar con el mánager:
-  - Ofertas entrantes de traspaso (`sell_player`) o cesión (`loan_player`) por jugadores de tu plantilla.
-  - Peticiones de renovación, mejora salarial o avisos de descontento (`unhappy_player`) con respuesta directa (negociar renovación, prometer minutos, declarar transferible/cedible).
-  - Informes de directiva y ojeo (`board_report`) persistidos en SQLite (`inbox_messages`). *(Pendiente en futuras iteraciones: avisos automáticos de lesiones, sanciones y resúmenes post-partido).*
+---
 
-## 5. Simulador realista de lesiones *(Implementado)*
-- Ajustar la frecuencia y duración de las lesiones frente al comportamiento por defecto de EA FC 25:
-  - **Más frecuentes** (sobrecargas musculares, golpes, roturas leves por acumulación de minutos/fatiga y `fatigue_multiplier`).
-  - **Menos longevas** (62% leves de 3–10 días, 28% moderadas de 11–28 días, reservando las bajas largas a casos excepcionales).
-- Persistencia en SQLite (`player_injuries`), evaluación automática diaria, parte médico en **Plantilla** (**Enfermería**) y **Buzón**, opción de infiltración con riesgo de recaída y sincronización de fitness (`set_fitness`) con EA FC 25.
+## 2. Roadmap por Módulos (Pendiente y En Progreso)
 
-## 6. Sistema realista de Overall basado en estadísticas y rendimiento
-- Reducir el peso del **potencial (POT) estático** para evitar que prácticamente todos los jóvenes alcancen medias de 88–94 de forma automática.
-- Hacer que el crecimiento y el declive del **OVR** dependan principalmente de:
-  - **Minutos jugados** y titularidad real.
-  - **Rendimiento en el campo** (`Nota media`, `G`, `A`, `xG`, porterías a cero).
-  - **Edad y contexto competitivo** (categoría de la liga y nivel del rival).
+### 🏠 Módulo A — Inicio / HUB Principal *(P1 · Reemplaza la vista simple actual de `Mi Club`)*
+Primera pantalla al abrir el Modo Carrera, pensada como centro de mando rápido del mánager:
+- [ ] **Tarjetas resumen del club:** próximo partido (rival, competición, fecha y localía), posición actual en liga y presupuesto disponible.
+- [ ] **Calendario compacto en portada:** próximos 3–5 encuentros y cuenta atrás hacia cierres de ventana de mercado.
+- [ ] **Buzón rápido:** últimas conversaciones con jugadores/representantes y **ofertas entrantes** de traspaso o cesión pendientes de respuesta.
+- [ ] **Panel de alertas y problemas de plantilla:**
+  - [ ] **Apercibidos de sanción:** recuento de tarjetas amarillas acumuladas y aviso cuando a un futbolista le quede 1 tarjeta para cumplir ciclo.
+  - [x] **Enfermería activa:** bajas médicas actuales con días restantes y fecha prevista de alta.
+  - [ ] **Alertas de contrato y vestuario:** jugadores en último año de contrato, promesas activas a punto de vencer y futbolistas descontentos.
 
-## 7. Calendario y simulación de días desde el HUB
-- Vista de **Calendario** con los próximos partidos, competiciones, cierres de mercado y eventos clave de la temporada (`career_schedule`, `career_calendar`).
-- Posibilidad de **simular días / avanzar fechas** directamente desde Touchline FC hacia EA FC 25, deteniéndose automáticamente ante mensajes importantes, ofertas o días de partido.
+---
 
-## 8. Editor de jugadores
-- Editor integrado en Touchline FC (estilo Live Editor / FM) para modificar atributos, posiciones, edad, dorsal, pie hábil, filigranas, pierna mala, contrato y rasgos/PlayStyles de cualquier jugador, sincronizando los cambios en vivo con EA FC 25 y SQLite.
+### 🏟️ Módulo B — Club: Identidad, Directiva, Afición y Objetivos *(P1)*
+Apartado propio para consultar la realidad institucional del club que diriges:
+- [ ] **Perfil e identidad del club:**
+  - Resumen de las últimas temporadas del club, presupuesto de traspasos y masa salarial.
+  - Estadio donde juega (nombre, capacidad), palmarés/trofeos ganados y competiciones que disputa esta temporada.
+- [ ] **Triángulo de confianza (Directiva · Afición · Plantilla):**
+  - [ ] **Ánimo de la Directiva + Objetivos mínimos:** metas obligatorias de liga, copa/Europa y economía. Si la confianza de la directiva cae demasiado, **tu puesto corre peligro** (aviso de cese).
+  - [ ] **Ánimo de la Afición + Objetivos de la grada:** metas secundarias (juego ofensivo, canteranos, resultados ante rivales históricos). Tienen menor peso directo sobre el despido, pero **si la afición está descontenta los jugadores rinden peor** (penalización en moral/gameplay).
+  - [ ] **Ánimo de la Plantilla:** cohesión general del vestuario. Si el vestuario se rompe, **los jugadores rinden por debajo de su nivel y la directiva cuestiona tu continuidad**.
 
-## 9. Bugs conocidos / Pendientes de revisar
-- **Sincronización de clubes en HUB de Fichajes tras ventas o traspasos en vivo:** tras vender o traspasar a un jugador (p. ej. desde Buzón o dentro de EA FC 25), puede seguir apareciendo en SQLite bajo su club anterior hasta sincronizar toda la tabla `teamplayerlinks` desde `LE.db`. Solución prevista: exportar/sincronizar el mapa completo `playerid -> teamid` en `career_state.json` (o delta de bajas de `liveState.squad`) y actualizar `players.team_id` en bloque en SQLite.
+---
+
+### 👥 Módulo C — Plantilla y Táctica *(P1 · Ampliación de la vista actual)*
+- [x] **Listado completo con estadísticas:** `PJ`, `MIN`, `G`, `A`, `xG`, `Nota media`, `TA/TR`, salario, fin de contrato y badges (`TRANSF.`, `CEDIBLE`, `ACORDADO`, lesión `+Xd`).
+- [ ] **Columnas de estado FM en tabla:** mostrar visiblemente en la tabla el **estado de forma** (fitness/sharpness) y la **motivación / moral** de cada futbolista.
+- [ ] **Pizarra táctica e idea de juego:**
+  - [~] Selección de formación y reordenación drag-and-drop del XI y suplentes.
+  - [ ] Poder probar distintos **sistemas/formaciones** sobre un campo táctico visual (4-3-3, 4-2-3-1, 3-5-2, etc.) y ajustar la **idea de juego / mentalidad** (presión, línea defensiva, estilo de pase) aplicando cambios al puente de EA FC 25 cuando sea compatible.
+
+---
+
+### 🧑‍💼 Módulo D — Ficha Detallada del Jugador *(P1 · Ampliación de la ficha actual)*
+Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil completo:
+- [x] **Datos, atributos y rendimiento actual:** estadísticas de la temporada actual desglosadas por club.
+- [x] **Histórico por Temporada e Histórico de Clubes:** temporadas anteriores (`player_season_history`) e historial completo de movimientos con clubes de origen/destino, tipo de operación y precio (`player_movements`).
+- [ ] **Estado físico y anímico visible:** indicador claro de **estado de forma** y **ánimo/motivación**, y si está lesionado mostrar **tipo de lesión y fecha exacta hasta cuándo estará de baja**.
+- [x] **Acciones rápidas existentes:** declarar transferible, declarar cedible, renovar contrato, cambiar dorsal, fichar o pedir cesión.
+- [ ] **Hablar con el jugador:** botón en la ficha para conversar directamente (motivar, felicitar por rendimiento, advertir por entrenamientos/actitud, gestionar promesas de minutos o salidas).
+- [ ] **Editor de jugadores (`P2`):** modificar atributos, posiciones, edad, dorsal, pie hábil, filigranas, pierna mala, contrato y PlayStyles con sincronización hacia EA FC 25 y SQLite.
+
+---
+
+### 🤝 Módulo E — Fichajes (Mercado de la Temporada Actual) *(P1 · Reenfoque de `HUB de Fichajes`)*
+- [x] **Buscador global de jugadores:** base de datos completa filtrable por posición, estadísticas/atributos, OVR, POT, edad, nacionalidad, valor y fin de contrato.
+- [x] **Negociación y ventanas de mercado:** poder negociar en cualquier momento, cerrando **preacuerdos** fuera de ventana que se ejecutan automáticamente al abrir enero o verano.
+- [~] **Actividad de mercado de la temporada actual (sin histórico multi-temporada):**
+  - En esta sección solo deben mostrarse **los fichajes/ventas/cesiones realizados o acordados durante la temporada en curso** (tanto de tu club como entre clubes de la IA).
+  - **Separación de históricos:** eliminar/sacar de aquí el historial de temporadas pasadas; el histórico de por qué clubes ha pasado un jugador y cuánto costó cada traspaso se consultará exclusivamente en la **Ficha del Jugador** (y el resumen económico por años en **Carrera**).
+
+---
+
+### 📅 Módulo F — Calendario y Detalle de Partidos *(P1)*
+- [x] **Vista mensual del calendario:** calendario con marcadores visuales (escudo + resultado), eventos y cuenta atrás de cierre de mercado (`Deadline Day 24h`).
+- [x] **Lectura completa de partidos de la temporada:** todos los partidos de **LaLiga** (380 partidos, J1–J38) y **UEFA Champions League** (144 partidos, 8 jornadas) leídos desde `MainHubManager` y persistidos en SQLite (`career_fixtures_cache`); lectura automática de **Copa del Rey** y **Supercopas** conforme avanzan en la partida, más creación/edición manual desde el menú contextual del calendario.
+- [x] **Vista de lista con los próximos partidos** (priorizada arriba junto al calendario mensual) y actualización de marcadores en tiempo real al completar partidos.
+- [~] **Ficha detallada de partido disputado:** al hacer clic o clic derecho (**Ver acta del partido**) en un encuentro ya jugado, mostrar:
+  - [ ] **Captura automática de posesión, tiros a puerta y minuto exacto de cada gol** al finalizar partidos nuevos en vivo.
+  - [ ] **Guardar goles, asistencias, paradas del portero y MVP por partido en todos los encuentros históricos** (actualmente los partidos de jornadas pasadas reconstruidos sin captura en vivo solo guardan minutos y notas).
+  - Onces titulares y sustituciones de ambos equipos.
+- [ ] **Simulación de días desde Touchline FC (`P2`):** avanzar fechas hacia EA FC 25 deteniéndose automáticamente ante mensajes críticos, ofertas o día de partido.
+
+---
+
+### 🏆 Módulo G — Competiciones (Clasificación y Partidos) *(P2 · Ampliación de `Ligas y Equipos`)*
+- [x] **Clasificaciones de ligas en vivo**, jornadas (`‹ Jornada N ›`) y líderes estadísticos (`Goleadores`, `Asistentes`, `P. a Cero`, `Amarillas`, `Rojas`, `Mejor Nota`) con caché persistente en SQLite (`live_standings_cache`).
+- [x] **Filtro "Mis competiciones" vs "Otras competiciones" y botones clicables:** separación por defecto de las competiciones que disputa tu club (**LaLiga**, **UEFA Champions League**, etc.) frente a **Otras competiciones**, con selector horizontal por botones.
+- [ ] **Visor completo de Copas y Competiciones Europeas:** cuadros de eliminatorias, fase liga/grupos de **UEFA Champions League** / Europa League, Copa del Rey y Supercopas.
+- [ ] **Archivado automático al cierre de temporada** (sin depender solo del botón manual actual).
+
+---
+
+### 📈 Módulo H — Carrera (Trayectoria del Mánager) *(P2 · Nuevo apartado)*
+Sección dedicada al legado completo de tu partida:
+- [ ] **Resumen histórico de todas tus temporadas:** tabla cronológica con temporada, club entrenado, posición en liga, papel en copas/Europa, balance de goles, balance de fichajes y trofeos conquistados.
+- [ ] **Récords de la carrera:** fichaje más caro, mayor venta, jugador con más partidos/goles bajo tu mando, rachas y mejores campañas.
+
+---
+
+## 3. Motor de Simulación Realista y Bugs Conocidos
+
+### ⚙️ Motores de Simulación Pendientes *(P2)*
+- [ ] **Simulación de estadísticas de otras ligas (`Rust + rayon`):** generar `PJ`, `MIN`, `G`, `A`, `xG` y `Nota` coherentes para jugadores de ligas que EA FC 25 no detalla en vivo, archivándolas también por temporada.
+- [ ] **Sistema realista de Overall (OVR) basado en rendimiento:** reducir el peso del **POT estático** para que los jóvenes no alcancen medias 88–94 automáticamente; hacer que el crecimiento y el declive dependan de minutos jugados, titularidad, nota media, goles/asistencias/porterías a cero y edad.
+
+### 🐛 Bugs y Ajustes de Jugabilidad Pendientes *(P1)*
+- [ ] **Velocidad / ritmo del equipo frente a la CPU:** investigar por qué los jugadores del usuario se sienten más lentos que los rivales de la CPU durante los partidos (revisar `GameplayAttribulator` / fitness / parámetros de sprint o aceleración en el bridge Lua).
+- [x] **Lectura robusta del calendario completo de EA FC 25:** resuelto sin bloqueos/crashes mediante lectura segura de `MainHubManager` + `StandingsViewManager` + caché SQLite (`career_fixtures_cache`).
+- [ ] **Avisos automáticos extra en Buzón:** sanciones por acumulación de tarjetas y resúmenes automáticos post-partido.
+
+---
+
+## 4. Base Ya Implementada (Resumen)
+
+*(El detalle técnico por versión se mantiene en [CHANGELOG.md](../CHANGELOG.md)).*
+- [x] **Arquitectura base Tauri v2 + Rust + SQLite WAL + React + Bridge Lua** (`1 partida = 1 .db` portátil, importación CSV desde memoria del juego).
+- [x] **Sistema de Mensajería (Buzón):** ofertas entrantes realistas por necesidad táctica y presupuesto, negociación interactiva de traspasos y cesiones (duración, reparto salarial, opción/obligación de compra), renovaciones y sistema de promesas de minutos.
+- [x] **Preacuerdos y ejecución exclusiva por ventanas de mercado:** negociación abierta todo el año con ejecución automática en EA FC 25 al abrirse la ventana de **Enero (1/1)** o **Verano (1/7–31/8)**, salvo agentes libres y renovaciones.
+- [x] **Simulador realista de lesiones y Enfermería:** bajas frecuentes pero mayoritariamente cortas, cuenta atrás real en días de calendario, infiltración con riesgo de recaída y sincronización de fitness en EA FC 25.
+- [x] **Histórico por temporada y movimientos de mercado:** atribución de estadísticas por club dentro de la misma temporada, lectura real de minutos jugados (`career_playermatchratinghistory`), tabla `player_movements` y cambio de dorsales (`1–25` / `26–99`).

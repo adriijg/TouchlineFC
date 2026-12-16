@@ -176,7 +176,7 @@ fn pick_club_for_loan(
     player_ovr: i64,
     seed: usize,
 ) -> Option<(i64, String, i64, i64, String)> {
-    let mut matches: Vec<(&CandidateClub, i64, String)> = clubs
+    let matches: Vec<(&CandidateClub, i64, String)> = clubs
         .iter()
         .filter(|c| Some(c.ea_team_id) != user_team_id)
         .filter_map(|c| {
@@ -219,40 +219,57 @@ fn pick_club_for_loan(
     None
 }
 
-/// Suma `days` días a una fecha `dd/mm/yyyy` (o devuelve la original si no es válida).
-pub fn add_days_dd_mm_yyyy(date_str: &str, days: i64) -> String {
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+fn parse_dd_mm_yyyy(date_str: &str) -> Option<(i64, i64, i64)> {
     let parts: Vec<&str> = date_str.trim().split('/').collect();
     if parts.len() != 3 {
-        return date_str.to_string();
+        return None;
     }
-    let (Ok(d), Ok(m), Ok(y)) = (
-        parts[0].parse::<i64>(),
-        parts[1].parse::<i64>(),
-        parts[2].parse::<i64>(),
-    ) else {
+    let d = parts[0].parse::<i64>().ok()?;
+    let m = parts[1].parse::<i64>().ok()?;
+    let y = parts[2].parse::<i64>().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// Suma `days` días reales (calendario gregoriano) a una fecha `dd/mm/yyyy`.
+pub fn add_days_dd_mm_yyyy(date_str: &str, days: i64) -> String {
+    let Some((y, m, d)) = parse_dd_mm_yyyy(date_str) else {
         return date_str.to_string();
     };
-    let mut total_days = y * 365 + (m - 1) * 30 + d + days;
-    let ny = (total_days - 1) / 365;
-    total_days -= ny * 365;
-    let nm = ((total_days - 1) / 30).clamp(0, 11) + 1;
-    let nd = (total_days - (nm - 1) * 30).clamp(1, 30);
+    let (ny, nm, nd) = civil_from_days(days_from_civil(y, m, d) + days);
     format!("{nd}/{nm}/{ny}")
 }
 
-/// Calcula los días aproximados transcurridos entre dos fechas `dd/mm/yyyy`.
+/// Calcula los días reales transcurridos entre dos fechas `dd/mm/yyyy`.
 pub fn days_between_dd_mm_yyyy(from_str: &str, to_str: &str) -> Option<i64> {
-    let parse = |s: &str| -> Option<i64> {
-        let parts: Vec<&str> = s.trim().split('/').collect();
-        if parts.len() != 3 {
-            return None;
-        }
-        let d = parts[0].parse::<i64>().ok()?;
-        let m = parts[1].parse::<i64>().ok()?;
-        let y = parts[2].parse::<i64>().ok()?;
-        Some(y * 365 + (m - 1) * 30 + d)
-    };
-    Some(parse(to_str)? - parse(from_str)?)
+    let (y1, m1, d1) = parse_dd_mm_yyyy(from_str)?;
+    let (y2, m2, d2) = parse_dd_mm_yyyy(to_str)?;
+    Some(days_from_civil(y2, m2, d2) - days_from_civil(y1, m1, d1))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -406,8 +423,14 @@ pub fn negotiate_incoming_loan(input: IncomingLoanOfferInput) -> IncomingLoanRep
     }
 }
 
+/// Ventana de fichajes abierta: Invierno (enero completo) y Verano (15 de junio – 31 de agosto).
+pub fn is_transfer_window_open(month: i64, day: i64) -> bool {
+    month == 1 || (month == 6 && day >= 15) || month == 7 || month == 8
+}
+
 /// Genera mensajes realistas de buzón a partir de la plantilla en vivo (ofertas entrantes,
-/// peticiones de renovación, quejas por minutos o informes del club) evitando duplicados activos.
+/// peticiones de renovación, quejas por minutos o informes del club) con ritmo realista en modo automático.
+/// Si `is_national_team` es `true`, nunca se generan ofertas de fichaje/cesión ni renovaciones de club.
 pub fn generate_inbox_batch(
     squad: &[LiveSquadPlayer],
     candidate_clubs: &[CandidateClub],
@@ -416,8 +439,13 @@ pub fn generate_inbox_batch(
     in_game_date: &str,
     current_year: i64,
     seed: u64,
+    manual: bool,
+    is_national_team: bool,
 ) -> Vec<NewInboxMessage> {
     let mut out = Vec::new();
+    if is_national_team {
+        return out;
+    }
     if squad.is_empty() {
         out.push(NewInboxMessage {
             in_game_date: in_game_date.to_string(),
@@ -434,7 +462,18 @@ pub fn generate_inbox_batch(
         return out;
     }
 
-    // 1) Oferta de traspaso entrante: prioriza fuertemente jugadores declarados transferibles
+    let (_, cur_month, cur_day) = parse_dd_mm_yyyy(in_game_date).unwrap_or((current_year, 8, 15));
+    let in_transfer_window = is_transfer_window_open(cur_month, cur_day);
+    let is_deadline_rush = matches!(cur_month, 1 | 8) && cur_day >= 28;
+    let roll_permille = |salt: u64| -> u64 {
+        let h = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(salt.wrapping_mul(1442695040888963407));
+        (h >> 16) % 1000
+    };
+    let roll_pct = |salt: u64| -> u64 { roll_permille(salt) % 100 };
+
+    // 1) Oferta de traspaso entrante: prioriza jugadores declarados transferibles y es muy rara fuera de ventana
     let listed_transfer: Vec<&LiveSquadPlayer> =
         squad.iter().filter(|p| p.transfer_listed).collect();
     let other_transfer: Vec<&LiveSquadPlayer> = squad
@@ -442,20 +481,32 @@ pub fn generate_inbox_batch(
         .filter(|p| !p.transfer_listed && !p.loan_listed && p.ovr.unwrap_or(0) >= 76)
         .collect();
 
+    let transfer_permille = if manual {
+        1000
+    } else if !listed_transfer.is_empty() {
+        if !in_transfer_window {
+            22 // ~2.2% diario si está en lista fuera de ventana
+        } else if is_deadline_rush {
+            550
+        } else {
+            300
+        }
+    } else if !in_transfer_window {
+        4 // ~0.4% diario si NO está transferible y no hay mercado abierto
+    } else if is_deadline_rush {
+        220
+    } else {
+        100
+    };
+
     let mut chosen_transfer: Vec<&LiveSquadPlayer> = Vec::new();
-    if !listed_transfer.is_empty() {
-        let first = listed_transfer[(seed as usize) % listed_transfer.len()];
-        chosen_transfer.push(first);
-        if listed_transfer.len() > 1 {
-            let second = listed_transfer[((seed as usize) + 1) % listed_transfer.len()];
-            if second.playerid != first.playerid {
-                chosen_transfer.push(second);
-            }
-        } else if !other_transfer.is_empty() && (seed % 3 == 0) {
+    if roll_permille(11) < transfer_permille {
+        if !listed_transfer.is_empty() {
+            let first = listed_transfer[(seed as usize) % listed_transfer.len()];
+            chosen_transfer.push(first);
+        } else if !other_transfer.is_empty() {
             chosen_transfer.push(other_transfer[(seed as usize) % other_transfer.len()]);
         }
-    } else if !other_transfer.is_empty() {
-        chosen_transfer.push(other_transfer[(seed as usize) % other_transfer.len()]);
     }
 
     for (idx, p) in chosen_transfer.into_iter().enumerate() {
@@ -529,18 +580,32 @@ pub fn generate_inbox_batch(
         })
         .collect();
 
-    let mut chosen_loan: Vec<&LiveSquadPlayer> = Vec::new();
-    if !listed_loan.is_empty() {
-        let first = listed_loan[(seed as usize) % listed_loan.len()];
-        chosen_loan.push(first);
-        if listed_loan.len() > 1 {
-            let second = listed_loan[((seed as usize) + 1) % listed_loan.len()];
-            if second.playerid != first.playerid {
-                chosen_loan.push(second);
-            }
+    let loan_permille = if manual {
+        1000
+    } else if !listed_loan.is_empty() {
+        if !in_transfer_window {
+            20 // ~2.0% diario si está declarado cedible fuera de ventana
+        } else if is_deadline_rush {
+            500
+        } else {
+            280
         }
-    } else if !other_loan.is_empty() && (seed % 2 == 0) {
-        chosen_loan.push(other_loan[((seed as usize) + 1) % other_loan.len()]);
+    } else if !in_transfer_window {
+        4 // ~0.4% diario si NO es cedible y el mercado está cerrado
+    } else if is_deadline_rush {
+        160
+    } else {
+        80
+    };
+
+    let mut chosen_loan: Vec<&LiveSquadPlayer> = Vec::new();
+    if roll_permille(29) < loan_permille {
+        if !listed_loan.is_empty() {
+            let first = listed_loan[(seed as usize) % listed_loan.len()];
+            chosen_loan.push(first);
+        } else if !other_loan.is_empty() {
+            chosen_loan.push(other_loan[((seed as usize) + 1) % other_loan.len()]);
+        }
     }
 
     for (idx, p) in chosen_loan.into_iter().enumerate() {
@@ -592,7 +657,7 @@ pub fn generate_inbox_batch(
         }
     }
 
-    // 3) Petición de renovación de contrato
+    // 3) Petición de renovación de contrato (espaciada en modo automático)
     let renewal_candidates: Vec<&LiveSquadPlayer> = squad
         .iter()
         .filter(|p| p.contract_until.unwrap_or(current_year + 5) <= current_year + 2)
@@ -602,7 +667,8 @@ pub fn generate_inbox_batch(
     } else {
         squad.iter().find(|p| p.ovr.unwrap_or(0) >= 82)
     };
-    if let Some(p) = renewal_target {
+    if (manual || roll_pct(47) < 7) && renewal_target.is_some() {
+        let p = renewal_target.unwrap();
         let pname = p
             .name
             .clone()
@@ -633,29 +699,35 @@ pub fn generate_inbox_batch(
     }
 
     // 4) Queja por minutos / petición de salida si hay suplentes sin jugar
-    if let Some(p) = squad
-        .iter()
-        .find(|p| p.apps.unwrap_or(0) == 0 && p.ovr.unwrap_or(0) >= 75 && !p.transfer_listed)
+    if (manual || roll_pct(61) < 7)
+        && squad
+            .iter()
+            .any(|p| p.apps.unwrap_or(0) == 0 && p.ovr.unwrap_or(0) >= 75 && !p.transfer_listed)
     {
-        let pname = p
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
-        out.push(NewInboxMessage {
-            in_game_date: in_game_date.to_string(),
-            category: "unhappy_player".to_string(),
-            sender_name: pname.clone(),
-            sender_team_id: user_team_id,
-            ea_player_id: Some(p.playerid),
-            player_name: Some(pname.clone()),
-            subject: format!("{pname} pide más minutos o una cesión"),
-            body: format!(
-                "Míster, todavía no he tenido minutos esta temporada y necesito continuidad para no estancar mi progresión (OVR {}). Si no voy a contar con oportunidades en el {user_team_name}, me gustaría salir cedido o buscar un traspaso.",
-                p.ovr.unwrap_or(75)
-            ),
-            payload_json: "{}".to_string(),
-            requires_action: true,
-        });
+        if let Some(p) = squad
+            .iter()
+            .find(|p| p.apps.unwrap_or(0) == 0 && p.ovr.unwrap_or(0) >= 75 && !p.transfer_listed)
+        {
+            let pname = p
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
+            out.push(NewInboxMessage {
+                in_game_date: in_game_date.to_string(),
+                category: "unhappy_player".to_string(),
+                sender_name: pname.clone(),
+                sender_team_id: user_team_id,
+                ea_player_id: Some(p.playerid),
+                player_name: Some(pname.clone()),
+                subject: format!("{pname} pide más minutos o una cesión"),
+                body: format!(
+                    "Míster, todavía no he tenido minutos esta temporada y necesito continuidad para no estancar mi progresión (OVR {}). Si no voy a contar con oportunidades en el {user_team_name}, me gustaría salir cedido o buscar un traspaso.",
+                    p.ovr.unwrap_or(75)
+                ),
+                payload_json: "{}".to_string(),
+                requires_action: true,
+            });
+        }
     }
 
     out
@@ -682,6 +754,8 @@ mod tests {
             loan_listed: false,
             apps: Some(apps),
             minutes_played: None,
+            recent_minutes_14d: None,
+            match_minutes: vec![],
             goals: Some(1),
             assists: Some(0),
             avg_rating: Some(7.2),
@@ -701,10 +775,14 @@ mod tests {
             sample_player(101, "Ferran Mestres", 90, 4, 2042),
             sample_player(102, "Mikel Contreras", 77, 0, 2042),
         ];
-        let msgs = generate_inbox_batch(&squad, &[], Some(240), "Atlético de Madrid", "31/8/2041", 2041, 1);
+        let msgs = generate_inbox_batch(&squad, &[], Some(240), "Atlético de Madrid", "31/8/2041", 2041, 1, true, false);
         assert!(msgs.iter().any(|m| m.category == "transfer_offer"));
         assert!(msgs.iter().any(|m| m.category == "renewal_request"));
         assert!(msgs.iter().any(|m| m.category == "unhappy_player"));
+
+        // Una selección nacional nunca recibe ofertas de fichaje/cesión ni renovaciones de club
+        let nat_msgs = generate_inbox_batch(&squad, &[], Some(1362), "España", "31/8/2041", 2041, 1, true, true);
+        assert!(nat_msgs.is_empty());
     }
 
     #[test]
@@ -734,7 +812,7 @@ mod tests {
         ];
 
         let squad = vec![sample_player(101, "Ferran Mestres", 86, 4, 2042)];
-        let msgs = generate_inbox_batch(&squad, &clubs, Some(240), "Atlético de Madrid", "31/8/2041", 2041, 1);
+        let msgs = generate_inbox_batch(&squad, &clubs, Some(240), "Atlético de Madrid", "31/8/2041", 2041, 1, true, false);
         let offer = msgs.iter().find(|m| m.category == "transfer_offer").unwrap();
         assert_eq!(offer.sender_team_id, Some(1));
         assert_eq!(offer.sender_name, "Arsenal");
@@ -781,5 +859,52 @@ mod tests {
     fn test_promise_dates_calculation() {
         assert_eq!(add_days_dd_mm_yyyy("1/9/2041", 30), "1/10/2041");
         assert_eq!(days_between_dd_mm_yyyy("1/9/2041", "1/10/2041"), Some(30));
+        assert_eq!(add_days_dd_mm_yyyy("31/8/2041", 1), "1/9/2041");
+        assert_eq!(days_between_dd_mm_yyyy("31/8/2041", "1/9/2041"), Some(1));
+    }
+
+    #[test]
+    fn test_auto_inbox_offers_much_more_frequent_in_window_than_midseason() {
+        let squad = vec![
+            sample_player(101, "Ferran Mestres", 90, 4, 2045),
+            sample_player(102, "Mikel Contreras", 75, 1, 2045),
+        ];
+        let mut window_offers = 0_usize;
+        let mut midseason_offers = 0_usize;
+        for s in 1_u64..=600 {
+            let w_msgs = generate_inbox_batch(
+                &squad,
+                &[],
+                Some(240),
+                "Atlético de Madrid",
+                "15/8/2041",
+                2041,
+                s,
+                false,
+                false,
+            );
+            window_offers += w_msgs
+                .iter()
+                .filter(|m| m.category == "transfer_offer" || m.category == "loan_offer")
+                .count();
+
+            let m_msgs = generate_inbox_batch(
+                &squad,
+                &[],
+                Some(240),
+                "Atlético de Madrid",
+                "15/10/2041",
+                2041,
+                s,
+                false,
+                false,
+            );
+            midseason_offers += m_msgs
+                .iter()
+                .filter(|m| m.category == "transfer_offer" || m.category == "loan_offer")
+                .count();
+        }
+        assert!(midseason_offers > 0);
+        assert!(window_offers > midseason_offers * 5);
     }
 }

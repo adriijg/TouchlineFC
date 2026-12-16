@@ -20,6 +20,47 @@ local function log(msg)
     end
 end
 
+local function is_known_national_tid(tid)
+    local n = tonumber(tid)
+    if not n or n <= 0 then return false end
+    if (n >= 1300 and n <= 1499) or (n >= 113000 and n <= 113999) then
+        return true
+    end
+    return n == 110081 or n == 111111 or n == 111462 or n == 111473
+        or n == 111527 or n == 115682 or n == 116428 or n == 131124
+end
+
+local function collect_national_teams_map()
+    local intl_leagues = { [78] = true, [2136] = true, [383] = true }
+    local intl_teams = {}
+    if not (LE and LE.db) then return intl_teams, intl_leagues end
+    local lg_tbl = LE.db:GetTable("leagues")
+    if lg_tbl and lg_tbl.fields and lg_tbl.fields.leagueid and lg_tbl.fields.isinternationalleague then
+        local r = safe_first_record(lg_tbl)
+        while r > 0 do
+            local ok_l, lid = pcall(function() return tonumber(lg_tbl:GetRecordFieldValue(r, "leagueid")) end)
+            local ok_i, iv = pcall(function() return tonumber(lg_tbl:GetRecordFieldValue(r, "isinternationalleague")) end)
+            if ok_l and lid and lid > 0 and ok_i and iv == 1 then
+                intl_leagues[lid] = true
+            end
+            r = lg_tbl:GetNextValidRecord()
+        end
+    end
+    local ltl_tbl = LE.db:GetTable("leagueteamlinks")
+    if ltl_tbl and ltl_tbl.fields and ltl_tbl.fields.leagueid and ltl_tbl.fields.teamid then
+        local r = safe_first_record(ltl_tbl)
+        while r > 0 do
+            local ok_l, lid = pcall(function() return tonumber(ltl_tbl:GetRecordFieldValue(r, "leagueid")) end)
+            local ok_t, tid = pcall(function() return tonumber(ltl_tbl:GetRecordFieldValue(r, "teamid")) end)
+            if ok_l and ok_t and tid and tid > 0 and intl_leagues[lid] then
+                intl_teams[tid] = true
+            end
+            r = ltl_tbl:GetNextValidRecord()
+        end
+    end
+    return intl_teams, intl_leagues
+end
+
 local function safe_first_record(t)
     if not t then return 0 end
     if type(t.first_record) ~= "number" or t.first_record <= 0x10000 then return 0 end
@@ -67,7 +108,87 @@ local function safe_time()
     return 0
 end
 
-local function collect_user_squad(user_team_id)
+local function get_current_cdate()
+    if not GetCurrentDate then return nil end
+    local ok_d, d = pcall(GetCurrentDate)
+    if ok_d and type(d) == "table" then
+        return {
+            day = d.day,
+            month = d.month,
+            year = d.year,
+            hour = tonumber(d.hour or d.hours),
+            minute = tonumber(d.minute or d.minutes),
+        }
+    end
+    return nil
+end
+
+local function resolve_comp_names_map()
+    local comp_names = {}
+    local function add_comp_name(cid, name)
+        if cid and cid > 0 and type(name) == "string" and name ~= "" and not name:match("^C%d+$") then
+            comp_names[cid] = name
+        end
+    end
+
+    local ltl_tbl = LE and LE.db and LE.db:GetTable("leaguestournamentlinks")
+    if ltl_tbl and GetCompetitionNameByID then
+        local lf = ltl_tbl.fields or {}
+        local f_tid = lf.tournamentid and "tournamentid" or (lf.compobjid and "compobjid") or nil
+        local f_lid = lf.leagueid and "leagueid" or nil
+        if f_tid and f_lid then
+            local r = safe_first_record(ltl_tbl)
+            while r > 0 do
+                local ok_t, tid = pcall(function() return tonumber(ltl_tbl:GetRecordFieldValue(r, f_tid)) end)
+                local ok_l, lid = pcall(function() return tonumber(ltl_tbl:GetRecordFieldValue(r, f_lid)) end)
+                if ok_t and ok_l and tid and lid and lid > 0 then
+                    local ok_cn, cn = pcall(GetCompetitionNameByID, lid)
+                    if ok_cn then add_comp_name(tid, cn) end
+                end
+                r = ltl_tbl:GetNextValidRecord()
+            end
+        end
+    end
+
+    for _, tbl_name in ipairs({ "compobj", "career_compdata", "tournaments" }) do
+        local ctbl = LE and LE.db and LE.db:GetTable(tbl_name)
+        if ctbl then
+            local cf = ctbl.fields or {}
+            local f_id = (cf.objid and "objid") or (cf.compobjid and "compobjid") or (cf.tournamentid and "tournamentid") or (cf.id and "id") or nil
+            local f_lid = (cf.leagueid and "leagueid") or (cf.parentobjid and "parentobjid") or nil
+            local f_name = (cf.name and "name") or (cf.shortname and "shortname") or (cf.compname and "compname") or nil
+            if f_id then
+                local r = safe_first_record(ctbl)
+                while r > 0 do
+                    local ok_id, cid = pcall(function() return tonumber(ctbl:GetRecordFieldValue(r, f_id)) end)
+                    if ok_id and cid and not comp_names[cid] then
+                        if f_lid and GetCompetitionNameByID then
+                            local ok_l, lid = pcall(function() return tonumber(ctbl:GetRecordFieldValue(r, f_lid)) end)
+                            if ok_l and lid and lid > 0 then
+                                if comp_names[lid] then
+                                    comp_names[cid] = comp_names[lid]
+                                else
+                                    local ok_cn, cn = pcall(GetCompetitionNameByID, lid)
+                                    if ok_cn then add_comp_name(cid, cn) end
+                                end
+                            end
+                        end
+                        if not comp_names[cid] and f_name then
+                            local ok_sn, sn = pcall(function() return tostring(ctbl:GetRecordFieldValue(r, f_name)) end)
+                            if ok_sn and sn ~= "" and sn ~= "nil" then
+                                add_comp_name(cid, sn)
+                            end
+                        end
+                    end
+                    r = ctbl:GetNextValidRecord()
+                end
+            end
+        end
+    end
+    return comp_names
+end
+
+local function collect_user_squad(user_team_id, cdate)
     local squad = {}
     if not user_team_id or user_team_id <= 0 then return squad end
 
@@ -167,67 +288,7 @@ local function collect_user_squad(user_team_id)
         end
     end
 
-    local comp_names = {}
-    local function add_comp_name(cid, name)
-        if cid and cid > 0 and type(name) == "string" and name ~= "" and not name:match("^C%d+$") then
-            comp_names[cid] = name
-        end
-    end
-
-    local ltl_tbl = LE and LE.db and LE.db:GetTable("leaguestournamentlinks")
-    if ltl_tbl and GetCompetitionNameByID then
-        local lf = ltl_tbl.fields or {}
-        local f_tid = lf.tournamentid and "tournamentid" or (lf.compobjid and "compobjid") or nil
-        local f_lid = lf.leagueid and "leagueid" or nil
-        if f_tid and f_lid then
-            local r = safe_first_record(ltl_tbl)
-            while r > 0 do
-                local ok_t, tid = pcall(function() return tonumber(ltl_tbl:GetRecordFieldValue(r, f_tid)) end)
-                local ok_l, lid = pcall(function() return tonumber(ltl_tbl:GetRecordFieldValue(r, f_lid)) end)
-                if ok_t and ok_l and tid and lid and lid > 0 then
-                    local ok_cn, cn = pcall(GetCompetitionNameByID, lid)
-                    if ok_cn then add_comp_name(tid, cn) end
-                end
-                r = ltl_tbl:GetNextValidRecord()
-            end
-        end
-    end
-
-    for _, tbl_name in ipairs({ "compobj", "career_compdata", "tournaments" }) do
-        local ctbl = LE and LE.db and LE.db:GetTable(tbl_name)
-        if ctbl then
-            local cf = ctbl.fields or {}
-            local f_id = (cf.objid and "objid") or (cf.compobjid and "compobjid") or (cf.tournamentid and "tournamentid") or (cf.id and "id") or nil
-            local f_lid = (cf.leagueid and "leagueid") or (cf.parentobjid and "parentobjid") or nil
-            local f_name = (cf.name and "name") or (cf.shortname and "shortname") or (cf.compname and "compname") or nil
-            if f_id then
-                local r = safe_first_record(ctbl)
-                while r > 0 do
-                    local ok_id, cid = pcall(function() return tonumber(ctbl:GetRecordFieldValue(r, f_id)) end)
-                    if ok_id and cid and not comp_names[cid] then
-                        if f_lid and GetCompetitionNameByID then
-                            local ok_l, lid = pcall(function() return tonumber(ctbl:GetRecordFieldValue(r, f_lid)) end)
-                            if ok_l and lid and lid > 0 then
-                                if comp_names[lid] then
-                                    comp_names[cid] = comp_names[lid]
-                                else
-                                    local ok_cn, cn = pcall(GetCompetitionNameByID, lid)
-                                    if ok_cn then add_comp_name(cid, cn) end
-                                end
-                            end
-                        end
-                        if not comp_names[cid] and f_name then
-                            local ok_sn, sn = pcall(function() return tostring(ctbl:GetRecordFieldValue(r, f_name)) end)
-                            if ok_sn and sn ~= "" and sn ~= "nil" then
-                                add_comp_name(cid, sn)
-                            end
-                        end
-                    end
-                    r = ctbl:GetNextValidRecord()
-                end
-            end
-        end
-    end
+    local comp_names = resolve_comp_names_map()
 
     local logged_unknown_comps = {}
 
@@ -238,13 +299,17 @@ local function collect_user_squad(user_team_id)
         if ok_s and type(all_stats) == "table" then
             for _, st in ipairs(all_stats) do
                 local pid = tonumber(st.playerid)
-                if pid and team_pids[pid] then
+                local st_tid = tonumber(st.teamid)
+                if pid and team_pids[pid] and (not user_team_id or not st_tid or st_tid == user_team_id) then
                     local apps = tonumber(st.app) or 0
                     local goals = tonumber(st.goals) or 0
                     local assists = tonumber(st.assists) or 0
                     local yellow = tonumber(st.yellow) or 0
                     local red = tonumber(st.red) or 0
                     local cs = tonumber(st.cleansheets or st.clean_sheets) or 0
+                    local saves = tonumber(st.saves) or 0
+                    local motm = tonumber(st.motm) or 0
+                    local goals_conceded = tonumber(st.goals_conceded) or 0
                     local mins = tonumber(st.minutes or st.min or st.minutes_played)
                     local xg_val = tonumber(st.xg)
                     local avg_raw = tonumber(st.avg) or 0
@@ -290,9 +355,13 @@ local function collect_user_squad(user_team_id)
                         goals = goals,
                         assists = assists,
                         avg_rating = avg_rating,
+                        avg_raw = avg_raw,
                         yellow_cards = yellow,
                         red_cards = red,
                         clean_sheets = cs,
+                        saves = saves,
+                        motm = motm,
+                        goals_conceded = goals_conceded,
                         xg = xg_val,
                     })
 
@@ -337,6 +406,101 @@ local function collect_user_squad(user_team_id)
         end
     end
 
+    -- Minutos reales por partido desde career_playermatchratinghistory y career_playerlastmatchhistory
+    local match_hist_by_pid = {}
+    local last_match_mins_by_pid = {}
+    local cur_date_int = nil
+    local season_start_int = nil
+    local cutoff_14d_int = nil
+    if cdate and cdate.year and cdate.month and cdate.day then
+        local cy, cm, cd = tonumber(cdate.year), tonumber(cdate.month), tonumber(cdate.day)
+        if cy and cm and cd then
+            cur_date_int = cy * 10000 + cm * 100 + cd
+            local s_year = (cm >= 7) and cy or (cy - 1)
+            season_start_int = s_year * 10000 + 701
+            local t_cur = os and os.time and os.time({ year = cy, month = cm, day = cd, hour = 12 }) or nil
+            if t_cur then
+                local dt14 = os.date("*t", t_cur - (14 * 86400))
+                if dt14 then
+                    cutoff_14d_int = dt14.year * 10000 + dt14.month * 100 + dt14.day
+                end
+            end
+        end
+    end
+
+    if LE and LE.db then
+        local pmrh_tbl = LE.db:GetTable("career_playermatchratinghistory")
+        if pmrh_tbl and pmrh_tbl.fields and pmrh_tbl.fields.playerid and pmrh_tbl.fields.minsplayed then
+            local has_date = pmrh_tbl.fields.date ~= nil
+            local has_rating = pmrh_tbl.fields.rating ~= nil
+            local has_pos = pmrh_tbl.fields.position ~= nil
+            local get_m = pmrh_tbl.GetRecordFieldValue
+            local r = safe_first_record(pmrh_tbl)
+            while r > 0 do
+                local ok_p, pid_raw = pcall(get_m, pmrh_tbl, r, "playerid")
+                local pid = ok_p and tonumber(pid_raw) or nil
+                if pid and team_pids[pid] then
+                    local ok_mp, mp_raw = pcall(get_m, pmrh_tbl, r, "minsplayed")
+                    local mp = ok_mp and tonumber(mp_raw) or 0
+                    local d_int = 0
+                    if has_date then
+                        local ok_d, d_raw = pcall(get_m, pmrh_tbl, r, "date")
+                        d_int = (ok_d and tonumber(d_raw)) or 0
+                    end
+                    local rat = nil
+                    if has_rating then
+                        local ok_r, r_raw = pcall(get_m, pmrh_tbl, r, "rating")
+                        if ok_r then rat = tonumber(r_raw) end
+                    end
+                    local pos = nil
+                    if has_pos then
+                        local ok_pos, pos_raw = pcall(get_m, pmrh_tbl, r, "position")
+                        if ok_pos then pos = tonumber(pos_raw) end
+                    end
+                    if mp and mp > 0 and (not season_start_int or d_int == 0 or d_int >= season_start_int) then
+                        local entry = match_hist_by_pid[pid]
+                        if not entry then
+                            entry = { mins = 0, count = 0, recent_14d = 0, logs = {} }
+                            match_hist_by_pid[pid] = entry
+                        end
+                        entry.mins = entry.mins + mp
+                        entry.count = entry.count + 1
+                        if cutoff_14d_int and d_int >= cutoff_14d_int then
+                            entry.recent_14d = entry.recent_14d + mp
+                        end
+                        if d_int > 0 then
+                            table.insert(entry.logs, {
+                                date_int = d_int,
+                                mins = mp,
+                                rating = rat,
+                                position = pos,
+                            })
+                        end
+                    end
+                end
+                r = pmrh_tbl:GetNextValidRecord()
+            end
+        end
+
+        local lm_tbl = LE.db:GetTable("career_playerlastmatchhistory")
+        if lm_tbl and lm_tbl.fields and lm_tbl.fields.playerid and lm_tbl.fields.minsplayed then
+            local get_l = lm_tbl.GetRecordFieldValue
+            local r = safe_first_record(lm_tbl)
+            while r > 0 do
+                local ok_p, pid_raw = pcall(get_l, lm_tbl, r, "playerid")
+                local pid = ok_p and tonumber(pid_raw) or nil
+                if pid and team_pids[pid] then
+                    local ok_mp, mp_raw = pcall(get_l, lm_tbl, r, "minsplayed")
+                    local mp = ok_mp and tonumber(mp_raw) or 0
+                    if mp and mp > 0 then
+                        last_match_mins_by_pid[pid] = mp
+                    end
+                end
+                r = lm_tbl:GetNextValidRecord()
+            end
+        end
+    end
+
     local players_tbl = LE and LE.db and LE.db:GetTable("players")
     if players_tbl then
         local r = safe_first_record(players_tbl)
@@ -367,6 +531,22 @@ local function collect_user_squad(user_team_id)
                 if st and st.avg_apps and st.avg_apps > 0 then
                     agg_rating = math.floor((st.avg_sum / st.avg_apps) * 100 + 0.5) / 100
                 end
+                local mh = match_hist_by_pid[pid]
+                local lmm = last_match_mins_by_pid[pid]
+                local real_mins = (st and st.has_minutes) and st.minutes_played or nil
+                local apps_n = (st and st.apps) or 0
+                if not real_mins and apps_n > 0 then
+                    if mh and mh.count > 0 and mh.mins > 0 then
+                        if mh.count >= apps_n then
+                            real_mins = mh.mins
+                        else
+                            local avg_m = mh.mins / mh.count
+                            real_mins = mh.mins + math.floor(avg_m * (apps_n - mh.count) + 0.5)
+                        end
+                    elseif lmm and lmm > 0 then
+                        real_mins = lmm * apps_n
+                    end
+                end
                 table.insert(squad, {
                     playerid = pid,
                     name = pname,
@@ -381,14 +561,16 @@ local function collect_user_squad(user_team_id)
                     nationality_id = ok_nat and nat or nil,
                     transfer_listed = tl,
                     loan_listed = ll,
-                    apps = st and st.apps or 0,
+                    apps = apps_n,
                     goals = st and st.goals or 0,
                     assists = st and st.assists or 0,
                     avg_rating = agg_rating,
                     yellow_cards = st and st.yellow_cards or 0,
                     red_cards = st and st.red_cards or 0,
                     clean_sheets = st and st.clean_sheets or 0,
-                    minutes_played = (st and st.has_minutes) and st.minutes_played or nil,
+                    minutes_played = real_mins,
+                    recent_minutes_14d = (mh and mh.recent_14d) or lmm or 0,
+                    match_minutes = (mh and mh.logs) or {},
                     xg = (st and st.has_xg) and st.xg or nil,
                     comp_stats = comp_stats_by_pid[pid] or {},
                     morale = morales[pid] or nil,
@@ -398,33 +580,11 @@ local function collect_user_squad(user_team_id)
         end
     end
 
-    if next(logged_unknown_comps) ~= nil and GetDBTablesNames then
-        local ok_tn, tnames = pcall(GetDBTablesNames)
-        local comp_tables = {}
-        if ok_tn and type(tnames) == "table" then
-            for _, tn in ipairs(tnames) do
-                local low = tostring(tn):lower()
-                if low:find("comp") or low:find("tourn") or low:find("leag") or low:find("cup") then
-                    local tbl = LE.db:GetTable(tn)
-                    local fields_list = {}
-                    if tbl and tbl.fields then
-                        for fk, _ in pairs(tbl.fields) do table.insert(fields_list, fk) end
-                    end
-                    comp_tables[tn] = fields_list
-                end
-            end
-        end
-        write_json_atomic(BRIDGE_DIR .. "\\comp_debug.json", {
-            unknown_ids = logged_unknown_comps,
-            tables = comp_tables,
-        })
-    end
-
     table.sort(squad, function(a, b) return (a.ovr or 0) > (b.ovr or 0) end)
     return squad
 end
 
-local function export_career_state(trigger_event)
+local function export_career_state(trigger_event, full_sync)
     local in_cm = false
     if IsInCM then
         local ok_cm, v = pcall(IsInCM)
@@ -435,12 +595,23 @@ local function export_career_state(trigger_event)
         write_json_atomic(STATE_FILE, {
             schema_version = 1,
             in_cm = false,
+            partial = false,
             trigger_event = trigger_event or "manual",
             updated_at = safe_time(),
             squad = {},
         })
         return true
     end
+
+    local is_full = (full_sync == true)
+        or (trigger_event == "ENTERED_HUB_FIRST_TIME")
+        or (trigger_event == "autorun_init")
+        or (trigger_event == "ui_command")
+        or (trigger_event == "sync_state")
+        or (trigger_event == "transfer_player")
+        or (trigger_event == "sell_player")
+        or (trigger_event == "loan_player")
+        or (trigger_event == "manual")
 
     local user_team_id = nil
     if GetUserTeamID then
@@ -460,19 +631,7 @@ local function export_career_state(trigger_event)
         if ok_b then transfer_budget = tonumber(b) end
     end
 
-    local cdate = nil
-    if GetCurrentDate then
-        local ok_d, d = pcall(GetCurrentDate)
-        if ok_d and type(d) == "table" then
-            cdate = {
-                day = d.day,
-                month = d.month,
-                year = d.year,
-                hour = tonumber(d.hour or d.hours),
-                minute = tonumber(d.minute or d.minutes),
-            }
-        end
-    end
+    local cdate = get_current_cdate()
 
     local fixtures = {}
     if user_team_id and user_team_id > 0 and LE and LE.db then
@@ -610,12 +769,485 @@ local function export_career_state(trigger_event)
 
     local matchups = TOUCHLINE_MATCHUPS_TMP or {}
     TOUCHLINE_MATCHUPS_TMP = nil
-    local squad = collect_user_squad(user_team_id)
 
-    -- Clasificaciones en vivo de todas las ligas (leagues + leagueteamlinks)
+    -- Lectura real en tiempo real del calendario completo y resultados desde StandingsViewManager+0x30 -> +0x28 (stride 0x140)
+    -- y del calendario completo de la temporada desde MainHubManager (59) + FixtureManager (48)
+    local mem_league_table = {}
+    local mem_league_fixtures = {}
+    local mem_user_fixtures = {}
+    if MEMORY and GetManagerObjByTypeId then
+        local cur_date_int = 0
+        if cdate and cdate.year and cdate.month and cdate.day then
+            cur_date_int = (tonumber(cdate.year) or 0) * 10000 + (tonumber(cdate.month) or 0) * 100 + (tonumber(cdate.day) or 0)
+        end
+        local comp_names_map = resolve_comp_names_map()
+        local tname_cache = {}
+        local function get_tn(tid)
+            if not tname_cache[tid] then
+                tname_cache[tid] = (GetTeamName and pcall(GetTeamName, tid)) and GetTeamName(tid) or ("Equipo #" .. tostring(tid))
+            end
+            return tname_cache[tid]
+        end
+        local function get_cn(cid, lid)
+            if cid and cid > 0 then
+                if GetCompetitionNameByObjID then
+                    local ok_c, cn = pcall(GetCompetitionNameByObjID, cid)
+                    if ok_c and type(cn) == "string" and cn ~= "" and not cn:match("^C%d+$") then return cn end
+                end
+                if comp_names_map[cid] then return comp_names_map[cid] end
+            end
+            if lid and lid > 0 and GetCompetitionNameByID then
+                local ok_l, ln = pcall(GetCompetitionNameByID, lid)
+                if ok_l and type(ln) == "string" and ln ~= "" and not ln:match("^C%d+$") then return ln end
+            end
+            return "Competición"
+        end
+
+        pcall(function()
+            local ok_st, st_mgr = pcall(GetManagerObjByTypeId, 108)
+            if not ok_st or type(st_mgr) ~= "number" or st_mgr <= 0x10000 then return end
+            local st_p = MEMORY:ReadQword(st_mgr + 0x30) or 0
+            if type(st_p) ~= "number" or st_p <= 0x10000 then return end
+            local p28 = MEMORY:ReadQword(st_p + 0x28) or 0
+            if type(p28) ~= "number" or p28 <= 0x10000 then return end
+
+            local invalid_streak = 0
+            local max_scan = 2400
+        for i = 0, max_scan - 1 do
+            local rec = p28 + (i * 0x140)
+            local date_int = MEMORY:ReadInt(rec + 0x38) or 0
+            local compobjid = MEMORY:ReadInt(rec + 0x2C) or 0
+            local time_raw = MEMORY:ReadInt(rec + 0x3C) or -1
+            if date_int >= 20200101 and date_int <= 20991231 and compobjid > 0 and compobjid < 100000 and time_raw >= 0 and time_raw <= 2400 then
+                invalid_streak = 0
+                local hid = MEMORY:ReadInt(rec + 0x138) or 0
+                local aid = MEMORY:ReadInt(rec + 0x13C) or 0
+                if hid > 0 and aid > 0 and hid < 500000 and aid < 500000 then
+                    local matchday = MEMORY:ReadInt(rec + 0x00) or 0
+                    local hg = MEMORY:ReadInt(rec + 0x08) or -1
+                    local ag = MEMORY:ReadInt(rec + 0x14) or -1
+                    local lid = MEMORY:ReadInt(rec + 0xE0) or 0
+                    local is_played = (matchday >= 0 and hg >= 0 and ag >= 0 and hg <= 30 and ag <= 30 and (cur_date_int == 0 or date_int <= cur_date_int))
+
+                    -- Guardar el partido en las jornadas de su liga
+                    if lid > 0 and lid < 10000 then
+                        mem_league_fixtures[lid] = mem_league_fixtures[lid] or {}
+                        local fy = math.floor(date_int / 10000)
+                        local fm = math.floor((date_int % 10000) / 100)
+                        local fd = date_int % 100
+                        local hh = math.floor(time_raw / 100)
+                        local mm = time_raw % 100
+                        table.insert(mem_league_fixtures[lid], {
+                            matchday = matchday,
+                            day = fd,
+                            month = fm,
+                            year = fy,
+                            date_int = date_int,
+                            match_time = string.format("%02d:%02d", hh, mm),
+                            home_team_id = hid,
+                            away_team_id = aid,
+                            home_name = get_tn(hid),
+                            away_name = get_tn(aid),
+                            home_goals = is_played and hg or nil,
+                            away_goals = is_played and ag or nil,
+                            played = is_played,
+                        })
+                    end
+
+                    -- Acumular clasificación real de la liga para partidos ya jugados
+                    if is_played and lid > 0 and lid < 10000 then
+                        mem_league_table[lid] = mem_league_table[lid] or {}
+                        local lt = mem_league_table[lid]
+                        local function ensure_tm(tid)
+                            if not lt[tid] then
+                                lt[tid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 }
+                            end
+                            return lt[tid]
+                        end
+                        local ht = ensure_tm(hid)
+                        local at = ensure_tm(aid)
+                        ht.played = ht.played + 1
+                        at.played = at.played + 1
+                        ht.gf = ht.gf + hg
+                        ht.ga = ht.ga + ag
+                        at.gf = at.gf + ag
+                        at.ga = at.ga + hg
+                        if hg > ag then
+                            ht.won = ht.won + 1
+                            ht.pts = ht.pts + 3
+                            at.lost = at.lost + 1
+                        elseif ag > hg then
+                            at.won = at.won + 1
+                            at.pts = at.pts + 3
+                            ht.lost = ht.lost + 1
+                        else
+                            ht.drawn = ht.drawn + 1
+                            at.drawn = at.drawn + 1
+                            ht.pts = ht.pts + 1
+                            at.pts = at.pts + 1
+                        end
+                    end
+
+                    -- Guardar todos los partidos reales del club del usuario
+                    if user_team_id and (hid == user_team_id or aid == user_team_id) then
+                        local fy = math.floor(date_int / 10000)
+                        local fm = math.floor((date_int % 10000) / 100)
+                        local fd = date_int % 100
+                        local hh = math.floor(time_raw / 100)
+                        local mm = time_raw % 100
+                        local mtime = string.format("%02d:%02d", hh, mm)
+                        table.insert(mem_user_fixtures, {
+                            day = fd,
+                            month = fm,
+                            year = fy,
+                            date_int = date_int,
+                            match_time = mtime,
+                            home_team_id = hid,
+                            away_team_id = aid,
+                            home_name = get_tn(hid),
+                            away_name = get_tn(aid),
+                            comp_name = get_cn(compobjid, lid),
+                            is_home = (hid == user_team_id),
+                            home_goals = is_played and hg or nil,
+                            away_goals = is_played and ag or nil,
+                            played = is_played,
+                        })
+                    end
+                end
+            else
+                invalid_streak = invalid_streak + 1
+                if invalid_streak >= 3 then break end
+            end
+        end
+        end)
+
+        -- Añadir también el calendario completo de toda la temporada del club del usuario
+        -- desde MainHubManager (59) -> +0xE8 -> +0x18 -> (+0x40 = count, +0x48 = array stride 0x140)
+        pcall(function()
+            local function valid_ptr(p)
+                return type(p) == "number" and p >= 0x1000000 and p <= 0x7FFFFFFFFFFF and (p % 8) == 0
+            end
+            local ok_mh, mh_mgr = pcall(GetManagerObjByTypeId, 59)
+            if not ok_mh or not valid_ptr(mh_mgr) then return end
+            local p_e8 = MEMORY:ReadQword(mh_mgr + 0xE8) or 0
+            if not valid_ptr(p_e8) then return end
+            local p_sched = MEMORY:ReadQword(p_e8 + 0x18) or 0
+            if not valid_ptr(p_sched) then return end
+            local cnt = MEMORY:ReadInt(p_sched + 0x40) or 0
+            local arr_ptr = MEMORY:ReadQword(p_sched + 0x48) or 0
+            if cnt <= 0 or cnt > 2400 or not valid_ptr(arr_ptr) then return end
+
+            local seen = {}
+            for _, existing_fx in ipairs(mem_user_fixtures) do
+                local k = string.format("%d_%d_%d", existing_fx.date_int or 0, existing_fx.home_team_id or 0, existing_fx.away_team_id or 0)
+                seen[k] = true
+            end
+            local seen_league_fx = {}
+            for lid_k, lf_list in pairs(mem_league_fixtures) do
+                seen_league_fx[lid_k] = {}
+                for _, lf in ipairs(lf_list) do
+                    local lk = string.format("%d_%d_%d", lf.date_int or 0, lf.home_team_id or 0, lf.away_team_id or 0)
+                    seen_league_fx[lid_k][lk] = true
+                end
+            end
+
+            for idx = 0, cnt - 1 do
+                local rec = arr_ptr + idx * 0x140
+                local matchday = MEMORY:ReadInt(rec + 0x00) or 0
+                local hg = MEMORY:ReadInt(rec + 0x08) or -1
+                local ag = MEMORY:ReadInt(rec + 0x14) or -1
+                local compobjid = MEMORY:ReadInt(rec + 0x2C) or 0
+                local date_int = MEMORY:ReadInt(rec + 0x38) or 0
+                local time_raw = MEMORY:ReadInt(rec + 0x3C) or -1
+                local lid = MEMORY:ReadInt(rec + 0xE0) or 0
+                local hid = MEMORY:ReadInt(rec + 0x138) or 0
+                local aid = MEMORY:ReadInt(rec + 0x13C) or 0
+
+                if date_int >= 20200101 and date_int <= 20991231 and hid > 0 and aid > 0 and hid < 500000 and aid < 500000 then
+                    local is_played = (hg >= 0 and ag >= 0 and hg < 30 and ag < 30)
+                    local fy = math.floor(date_int / 10000)
+                    local fm = math.floor((date_int % 10000) / 100)
+                    local fd = date_int % 100
+                    local mtime = (time_raw >= 0 and time_raw <= 2400)
+                        and string.format("%02d:%02d", math.floor(time_raw / 100), time_raw % 100)
+                        or nil
+
+                    -- Alimentar jornadas y clasificación de la liga si aún no estaban cargadas por StandingsViewManager
+                    if lid > 0 and lid < 10000 then
+                        mem_league_fixtures[lid] = mem_league_fixtures[lid] or {}
+                        seen_league_fx[lid] = seen_league_fx[lid] or {}
+                        local lk = string.format("%d_%d_%d", date_int, hid, aid)
+                        if not seen_league_fx[lid][lk] then
+                            seen_league_fx[lid][lk] = true
+                            table.insert(mem_league_fixtures[lid], {
+                                matchday = matchday,
+                                day = fd,
+                                month = fm,
+                                year = fy,
+                                date_int = date_int,
+                                match_time = mtime or "",
+                                home_team_id = hid,
+                                away_team_id = aid,
+                                home_name = get_tn(hid),
+                                away_name = get_tn(aid),
+                                home_goals = is_played and hg or nil,
+                                away_goals = is_played and ag or nil,
+                                played = is_played,
+                            })
+                            if is_played then
+                                mem_league_table[lid] = mem_league_table[lid] or {}
+                                local tbl = mem_league_table[lid]
+                                if not tbl[hid] then tbl[hid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
+                                if not tbl[aid] then tbl[aid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
+                                local ht, at = tbl[hid], tbl[aid]
+                                ht.played = ht.played + 1
+                                at.played = at.played + 1
+                                ht.gf = ht.gf + hg
+                                ht.ga = ht.ga + ag
+                                at.gf = at.gf + ag
+                                at.ga = at.ga + hg
+                                if hg > ag then
+                                    ht.won = ht.won + 1
+                                    ht.pts = ht.pts + 3
+                                    at.lost = at.lost + 1
+                                elseif ag > hg then
+                                    at.won = at.won + 1
+                                    at.pts = at.pts + 3
+                                    ht.lost = ht.lost + 1
+                                else
+                                    ht.drawn = ht.drawn + 1
+                                    at.drawn = at.drawn + 1
+                                    ht.pts = ht.pts + 1
+                                    at.pts = at.pts + 1
+                                end
+                            end
+                        end
+                    end
+
+                    if not user_team_id or hid == user_team_id or aid == user_team_id then
+                        local k = string.format("%d_%d_%d", date_int, hid, aid)
+                        if not seen[k] then
+                            seen[k] = true
+                            table.insert(mem_user_fixtures, {
+                                day = fd,
+                                month = fm,
+                                year = fy,
+                                date_int = date_int,
+                                match_time = mtime,
+                                home_team_id = hid,
+                                away_team_id = aid,
+                                home_name = get_tn(hid),
+                                away_name = get_tn(aid),
+                                comp_name = get_cn(compobjid, lid),
+                                is_home = (hid == user_team_id),
+                                home_goals = is_played and hg or nil,
+                                away_goals = is_played and ag or nil,
+                                played = is_played,
+                            })
+                        end
+                    end
+                end
+            end
+        end)
+
+        -- Leer UEFA Champions League (y fase liga europea) desde MainHubManager (59) + 0x160 -> +0xC0 -> +0x98 -> +0x20
+        pcall(function()
+            local function valid_ptr(p)
+                return type(p) == "number" and p >= 0x1000000 and p <= 0x7FFFFFFFFFFF and (p % 8) == 0
+            end
+            local ok_mh, mh_mgr = pcall(GetManagerObjByTypeId, 59)
+            if not ok_mh or not valid_ptr(mh_mgr) then return end
+            local p1 = MEMORY:ReadQword(mh_mgr + 0x160) or 0
+            if not valid_ptr(p1) then return end
+            local p2 = MEMORY:ReadQword(p1 + 0xC0) or 0
+            if not valid_ptr(p2) then return end
+            local p3 = MEMORY:ReadQword(p2 + 0x98) or 0
+            if not valid_ptr(p3) then return end
+            local arr_base = p3 + 0x20
+
+            local seen = {}
+            for _, existing_fx in ipairs(mem_user_fixtures) do
+                local k = string.format("%d_%d_%d", existing_fx.date_int or 0, existing_fx.home_team_id or 0, existing_fx.away_team_id or 0)
+                seen[k] = true
+            end
+            local seen_league_fx = {}
+            for lid_k, lf_list in pairs(mem_league_fixtures) do
+                seen_league_fx[lid_k] = {}
+                for _, lf in ipairs(lf_list) do
+                    local lk = string.format("%d_%d_%d", lf.date_int or 0, lf.home_team_id or 0, lf.away_team_id or 0)
+                    seen_league_fx[lid_k][lk] = true
+                end
+            end
+
+            for idx = 0, 220 do
+                local rec = arr_base + idx * 0x140
+                local matchday = MEMORY:ReadInt(rec + 0x00) or 0
+                local hg = MEMORY:ReadInt(rec + 0x08) or -1
+                local ag = MEMORY:ReadInt(rec + 0x14) or -1
+                local compobjid = MEMORY:ReadInt(rec + 0x2C) or 0
+                local date_int = MEMORY:ReadInt(rec + 0x38) or 0
+                local time_raw = MEMORY:ReadInt(rec + 0x3C) or -1
+                local lid = MEMORY:ReadInt(rec + 0xE0) or 0
+                local hid = MEMORY:ReadInt(rec + 0x138) or 0
+                local aid = MEMORY:ReadInt(rec + 0x13C) or 0
+
+                if date_int < 20200101 or date_int > 20991231 or compobjid <= 0 or compobjid > 10000 then
+                    break
+                end
+                if lid <= 0 or lid >= 10000 then
+                    if compobjid == 91 or compobjid == 223 then lid = 223
+                    elseif compobjid == 92 or compobjid == 224 then lid = 224
+                    elseif compobjid == 93 or compobjid == 225 then lid = 225
+                    end
+                end
+                if hid > 0 and aid > 0 and hid < 500000 and aid < 500000 then
+                    local is_played = (hg >= 0 and ag >= 0 and hg < 30 and ag < 30)
+                    local fy = math.floor(date_int / 10000)
+                    local fm = math.floor((date_int % 10000) / 100)
+                    local fd = date_int % 100
+                    local mtime = (time_raw >= 0 and time_raw <= 2400)
+                        and string.format("%02d:%02d", math.floor(time_raw / 100), time_raw % 100)
+                        or nil
+
+                    if lid > 0 and lid < 10000 then
+                        mem_league_fixtures[lid] = mem_league_fixtures[lid] or {}
+                        seen_league_fx[lid] = seen_league_fx[lid] or {}
+                        local lk = string.format("%d_%d_%d", date_int, hid, aid)
+                        if not seen_league_fx[lid][lk] then
+                            seen_league_fx[lid][lk] = true
+                            table.insert(mem_league_fixtures[lid], {
+                                matchday = matchday,
+                                day = fd,
+                                month = fm,
+                                year = fy,
+                                date_int = date_int,
+                                match_time = mtime or "",
+                                home_team_id = hid,
+                                away_team_id = aid,
+                                home_name = get_tn(hid),
+                                away_name = get_tn(aid),
+                                home_goals = is_played and hg or nil,
+                                away_goals = is_played and ag or nil,
+                                played = is_played,
+                            })
+                            mem_league_table[lid] = mem_league_table[lid] or {}
+                            local tbl = mem_league_table[lid]
+                            if not tbl[hid] then tbl[hid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
+                            if not tbl[aid] then tbl[aid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
+                            if is_played then
+                                local ht, at = tbl[hid], tbl[aid]
+                                ht.played = ht.played + 1
+                                at.played = at.played + 1
+                                ht.gf = ht.gf + hg
+                                ht.ga = ht.ga + ag
+                                at.gf = at.gf + ag
+                                at.ga = at.ga + hg
+                                if hg > ag then
+                                    ht.won = ht.won + 1
+                                    ht.pts = ht.pts + 3
+                                    at.lost = at.lost + 1
+                                elseif ag > hg then
+                                    at.won = at.won + 1
+                                    at.pts = at.pts + 3
+                                    ht.lost = ht.lost + 1
+                                else
+                                    ht.drawn = ht.drawn + 1
+                                    at.drawn = at.drawn + 1
+                                    ht.pts = ht.pts + 1
+                                    at.pts = at.pts + 1
+                                end
+                            end
+                        end
+                    end
+
+                    if not user_team_id or hid == user_team_id or aid == user_team_id then
+                        local k = string.format("%d_%d_%d", date_int, hid, aid)
+                        if not seen[k] then
+                            seen[k] = true
+                            table.insert(mem_user_fixtures, {
+                                day = fd,
+                                month = fm,
+                                year = fy,
+                                date_int = date_int,
+                                match_time = mtime,
+                                home_team_id = hid,
+                                away_team_id = aid,
+                                home_name = get_tn(hid),
+                                away_name = get_tn(aid),
+                                comp_name = get_cn(compobjid, lid),
+                                is_home = (hid == user_team_id),
+                                home_goals = is_played and hg or nil,
+                                away_goals = is_played and ag or nil,
+                                played = is_played,
+                            })
+                        end
+                    end
+                end
+            end
+        end)
+
+        -- Añadir también el próximo partido real en directo desde FixtureManager (48) si no está en el array de jugados
+        pcall(function()
+            local ok_fx, fx_mgr = pcall(GetManagerObjByTypeId, 48)
+            if not ok_fx or type(fx_mgr) ~= "number" or fx_mgr <= 0x10000 then return end
+            local nxt_comp = MEMORY:ReadInt(fx_mgr + 0x74) or 0
+            local nxt_date = MEMORY:ReadInt(fx_mgr + 0x80) or 0
+            local nxt_time = MEMORY:ReadInt(fx_mgr + 0x84) or -1
+            local nxt_home = MEMORY:ReadInt(fx_mgr + 0x180) or 0
+            local nxt_away = MEMORY:ReadInt(fx_mgr + 0x184) or 0
+            if nxt_date >= 20200101 and nxt_date <= 20991231 and nxt_home > 0 and nxt_away > 0
+                and nxt_home < 500000 and nxt_away < 500000
+                and user_team_id and (nxt_home == user_team_id or nxt_away == user_team_id) then
+                local dup = false
+                for _, existing_fx in ipairs(mem_user_fixtures) do
+                    if existing_fx.date_int == nxt_date and existing_fx.home_team_id == nxt_home and existing_fx.away_team_id == nxt_away then
+                        dup = true
+                        break
+                    end
+                end
+                if not dup then
+                    local fy = math.floor(nxt_date / 10000)
+                    local fm = math.floor((nxt_date % 10000) / 100)
+                    local fd = nxt_date % 100
+                    local mtime = (nxt_time >= 0 and nxt_time <= 2400)
+                        and string.format("%02d:%02d", math.floor(nxt_time / 100), nxt_time % 100)
+                        or nil
+                    table.insert(mem_user_fixtures, {
+                        day = fd,
+                        month = fm,
+                        year = fy,
+                        date_int = nxt_date,
+                        match_time = mtime,
+                        home_team_id = nxt_home,
+                        away_team_id = nxt_away,
+                        home_name = get_tn(nxt_home),
+                        away_name = get_tn(nxt_away),
+                        comp_name = get_cn(nxt_comp, 0),
+                        is_home = (nxt_home == user_team_id),
+                        home_goals = nil,
+                        away_goals = nil,
+                        played = false,
+                    })
+                end
+            end
+        end)
+
+        if #mem_user_fixtures > 0 then
+            table.sort(mem_user_fixtures, function(a, b) return (a.date_int or 0) < (b.date_int or 0) end)
+            fixtures = mem_user_fixtures
+            matchups = {}
+        end
+    end
+
+    local squad = collect_user_squad(user_team_id, cdate)
+
+    -- Clasificaciones en vivo de todas las ligas (leagues + leagueteamlinks) — solo en sync completo
     local standings = {}
+    local all_players_agg = {}
     local user_league_id = nil
-    if LE and LE.db then
+    local intl_teams = {}
+    local is_national_team = is_known_national_tid(user_team_id)
+    if is_full and LE and LE.db then
         local league_meta = {}
         local intl_leagues = { [78] = true, [2136] = true, [383] = true }
         local lg_tbl = LE.db:GetTable("leagues")
@@ -673,7 +1305,12 @@ local function export_career_state(trigger_event)
             while r > 0 do
                 local lid = rnum(r, "leagueid")
                 local tid = rnum(r, "teamid")
-                if lid > 0 and tid > 0 and not intl_leagues[lid] and tid ~= 111592 and tid ~= 131368 and tid ~= 112264 then
+                if lid > 0 and tid > 0 and intl_leagues[lid] then
+                    intl_teams[tid] = true
+                    if user_team_id and tid == user_team_id then
+                        is_national_team = true
+                    end
+                elseif lid > 0 and tid > 0 and not intl_leagues[lid] and tid ~= 111592 and tid ~= 131368 and tid ~= 112264 then
                     team_to_lid[tid] = lid
                     if not standings_by_lid[lid] then
                         local meta = league_meta[lid]
@@ -724,16 +1361,18 @@ local function export_career_state(trigger_event)
         end
 
         -- Líderes estadísticos por liga desde GetPlayersStats()
-        local all_players_agg = {}
         if GetPlayersStats then
             local gk_pids = {}
             local pl_tbl = LE.db:GetTable("players")
             if pl_tbl and pl_tbl.fields and pl_tbl.fields.playerid and pl_tbl.fields.preferredposition1 then
+                local get_pl_val = pl_tbl.GetRecordFieldValue
                 local pr = safe_first_record(pl_tbl)
                 while pr > 0 do
-                    local ok_p, ppid = pcall(function() return tonumber(pl_tbl:GetRecordFieldValue(pr, "playerid")) end)
-                    local ok_pos, ppos = pcall(function() return tonumber(pl_tbl:GetRecordFieldValue(pr, "preferredposition1")) end)
-                    if ok_p and ok_pos and ppid and ppos == 0 then
+                    local ok_p, pid_raw = pcall(get_pl_val, pl_tbl, pr, "playerid")
+                    local ok_pos, pos_raw = pcall(get_pl_val, pl_tbl, pr, "preferredposition1")
+                    local ppid = ok_p and tonumber(pid_raw) or nil
+                    local ppos = ok_pos and tonumber(pos_raw) or nil
+                    if ppid and ppos == 0 then
                         gk_pids[ppid] = true
                     end
                     pr = pl_tbl:GetNextValidRecord()
@@ -859,14 +1498,87 @@ local function export_career_state(trigger_event)
                 for lid, rows in pairs(per_league_rows) do
                     local lg = standings_by_lid[lid]
                     lg.leaders = {
-                        scorers = top_n(rows, "goals", 1, 15, false),
-                        assisters = top_n(rows, "assists", 1, 15, false),
-                        clean_sheets = top_n(rows, "clean_sheets", 1, 12, true),
-                        yellows = top_n(rows, "yellow_cards", 1, 12, false),
-                        reds = top_n(rows, "red_cards", 1, 12, false),
-                        ratings = top_n(rows, "avg_rating", 1, 12, false),
+                        scorers = top_n(rows, "goals", 1, 600, false),
+                        assisters = top_n(rows, "assists", 1, 600, false),
+                        clean_sheets = top_n(rows, "clean_sheets", 1, 600, true),
+                        yellows = top_n(rows, "yellow_cards", 1, 600, false),
+                        reds = top_n(rows, "red_cards", 1, 600, false),
+                        ratings = top_n(rows, "avg_rating", 1, 600, false),
                     }
                 end
+            end
+        end
+
+        -- Sobrescribir con clasificaciones reales en vivo calculadas desde el array de partidos en RAM
+        -- Si la competición (p.ej. UEFA Champions League lid=223) no existe en leagueteamlinks, crearla dinámicamente
+        for lid, mem_teams in pairs(mem_league_table) do
+            if not standings_by_lid[lid] then
+                local cname = (GetCompetitionNameByID and pcall(GetCompetitionNameByID, lid)) and GetCompetitionNameByID(lid) or nil
+                if not cname or cname == "" or cname:match("^C%d+$") then
+                    cname = (lid == 223 and "UEFA Champions League")
+                        or (lid == 224 and "UEFA Europa League")
+                        or (lid == 225 and "UEFA Conference League")
+                        or ("Competición #" .. tostring(lid))
+                end
+                local built_teams = {}
+                for tid, _ in pairs(mem_teams) do
+                    local tname = (GetTeamName and pcall(GetTeamName, tid)) and GetTeamName(tid) or ("Equipo #" .. tostring(tid))
+                    table.insert(built_teams, {
+                        team_id = tid,
+                        name = tname,
+                        pos = 0,
+                        played = 0,
+                        won = 0,
+                        drawn = 0,
+                        lost = 0,
+                        gf = 0,
+                        ga = 0,
+                        gd = 0,
+                        pts = 0,
+                    })
+                end
+                standings_by_lid[lid] = {
+                    league_id = lid,
+                    league_name = cname,
+                    is_women = false,
+                    teams = built_teams,
+                    leaders = nil,
+                    fixtures = {},
+                }
+            end
+            local lg = standings_by_lid[lid]
+            if lg and lg.teams then
+                local has_any_played = false
+                for _, st_t in pairs(mem_teams) do
+                    if st_t.played > 0 then has_any_played = true break end
+                end
+                if has_any_played then
+                    for _, tm in ipairs(lg.teams) do
+                        local mt = mem_teams[tm.team_id]
+                        if mt then
+                            tm.played = mt.played
+                            tm.won = mt.won
+                            tm.drawn = mt.drawn
+                            tm.lost = mt.lost
+                            tm.gf = mt.gf
+                            tm.ga = mt.ga
+                            tm.gd = mt.gf - mt.ga
+                            tm.pts = mt.pts
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Adjuntar jornadas completas de cada liga
+        for lid, lfix in pairs(mem_league_fixtures) do
+            local lg = standings_by_lid[lid]
+            if lg then
+                table.sort(lfix, function(a, b)
+                    if (a.matchday or 0) ~= (b.matchday or 0) then return (a.matchday or 0) < (b.matchday or 0) end
+                    return (a.date_int or 0) < (b.date_int or 0)
+                end)
+                lg.fixtures = lfix
             end
         end
 
@@ -889,7 +1601,7 @@ local function export_career_state(trigger_event)
     end
 
     local comp_progress = {}
-    if user_team_id and user_team_id > 0 and LE and LE.db then
+    if is_full and user_team_id and user_team_id > 0 and LE and LE.db then
         local cp_tbl = LE.db:GetTable("career_competitionprogress")
         if cp_tbl and cp_tbl.fields and cp_tbl.fields.teamid then
             local cpf = cp_tbl.fields
@@ -931,6 +1643,7 @@ local function export_career_state(trigger_event)
 
     local transfer_history = {}
     local ok_th, err_th = pcall(function()
+        if not is_full then return end
         if not (MEMORY and GetManagerObjByTypeId) then return end
         local mgr_id = ENUM_FCEGameModesFCECareerModeTransferManager or 127
         local ok_tm, transfer_mgr = pcall(GetManagerObjByTypeId, mgr_id)
@@ -940,12 +1653,16 @@ local function export_career_state(trigger_event)
         local neg_storage = MEMORY:ReadPointer(ptr1 + 0x8)
         if not neg_storage or neg_storage <= 0x10000 then return end
 
+        local function valid_ptr(p)
+            return type(p) == "number" and p > 0x10000 and p < 0x7FFFFFFFFFFF
+        end
+
         local function valid_vec(off, obj_size)
             local vec = MEMORY:ReadPointer(neg_storage + off)
-            if not vec or vec <= 0x10000 then return nil, nil end
+            if not valid_ptr(vec) then return nil, nil end
             local mBegin = MEMORY:ReadPointer(vec + 0x0)
             local mEnd = MEMORY:ReadPointer(vec + 0x8)
-            if not mBegin or not mEnd or mBegin <= 0x10000 or mEnd <= mBegin then return nil, nil end
+            if not valid_ptr(mBegin) or not valid_ptr(mEnd) or mEnd <= mBegin then return nil, nil end
             if (mEnd - mBegin) > (obj_size * 2500) then return nil, nil end
             return mBegin, mEnd
         end
@@ -989,11 +1706,11 @@ local function export_career_state(trigger_event)
                 if pid > 0 and bt > 0 and st > 0 then
                     local aBegin = MEMORY:ReadPointer(cur + 0x58)
                     local aEnd = MEMORY:ReadPointer(cur + 0x60)
-                    if aBegin and aEnd and aEnd > aBegin and aBegin > 0x10000 then
+                    if valid_ptr(aBegin) and valid_ptr(aEnd) and aEnd > aBegin and (aEnd - aBegin) >= 0xC and (aEnd - aBegin) <= 0x2000 then
                         local la = MEMORY:ReadChar(aEnd - 0xC + 0x8)
                         if la == 0 or la == 4 then
                             local ptr_arr = (la == 0) and MEMORY:ReadPointer(cur + 0x20) or MEMORY:ReadPointer(cur + 0x40)
-                            local fee = (ptr_arr and ptr_arr > 0x10000) and MEMORY:ReadInt(ptr_arr - 0x28 + 0xC) or 0
+                            local fee = valid_ptr(ptr_arr) and MEMORY:ReadInt(ptr_arr - 0x28 + 0xC) or 0
                             club_fees[string.format("T%d-%d-%d", pid, bt, st)] = math.max(0, fee or 0)
                         end
                     end
@@ -1044,7 +1761,7 @@ local function export_career_state(trigger_event)
                 if pid > 0 and bt > 0 and st > 0 then
                     local aBegin = MEMORY:ReadPointer(cur + 0x50)
                     local aEnd = MEMORY:ReadPointer(cur + 0x58)
-                    if aBegin and aEnd and aEnd > aBegin and aBegin > 0x10000 then
+                    if valid_ptr(aBegin) and valid_ptr(aEnd) and aEnd > aBegin and (aEnd - aBegin) >= 0xC and (aEnd - aBegin) <= 0x2000 then
                         local la = MEMORY:ReadChar(aEnd - 0xC + 0x8)
                         if la == 0 or la == 4 then
                             local d = MEMORY:ReadInt(aEnd - 0xC + 0x0)
@@ -1133,12 +1850,67 @@ local function export_career_state(trigger_event)
         end
     end
 
-    local ok_w, err_w = write_json_atomic(STATE_FILE, {
-        schema_version = 1,
+    -- Solo exportar player_links (24k registros) en sync completo o tras traspasos
+    local now_clock = (os and type(os.clock) == "function") and os.clock() or 0
+    local force_links = is_full and (
+        trigger_event == "ENTERED_HUB_FIRST_TIME"
+        or trigger_event == "ui_command"
+        or trigger_event == "sync_state"
+        or trigger_event == "autorun_init"
+        or trigger_event == "transfer_player"
+        or trigger_event == "sell_player"
+        or trigger_event == "loan_player"
+        or trigger_event == "manual"
+        or (not TOUCHLINE_LAST_LINKS_CLOCK or (now_clock - TOUCHLINE_LAST_LINKS_CLOCK) >= 120)
+    )
+    local player_links = nil
+    if force_links and LE and LE.db then
+        TOUCHLINE_LAST_LINKS_CLOCK = now_clock
+        player_links = {}
+        local tpl_all = LE.db:GetTable("teamplayerlinks")
+        if tpl_all and tpl_all.fields and tpl_all.fields.playerid and tpl_all.fields.teamid then
+            local has_jersey = tpl_all.fields.jerseynumber ~= nil
+            local get_val = tpl_all.GetRecordFieldValue
+            local seen_pid = {}
+            local r = safe_first_record(tpl_all)
+            while r > 0 do
+                local ok_p, pid_raw = pcall(get_val, tpl_all, r, "playerid")
+                local ok_t, tid_raw = pcall(get_val, tpl_all, r, "teamid")
+                local pid = ok_p and tonumber(pid_raw) or nil
+                local tid = ok_t and tonumber(tid_raw) or nil
+                if pid and tid and pid > 0 then
+                    -- Ignorar selecciones nacionales; 111592 = agentes libres
+                    if not is_known_national_tid(tid) and not intl_teams[tid] then
+                        local norm_tid = (tid == 111592) and 0 or tid
+                        if not seen_pid[pid] or norm_tid > 0 then
+                            seen_pid[pid] = true
+                            local jnum = 0
+                            if has_jersey and norm_tid > 0 then
+                                local ok_j, j_raw = pcall(get_val, tpl_all, r, "jerseynumber")
+                                local j = ok_j and tonumber(j_raw) or nil
+                                if j and j > 0 then jnum = j end
+                            end
+                            table.insert(player_links, {
+                                ea_player_id = pid,
+                                ea_team_id = norm_tid,
+                                jersey = jnum,
+                            })
+                        end
+                    end
+                end
+                r = tpl_all:GetNextValidRecord()
+            end
+        end
+    end
+
+    local payload = {
+        schema_version = 2,
         in_cm = true,
+        partial = not is_full,
         user_team_id = user_team_id,
         user_team_name = user_team_name,
         user_league_id = user_league_id,
+        is_national_team = is_national_team,
         transfer_budget = transfer_budget,
         career_date = cdate,
         trigger_event = trigger_event or "manual",
@@ -1146,11 +1918,15 @@ local function export_career_state(trigger_event)
         squad = squad,
         fixtures = fixtures,
         matchups = matchups,
-        standings = standings,
-        comp_progress = comp_progress,
-        transfer_history = transfer_history,
-        all_player_stats = all_player_stats,
-    })
+    }
+    if is_full then
+        payload.standings = standings
+        payload.comp_progress = comp_progress
+        payload.transfer_history = transfer_history
+        payload.all_player_stats = all_player_stats
+        payload.player_links = player_links
+    end
+    local ok_w, err_w = write_json_atomic(STATE_FILE, payload)
 
     if ok_w then
         log(string.format("Estado exportado (%s): %s (%d jugadores)", tostring(trigger_event), tostring(user_team_name), #squad))
@@ -1174,28 +1950,146 @@ local function export_match_result(trigger_event)
         if ok_t then user_team_id = tonumber(tid) end
     end
 
+    local user_team_name = nil
+    if user_team_id and GetTeamName then
+        local ok_tn, tn = pcall(GetTeamName, user_team_id)
+        if ok_tn then user_team_name = tn end
+    end
+
+    local cdate = get_current_cdate()
+    local cur_date_int = 0
+    if cdate and cdate.year and cdate.month and cdate.day then
+        local cy, cm, cd = tonumber(cdate.year), tonumber(cdate.month), tonumber(cdate.day)
+        if cy and cm and cd then
+            cur_date_int = cy * 10000 + cm * 100 + cd
+        end
+    end
+
+    local team_pids = {}
+    if user_team_id and GetPlayerIDSForTeam then
+        local ok_ids, res = pcall(GetPlayerIDSForTeam, user_team_id)
+        if ok_ids and type(res) == "table" then
+            team_pids = res
+        end
+    end
+
     local player_stats = {}
+    local player_names = {}
     if GetPlayersStats then
         local ok_s, all_stats = pcall(GetPlayersStats)
         if ok_s and type(all_stats) == "table" then
             for _, st in ipairs(all_stats) do
                 if not user_team_id or tonumber(st.teamid) == user_team_id then
                     table.insert(player_stats, st)
+                    local pid = tonumber(st.playerid)
+                    if pid and GetPlayerName and not player_names[tostring(pid)] then
+                        local ok_n, pn = pcall(GetPlayerName, pid)
+                        if ok_n and type(pn) == "string" and pn ~= "" then
+                            player_names[tostring(pid)] = pn
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local comp_names_raw = resolve_comp_names_map()
+    local comp_names = {}
+    for cid, cname in pairs(comp_names_raw) do
+        comp_names[tostring(cid)] = cname
+    end
+    for _, st in ipairs(player_stats) do
+        local cid = tonumber(st.compobjid or st.tournamentid or st.competitionid or st.compid or st.leagueid)
+        if cid and cid > 0 and not comp_names[tostring(cid)] then
+            local cn = nil
+            if GetCompetitionNameByObjID then
+                local ok_cn, v = pcall(GetCompetitionNameByObjID, cid)
+                if ok_cn and type(v) == "string" and v ~= "" and not v:match("^C%d+$") then cn = v end
+            end
+            if not cn and GetCompetitionNameByID then
+                local ok_cn, v = pcall(GetCompetitionNameByID, cid)
+                if ok_cn and type(v) == "string" and v ~= "" and not v:match("^C%d+$") then cn = v end
+            end
+            if cn then comp_names[tostring(cid)] = cn end
+        end
+    end
+
+    local match_minutes = {}
+    local max_pmrh_date = 0
+    if LE and LE.db then
+        local pmrh_tbl = LE.db:GetTable("career_playermatchratinghistory")
+        if pmrh_tbl and pmrh_tbl.fields and pmrh_tbl.fields.playerid and pmrh_tbl.fields.minsplayed then
+            local has_date = pmrh_tbl.fields.date ~= nil
+            local has_rating = pmrh_tbl.fields.rating ~= nil
+            local has_pos = pmrh_tbl.fields.position ~= nil
+            local get_m = pmrh_tbl.GetRecordFieldValue
+            local all_rows = {}
+            local r = safe_first_record(pmrh_tbl)
+            while r > 0 do
+                local ok_p, pid_raw = pcall(get_m, pmrh_tbl, r, "playerid")
+                local pid = ok_p and tonumber(pid_raw) or nil
+                if pid and (not next(team_pids) or team_pids[pid]) then
+                    local ok_mp, mp_raw = pcall(get_m, pmrh_tbl, r, "minsplayed")
+                    local mp = ok_mp and tonumber(mp_raw) or 0
+                    local d_int = 0
+                    if has_date then
+                        local ok_d, d_raw = pcall(get_m, pmrh_tbl, r, "date")
+                        d_int = (ok_d and tonumber(d_raw)) or 0
+                    end
+                    local rat = nil
+                    if has_rating then
+                        local ok_r, r_raw = pcall(get_m, pmrh_tbl, r, "rating")
+                        if ok_r then rat = tonumber(r_raw) end
+                    end
+                    local pos = nil
+                    if has_pos then
+                        local ok_pos, pos_raw = pcall(get_m, pmrh_tbl, r, "position")
+                        if ok_pos then pos = tonumber(pos_raw) end
+                    end
+                    if mp and mp > 0 then
+                        if d_int > max_pmrh_date then max_pmrh_date = d_int end
+                        table.insert(all_rows, {
+                            playerid = pid,
+                            date_int = d_int,
+                            minsplayed = mp,
+                            rating = rat,
+                            position = pos,
+                        })
+                    end
+                end
+                r = pmrh_tbl:GetNextValidRecord()
+            end
+            local target_d = (cur_date_int > 0 and max_pmrh_date == cur_date_int) and cur_date_int or max_pmrh_date
+            for _, row in ipairs(all_rows) do
+                if target_d == 0 or row.date_int == target_d then
+                    table.insert(match_minutes, row)
+                    local k = tostring(row.playerid)
+                    if GetPlayerName and not player_names[k] then
+                        local ok_n, pn = pcall(GetPlayerName, row.playerid)
+                        if ok_n and type(pn) == "string" and pn ~= "" then
+                            player_names[k] = pn
+                        end
+                    end
                 end
             end
         end
     end
 
     local ok_w = write_json_atomic(MATCH_RESULT_FILE, {
-        schema_version = 1,
+        schema_version = 2,
         source = "cm",
         trigger_event = trigger_event or "USER_MATCH_COMPLETED",
         user_team_id = user_team_id,
+        user_team_name = user_team_name,
+        career_date = cdate,
         updated_at = safe_time(),
+        comp_names = comp_names,
+        player_names = player_names,
+        match_minutes = match_minutes,
         player_stats = player_stats,
     })
     if ok_w then
-        log(string.format("Match result exportado (%d stats)", #player_stats))
+        log(string.format("Match result exportado (%d stats, %d mins)", #player_stats, #match_minutes))
     end
     return ok_w
 end
@@ -1316,6 +2210,22 @@ local function execute_single_command(cmd)
         if pid and val and SetPlayerFitness and IsInCM and IsInCM() then
             local clamped = math.max(5, math.min(95, math.floor(val)))
             local ok_f, err_f = pcall(SetPlayerFitness, pid, clamped)
+            if ok_f and clamped >= 75 and ok_json and json then
+                local raw_inj = read_file(ACTIVE_INJURIES_FILE)
+                if raw_inj and raw_inj ~= "" then
+                    local ok_i, parsed_i = pcall(json.decode, raw_inj)
+                    if ok_i and type(parsed_i) == "table" then
+                        local filtered = {}
+                        for _, entry in ipairs(parsed_i) do
+                            local epid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
+                            if epid and epid ~= pid then
+                                table.insert(filtered, (type(entry) == "table") and entry or { ea_player_id = epid, fitness = 5 })
+                            end
+                        end
+                        write_json_atomic(ACTIVE_INJURIES_FILE, filtered)
+                    end
+                end
+            end
             ok_exec = ok_f
             msg = ok_f and ("Fitness actualizado a " .. tostring(clamped)) or tostring(err_f)
             if ok_f then pcall(export_career_state, "set_fitness") end
@@ -1324,46 +2234,70 @@ local function execute_single_command(cmd)
         end
     elseif cmd.action == "set_fitness_batch" then
         local updates = cmd.payload and cmd.payload.updates
+        local active_list = cmd.payload and cmd.payload.active_injuries
         if type(updates) == "table" and SetPlayerFitness and IsInCM and IsInCM() then
-            local inj_map = {}
-            local raw_inj = read_file(ACTIVE_INJURIES_FILE)
-            if raw_inj and raw_inj ~= "" and ok_json and json then
-                local ok_i, parsed_i = pcall(json.decode, raw_inj)
-                if ok_i and type(parsed_i) == "table" then
-                    for _, idv in ipairs(parsed_i) do
-                        local n = tonumber(idv)
-                        if n then inj_map[n] = true end
-                    end
-                end
-            end
-
-            local count = 0
+            local dedup = {}
             for _, item in ipairs(updates) do
                 local pid = tonumber(item.ea_player_id)
                 local val = tonumber(item.fitness)
                 if pid and val then
-                    local clamped = math.max(5, math.min(95, math.floor(val)))
-                    local ok_f = pcall(SetPlayerFitness, pid, clamped)
-                    if ok_f then
-                        count = count + 1
-                        if clamped <= 15 then
-                            inj_map[pid] = true
+                    dedup[pid] = val
+                end
+            end
+            local count = 0
+            for pid, val in pairs(dedup) do
+                local clamped = math.max(5, math.min(95, math.floor(val)))
+                local ok_f = pcall(SetPlayerFitness, pid, clamped)
+                if ok_f then
+                    count = count + 1
+                end
+            end
+
+            if ok_json and json then
+                if type(active_list) == "table" then
+                    -- Lista autoritativa completa desde Touchline FC: elimina automáticamente cualquier jugador ya recuperado
+                    local list_out = {}
+                    for _, entry in ipairs(active_list) do
+                        local epid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
+                        local efit = (type(entry) == "table") and tonumber(entry.fitness) or 5
+                        if epid and epid > 0 then
+                            table.insert(list_out, {
+                                ea_player_id = epid,
+                                fitness = math.max(5, math.min(80, math.floor(efit or 5))),
+                            })
+                        end
+                    end
+                    write_json_atomic(ACTIVE_INJURIES_FILE, list_out)
+                else
+                    local inj_map = {}
+                    local raw_inj = read_file(ACTIVE_INJURIES_FILE)
+                    if raw_inj and raw_inj ~= "" then
+                        local ok_i, parsed_i = pcall(json.decode, raw_inj)
+                        if ok_i and type(parsed_i) == "table" then
+                            for _, entry in ipairs(parsed_i) do
+                                local epid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
+                                local efit = (type(entry) == "table") and tonumber(entry.fitness) or 5
+                                if epid then inj_map[epid] = efit or 5 end
+                            end
+                        end
+                    end
+                    for pid, val in pairs(dedup) do
+                        local clamped = math.max(5, math.min(95, math.floor(val)))
+                        if clamped <= 72 then
+                            inj_map[pid] = clamped
                         elseif clamped >= 80 then
                             inj_map[pid] = nil
                         end
                     end
+                    local list_out = {}
+                    for k, v in pairs(inj_map) do
+                        if v then table.insert(list_out, { ea_player_id = k, fitness = v }) end
+                    end
+                    write_json_atomic(ACTIVE_INJURIES_FILE, list_out)
                 end
             end
 
-            local list_out = {}
-            for k, v in pairs(inj_map) do
-                if v then table.insert(list_out, k) end
-            end
-            if ok_json and json then
-                write_json_atomic(ACTIVE_INJURIES_FILE, list_out)
-            end
-
-            ok_exec = count > 0
+            ok_exec = count > 0 or type(active_list) == "table"
             msg = ok_exec and ("Fitness actualizado en " .. tostring(count) .. " jugador(es)") or "Sin cambios de fitness"
             if ok_exec then pcall(export_career_state, "set_fitness_batch") end
         else
@@ -1518,8 +2452,12 @@ local function execute_single_command(cmd)
             msg = "Lista de dorsales inválida"
         end
     elseif cmd.action == "transfer_player" or cmd.action == "loan_player" or cmd.action == "sell_player" then
+        local intl_teams = collect_national_teams_map()
+        local function is_nat(tid)
+            return is_known_national_tid(tid) or (tid and intl_teams[tonumber(tid)] == true) or false
+        end
         local function resolve_live_player_team(pid, fallback_tid)
-            local found_tid = fallback_tid or 0
+            local found_tid = (fallback_tid and not is_nat(fallback_tid)) and fallback_tid or 0
             local tpl_tbl = LE and LE.db and LE.db:GetTable("teamplayerlinks")
             if tpl_tbl then
                 local r = safe_first_record(tpl_tbl)
@@ -1527,7 +2465,7 @@ local function execute_single_command(cmd)
                     local ok_p, cur_pid = pcall(function() return tonumber(tpl_tbl:GetRecordFieldValue(r, "playerid")) end)
                     if ok_p and cur_pid == pid then
                         local ok_t, tid = pcall(function() return tonumber(tpl_tbl:GetRecordFieldValue(r, "teamid")) end)
-                        if ok_t and tid and tid > 0 and tid ~= 111592 and (tid < 1300 or tid > 1499) then
+                        if ok_t and tid and tid > 0 and tid ~= 111592 and not is_nat(tid) then
                             found_tid = tid
                             break
                         end
@@ -1556,7 +2494,10 @@ local function execute_single_command(cmd)
             local release_clause = (cmd.payload and tonumber(cmd.payload.release_clause)) or -1
             if release_clause <= 0 then release_clause = -1 end
 
-            if pid and to_tid and TransferPlayer and IsInCM and IsInCM() then
+            if is_nat(to_tid) or is_nat(from_tid) then
+                ok_exec = false
+                msg = "Las selecciones nacionales no participan en traspasos ni cesiones."
+            elseif pid and to_tid and TransferPlayer and IsInCM and IsInCM() then
                 local total_cost = math.max(0, math.floor(fee + signing_bonus))
                 local cur_budget = nil
                 if GetUserTransferBudget then
@@ -1586,7 +2527,10 @@ local function execute_single_command(cmd)
             local to_tid = cmd.payload and tonumber(cmd.payload.to_team_id)
             local months = (cmd.payload and tonumber(cmd.payload.loan_months)) or 12
             local from_tid = resolve_live_player_team(pid, (cmd.payload and tonumber(cmd.payload.from_team_id)) or 0)
-            if pid and to_tid and LoanPlayer and IsInCM and IsInCM() then
+            if is_nat(to_tid) or is_nat(from_tid) then
+                ok_exec = false
+                msg = "Las selecciones nacionales no participan en cesiones."
+            elseif pid and to_tid and LoanPlayer and IsInCM and IsInCM() then
                 prepare_player_for_move(pid)
                 local ok_ln, err_ln = pcall(LoanPlayer, pid, to_tid, math.floor(months), -1, from_tid)
                 ok_exec = ok_ln
@@ -1602,7 +2546,10 @@ local function execute_single_command(cmd)
             local fee = (cmd.payload and tonumber(cmd.payload.fee)) or 0
             local wage = (cmd.payload and tonumber(cmd.payload.wage)) or 25000
             local years = (cmd.payload and tonumber(cmd.payload.contract_years)) or 4
-            if pid and to_tid and TransferPlayer and IsInCM and IsInCM() then
+            if is_nat(to_tid) or is_nat(from_tid) then
+                ok_exec = false
+                msg = "Las selecciones nacionales no participan en traspasos."
+            elseif pid and to_tid and TransferPlayer and IsInCM and IsInCM() then
                 local cur_budget = nil
                 if GetUserTransferBudget then
                     local ok_gb, gb = pcall(GetUserTransferBudget)
@@ -1654,6 +2601,200 @@ local function execute_single_command(cmd)
         local ok_inj, msg_inj = apply_injury_gameplay_params(freq_scale, sev_scale)
         ok_exec = ok_inj
         msg = msg_inj
+    elseif cmd.action == "edit_player" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        local fields = cmd.payload and cmd.payload.fields
+        local names = cmd.payload and cmd.payload.names
+        local jersey = cmd.payload and tonumber(cmd.payload.jersey)
+        local wage = cmd.payload and tonumber(cmd.payload.wage)
+        local function safe_set_string_field(tbl, record_addr, field_name, new_value)
+            if not (tbl and tbl.fields and MEMORY and MEMORY.WriteString and MEMORY.WriteBytes) then return false end
+            local fld = tbl.fields[field_name]
+            if not fld or not fld.fld_desc or not fld.fld_desc.depth then return false end
+            local addr = record_addr + (fld.offset or 0)
+            if addr <= 0x10000 then return false end
+            local max_len = math.floor(fld.fld_desc.depth / 8)
+            if max_len <= 1 then return false end
+            local s = tostring(new_value or "")
+            if #s >= max_len then
+                s = s:sub(1, max_len - 1)
+            end
+            local ok_w = pcall(function()
+                if #s > 0 then
+                    MEMORY:WriteString(addr, s)
+                end
+                local pad_len = max_len - #s
+                if pad_len > 0 then
+                    local zeros = {}
+                    for zi = 1, pad_len do zeros[zi] = 0 end
+                    MEMORY:WriteBytes(addr + #s, zeros)
+                end
+            end)
+            return ok_w
+        end
+        local ALLOWED_PLAYER_NUM_FIELDS = {
+            overallrating = true, potential = true, birthdate = true, modifier = true,
+            preferredposition1 = true, preferredposition2 = true, preferredposition3 = true, preferredposition4 = true,
+            height = true, weight = true, preferredfoot = true, skillmoves = true, weakfootabilitytypecode = true,
+            contractvaliduntil = true,
+            crossing = true, finishing = true, headingaccuracy = true, shortpassing = true, volleys = true,
+            defensiveawareness = true, standingtackle = true, slidingtackle = true,
+            dribbling = true, curve = true, freekickaccuracy = true, longpassing = true, ballcontrol = true,
+            shotpower = true, jumping = true, stamina = true, strength = true, longshots = true,
+            acceleration = true, sprintspeed = true, agility = true, reactions = true, balance = true,
+            aggression = true, interceptions = true, positioning = true, vision = true, penalties = true, composure = true,
+            gkdiving = true, gkhandling = true, gkkicking = true, gkpositioning = true, gkreflexes = true,
+            -- Campos de aspecto físico (preparados para edición visual futura)
+            hairtypecode = true, haircolorcode = true, hairstylecode = true,
+            facialhairtypecode = true, facialhaircolorcode = true,
+            shoetypecode = true, shoecolorcode1 = true, shoecolorcode2 = true, gkglovetypecode = true,
+            socklengthcode = true, jerseystylecode = true, jerseysleevelengthcode = true, jerseyfit = true, shortstyle = true,
+            tattoohead = true, tattoofront = true, tattooback = true,
+            tattooleftarm = true, tattoorightarm = true, tattooleftleg = true, tattoorightleg = true,
+        }
+        if pid and pid > 0 and LE and LE.db then
+            local applied_fields = 0
+            local pl_tbl = LE.db:GetTable("players")
+            if pl_tbl and pl_tbl.fields and type(fields) == "table" then
+                local r = safe_first_record(pl_tbl)
+                while r > 0 do
+                    local ok_p, cur_pid = pcall(function() return tonumber(pl_tbl:GetRecordFieldValue(r, "playerid")) end)
+                    if ok_p and cur_pid == pid then
+                        for k, v in pairs(fields) do
+                            local num_v = tonumber(v)
+                            if ALLOWED_PLAYER_NUM_FIELDS[k] and pl_tbl.fields[k] and num_v ~= nil then
+                                local ok_s = pcall(function() pl_tbl:SetRecordFieldValue(r, k, math.floor(num_v)) end)
+                                if ok_s then applied_fields = applied_fields + 1 end
+                            end
+                        end
+                        if fields.overallrating and pl_tbl.fields.modifier then
+                            pcall(function() pl_tbl:SetRecordFieldValue(r, "modifier", 0) end)
+                        end
+                        break
+                    end
+                    r = pl_tbl:GetNextValidRecord()
+                end
+            end
+            -- Escribir nombre, apellido, apodo y nombre en camiseta en editedplayernames sin usar FIELD:SetString (bugueado en LE)
+            if type(names) == "table" then
+                local has_any_name = (type(names.firstname) == "string" and names.firstname ~= "")
+                    or (type(names.surname) == "string" and names.surname ~= "")
+                    or (type(names.commonname) == "string" and names.commonname ~= "")
+                    or (type(names.playerjerseyname) == "string" and names.playerjerseyname ~= "")
+                if has_any_name then
+                    local epn_tbl = LE.db:GetTable("editedplayernames")
+                    if epn_tbl and epn_tbl.fields and epn_tbl.fields.playerid then
+                        local target_r = 0
+                        local r = safe_first_record(epn_tbl)
+                        while r > 0 do
+                            local ok_p, cur_pid = pcall(function() return tonumber(epn_tbl:GetRecordFieldValue(r, "playerid")) end)
+                            if ok_p and cur_pid == pid then
+                                target_r = r
+                                break
+                            end
+                            r = epn_tbl:GetNextValidRecord()
+                        end
+                        if target_r == 0 and LE and LE.db and MEMORY and MEMORY.WriteShort and MEMORY.WriteBytes then
+                            -- Replicar AddRecord en T3DB: localizar cabecera de editedplayernames y usar el siguiente slot libre
+                            local epn_hdr_addr = 0
+                            pcall(function()
+                                LE.db:LoadMeta()
+                                local db = LE.db:GetDBFromService()
+                                while db and db > 0x10000 do
+                                    local cur_tbl = LE.db:GetTableFromDB(db)
+                                    while cur_tbl and cur_tbl > 0x10000 do
+                                        if LE.db:GetT3DBTableName(cur_tbl) == "editedplayernames" then
+                                            epn_hdr_addr = cur_tbl
+                                            break
+                                        end
+                                        cur_tbl = LE.db:GetNextTable(cur_tbl)
+                                    end
+                                    if epn_hdr_addr > 0x10000 then break end
+                                    db = LE.db:GetNextDB(db)
+                                end
+                            end)
+                            if epn_hdr_addr > 0x10000 then
+                                local first_rec = MEMORY:ReadQword(epn_hdr_addr + 0x30) or 0
+                                local rec_size = MEMORY:ReadInt(epn_hdr_addr + 0x44) or 0
+                                local cap = MEMORY:ReadShort(epn_hdr_addr + 0x78) or 0
+                                local written = MEMORY:ReadShort(epn_hdr_addr + 0x7C) or 0
+                                if first_rec > 0x10000 and rec_size >= 32 and rec_size <= 512 and written >= 0 and written < cap then
+                                    local new_r = first_rec + (rec_size * written)
+                                    local ok_init = pcall(function()
+                                        local zeros = {}
+                                        for bi = 1, rec_size do zeros[bi] = 0 end
+                                        MEMORY:WriteBytes(new_r, zeros)
+                                        MEMORY:WriteShort(epn_hdr_addr + 0x7C, written + 1)
+                                    end)
+                                    if ok_init then
+                                        target_r = new_r
+                                        pcall(function() epn_tbl:SetRecordFieldValue(target_r, "playerid", pid) end)
+                                    end
+                                end
+                            end
+                        end
+                        if target_r > 0x10000 then
+                            if type(names.firstname) == "string" and safe_set_string_field(epn_tbl, target_r, "firstname", names.firstname) then
+                                applied_fields = applied_fields + 1
+                            end
+                            if type(names.surname) == "string" and safe_set_string_field(epn_tbl, target_r, "surname", names.surname) then
+                                applied_fields = applied_fields + 1
+                            end
+                            if type(names.commonname) == "string" and safe_set_string_field(epn_tbl, target_r, "commonname", names.commonname) then
+                                applied_fields = applied_fields + 1
+                            end
+                            if type(names.playerjerseyname) == "string" and safe_set_string_field(epn_tbl, target_r, "playerjerseyname", names.playerjerseyname) then
+                                applied_fields = applied_fields + 1
+                            end
+                        end
+                    end
+                end
+            end
+            if jersey and jersey >= 1 and jersey <= 99 then
+                local user_tid = (GetUserTeamID and tonumber(GetUserTeamID())) or 0
+                local tpl = LE.db:GetTable("teamplayerlinks")
+                if tpl and tpl.fields and tpl.fields.playerid and tpl.fields.jerseynumber then
+                    local r = safe_first_record(tpl)
+                    while r > 0 do
+                        local ok_p, cur_pid = pcall(function() return tonumber(tpl:GetRecordFieldValue(r, "playerid")) end)
+                        local ok_t, cur_tid = pcall(function() return tonumber(tpl:GetRecordFieldValue(r, "teamid")) end)
+                        if ok_p and cur_pid == pid and (user_tid <= 0 or (ok_t and cur_tid == user_tid)) then
+                            local ok_j = pcall(function() tpl:SetRecordFieldValue(r, "jerseynumber", math.floor(jersey)) end)
+                            if ok_j then applied_fields = applied_fields + 1 end
+                            break
+                        end
+                        r = tpl:GetNextValidRecord()
+                    end
+                end
+            end
+            if wage and wage > 0 then
+                local cpc = LE.db:GetTable("career_playercontract")
+                if cpc and cpc.fields and cpc.fields.playerid then
+                    local f_w = cpc.fields.wage and "wage" or (cpc.fields.weeklywage and "weeklywage") or nil
+                    if f_w then
+                        local r = safe_first_record(cpc)
+                        while r > 0 do
+                            local ok_p, cur_pid = pcall(function() return tonumber(cpc:GetRecordFieldValue(r, "playerid")) end)
+                            if ok_p and cur_pid == pid then
+                                local ok_w = pcall(function() cpc:SetRecordFieldValue(r, f_w, math.floor(wage)) end)
+                                if ok_w then applied_fields = applied_fields + 1 end
+                                break
+                            end
+                            r = cpc:GetNextValidRecord()
+                        end
+                    end
+                end
+            end
+            ok_exec = applied_fields > 0
+            msg = ok_exec
+                and string.format("Jugador #%d editado (%d campos aplicados en EA FC 25)", pid, applied_fields)
+                or "No se pudo localizar el jugador o ningún campo modificable"
+            if ok_exec then
+                pcall(export_career_state, "edit_player", false)
+            end
+        else
+            msg = "Falta ea_player_id o LE.db no está disponible"
+        end
     end
 
     write_json_atomic(COMMAND_ACK_FILE, {
@@ -1696,42 +2837,63 @@ local function process_pending_command()
     return false
 end
 
--- Punto de entrada según modo de invocación (desde autorun o manual en Lua Engine)
-local mode = TOUCHLINE_BRIDGE_MODE or "manual"
-local ev_name = TOUCHLINE_TRIGGER_EVENT or "manual"
-
-if mode == "command_check" then
-    process_pending_command()
-elseif mode == "match_completed" then
-    export_match_result(ev_name)
-    export_career_state(ev_name)
-else
-    -- No ejecutar mutaciones pendientes durante POST_LOAD_PREPARE ni autorun_init
-    if ev_name ~= "POST_LOAD_PREPARE" and ev_name ~= "autorun_init" then
-        process_pending_command()
-    end
-    -- Aplicar automáticamente ajuste realista de lesiones (1.5x freq, 0.45x gravedad) una vez por sesión al entrar al HUB
-    if (ev_name == "ENTERED_HUB_FIRST_TIME" or ev_name == "DAY_PASSED") and not TOUCHLINE_INJURY_TUNED then
-        TOUCHLINE_INJURY_TUNED = true
-        pcall(apply_injury_gameplay_params, 1.5, 0.45)
-    end
-    -- Mantener fitness en 5 para los jugadores actualmente lesionados al avanzar días o entrar en pre-partido
-    if (ev_name == "DAY_PASSED" or ev_name == "ABOUT_TO_ENTER_PREMATCH")
-        and SetPlayerFitness and IsInCM and IsInCM() and ok_json and json then
-        local raw_inj = read_file(ACTIVE_INJURIES_FILE)
-        if raw_inj and raw_inj ~= "" then
-            local ok_i, parsed_i = pcall(json.decode, raw_inj)
-            if ok_i and type(parsed_i) == "table" then
-                for _, idv in ipairs(parsed_i) do
-                    local pid = tonumber(idv)
-                    if pid then pcall(SetPlayerFitness, pid, 5) end
-                end
-            end
+local function apply_active_injuries_fitness()
+    if not (SetPlayerFitness and IsInCM and IsInCM() and ok_json and json) then return end
+    local raw_inj = read_file(ACTIVE_INJURIES_FILE)
+    if not raw_inj or raw_inj == "" or raw_inj == "[]" then return end
+    local ok_i, parsed_i = pcall(json.decode, raw_inj)
+    if not ok_i or type(parsed_i) ~= "table" then return end
+    for _, entry in ipairs(parsed_i) do
+        local pid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
+        local fit = (type(entry) == "table") and tonumber(entry.fitness) or 5
+        if pid then
+            pcall(SetPlayerFitness, pid, math.max(5, math.min(80, math.floor(fit or 5))))
         end
     end
-    export_career_state(ev_name)
 end
 
-if mode == "manual" and not TOUCHLINE_SILENT then
-    pcall(MessageBox, "Touchline FC", "Sincronización completada.\nArchivo:\n" .. STATE_FILE)
+-- Entrada cacheable en RAM para evitar releer/recompilar touchline_bridge.lua desde disco en cada evento
+function TOUCHLINE_RUN(mode, ev_name)
+    mode = mode or "manual"
+    ev_name = ev_name or "manual"
+
+    if mode == "command_check" then
+        process_pending_command()
+    elseif mode == "fitness_only" then
+        apply_active_injuries_fitness()
+    elseif mode == "match_completed" then
+        export_match_result(ev_name)
+        export_career_state(ev_name, false)
+    elseif mode == "match_completed_full" then
+        export_match_result(ev_name)
+        export_career_state(ev_name, true)
+    elseif mode == "fast_sync" then
+        process_pending_command()
+        if ev_name == "DAY_PASSED" or ev_name == "ABOUT_TO_ENTER_PREMATCH" then
+            apply_active_injuries_fitness()
+        end
+        export_career_state(ev_name, false)
+    else
+        -- Modo completo ("sync", "manual", "autorun_init", etc.)
+        if ev_name ~= "POST_LOAD_PREPARE" and ev_name ~= "autorun_init" then
+            process_pending_command()
+        end
+        if (ev_name == "ENTERED_HUB_FIRST_TIME" or ev_name == "DAY_PASSED") and not TOUCHLINE_INJURY_TUNED then
+            TOUCHLINE_INJURY_TUNED = true
+            pcall(apply_injury_gameplay_params, 1.15, 0.50)
+        end
+        if ev_name == "DAY_PASSED" or ev_name == "ABOUT_TO_ENTER_PREMATCH" then
+            apply_active_injuries_fitness()
+        end
+        export_career_state(ev_name, true)
+    end
+end
+
+if not TOUCHLINE_AUTORUN_LOAD_ONLY then
+    local mode = TOUCHLINE_BRIDGE_MODE or "manual"
+    local ev_name = TOUCHLINE_TRIGGER_EVENT or "manual"
+    TOUCHLINE_RUN(mode, ev_name)
+    if mode == "manual" and not TOUCHLINE_SILENT then
+        pcall(MessageBox, "Touchline FC", "Sincronización completada.\nArchivo:\n" .. STATE_FILE)
+    end
 end

@@ -24,12 +24,19 @@ import type {
   LeagueChampionRow,
   LeagueSummary,
   LiveEditorInfo,
+  LiveFixture,
   LiveLeagueStanding,
   LiveSquadPlayer,
+  PendingTransferRow,
   PlayerInjury,
+  PlayerMatchMinuteRecord,
+  PlayerMedicalProfile,
+  PlayerMovementRow,
   PlayerPromise,
   PlayerRow,
   PlayerSeasonHistoryRow,
+  PlayedMatchRow,
+  PriorClubSeasonStat,
   RushRecoveryResponse,
   TeamSummary,
 } from "./types/career";
@@ -170,11 +177,19 @@ function normalizeMoraleValue(raw: number | null | undefined, fallbackScore: num
 }
 
 function getLiveMinutes(p: LiveSquadPlayer): number {
+  const exactSum = (p.match_minutes ?? []).reduce((acc, m) => acc + (m.mins || 0), 0);
   if (typeof p.minutes_played === "number" && p.minutes_played > 0) {
-    return p.minutes_played;
+    return (p.match_minutes?.length ?? 0) >= (p.apps ?? 0) && exactSum > p.minutes_played
+      ? exactSum
+      : p.minutes_played;
+  }
+  if (exactSum > 0) {
+    return exactSum;
   }
   const apps = p.apps ?? 0;
-  return apps > 0 ? apps * 76 : 0;
+  if (apps <= 0) return 0;
+  const perApp = p.position_id === 0 ? 90 : (p.squad_role && p.squad_role <= 2 ? 86 : 76);
+  return apps * perApp;
 }
 
 function getLiveXg(p: LiveSquadPlayer): string {
@@ -231,8 +246,10 @@ type HubTab =
   | "club"
   | "inbox"
   | "squad"
-  | "calendar"
   | "market"
+  | "club_info"
+  | "career"
+  | "calendar"
   | "leagues"
   | "rules";
 
@@ -412,9 +429,11 @@ export function App() {
     "standings" | "history" | "directory"
   >("standings");
   const [standingsLeagueId, setStandingsLeagueId] = useState<number | null>(null);
+  const [leaguesScope, setLeaguesScope] = useState<"mine" | "others">("mine");
   const [leaderCategory, setLeaderCategory] = useState<
     "scorers" | "assisters" | "clean_sheets" | "yellows" | "reds" | "ratings"
   >("scorers");
+  const [selectedMatchday, setSelectedMatchday] = useState<number | null>(null);
   const [historySeasons, setHistorySeasons] = useState<string[]>([]);
   const [selectedHistorySeason, setSelectedHistorySeason] = useState<string>("");
   const [historyStandings, setHistoryStandings] = useState<LiveLeagueStanding[]>([]);
@@ -429,23 +448,179 @@ export function App() {
   >("all");
   const [playerPromises, setPlayerPromises] = useState<PlayerPromise[]>([]);
   const [playerInjuries, setPlayerInjuries] = useState<PlayerInjury[]>([]);
+  const [medicalProfilesMap, setMedicalProfilesMap] = useState<Map<number, PlayerMedicalProfile>>(
+    () => new Map()
+  );
+  const [isDbTeamNational, setIsDbTeamNational] = useState<boolean>(false);
+  const isManagingNationalTeam = Boolean(liveState?.is_national_team) || isDbTeamNational;
   const [showInfirmary, setShowInfirmary] = useState<boolean>(false);
   const [detailSeasonHistory, setDetailSeasonHistory] = useState<PlayerSeasonHistoryRow[]>([]);
+  const [detailMovements, setDetailMovements] = useState<PlayerMovementRow[]>([]);
+  const [detailMatchMinutes, setDetailMatchMinutes] = useState<PlayerMatchMinuteRecord[]>([]);
+  const [playedMatches, setPlayedMatches] = useState<PlayedMatchRow[]>([]);
+  const [cachedFixtures, setCachedFixtures] = useState<LiveFixture[]>([]);
+  const [cachedStandings, setCachedStandings] = useState<LiveLeagueStanding[]>([]);
+  const [selectedPlayedMatch, setSelectedPlayedMatch] = useState<PlayedMatchRow | null>(null);
+  const [calCtxMenu, setCalCtxMenu] = useState<{
+    x: number;
+    y: number;
+    fx: LiveFixture;
+    pm: PlayedMatchRow | null;
+  } | null>(null);
+  const [editingFixture, setEditingFixture] = useState<{
+    oldDateInt: number;
+    homeTeamId: number;
+    awayTeamId: number;
+    homeName: string;
+    awayName: string;
+    dateStr: string;
+    matchTime: string;
+    compName: string;
+    homeGoals: string;
+    awayGoals: string;
+    played: boolean;
+  } | null>(null);
+  const [addingFixture, setAddingFixture] = useState<{
+    dateStr: string;
+    matchTime: string;
+    compName: string;
+    rivalSearch: string;
+    rivalTeamId: number;
+    rivalName: string;
+    isHome: boolean;
+    homeGoals: string;
+    awayGoals: string;
+    played: boolean;
+    linkLiveStats: boolean;
+  } | null>(null);
+  const [calDayMenu, setCalDayMenu] = useState<{
+    x: number;
+    y: number;
+    dateStr: string;
+  } | null>(null);
+  const [editPlayerModal, setEditPlayerModal] = useState<{
+    player: PlayerRow;
+    isOwnSquad: boolean;
+    tab: "info" | "stats" | "appearance";
+    firstName: string;
+    lastName: string;
+    commonName: string;
+    jerseyName: string;
+    birthYear: number;
+    birthMonthDay: string;
+    ovr: number;
+    pot: number;
+    positionId: number;
+    height: number;
+    weight: number;
+    preferredFoot: number;
+    skillMoves: number;
+    weakFoot: number;
+    jersey: number;
+    wage: number;
+    contractUntil: number;
+    attrs: Record<string, number>;
+    saving: boolean;
+  } | null>(null);
+  const careerOpenRef = useRef<boolean>(false);
+  const matchSyncSeasonRef = useRef<string>("2025/26");
+  const [pendingTransfers, setPendingTransfers] = useState<PendingTransferRow[]>([]);
+  const pendingTransferByPid = useMemo(() => {
+    const map = new Map<number, PendingTransferRow>();
+    for (const pt of pendingTransfers) {
+      if (!map.has(pt.ea_player_id)) {
+        map.set(pt.ea_player_id, pt);
+      }
+    }
+    return map;
+  }, [pendingTransfers]);
+  const [priorClubStatsMap, setPriorClubStatsMap] = useState<Map<number, PriorClubSeasonStat>>(
+    () => new Map()
+  );
+
+  function getClubScopedStats(p: LiveSquadPlayer) {
+    const prior = priorClubStatsMap.get(p.playerid);
+    const rawApps = p.apps ?? 0;
+    const rawMins = getLiveMinutes(p);
+    const rawGoals = p.goals ?? 0;
+    const rawAssists = p.assists ?? 0;
+    const rawXg = Number(getLiveXg(p));
+    const rawYc = p.yellow_cards ?? 0;
+    const rawRc = p.red_cards ?? 0;
+    if (!prior || prior.apps <= 0) {
+      return {
+        apps: rawApps,
+        minutes: rawMins,
+        goals: rawGoals,
+        assists: rawAssists,
+        xg: rawXg,
+        avgRating: p.avg_rating ?? null,
+        yellowCards: rawYc,
+        redCards: rawRc,
+        prior: null as PriorClubSeasonStat | null,
+      };
+    }
+    const apps = Math.max(0, rawApps - prior.apps);
+    const minutes = apps > 0 ? Math.max(0, rawMins - prior.minutes_played) : 0;
+    const goals = Math.max(0, rawGoals - prior.goals);
+    const assists = Math.max(0, rawAssists - prior.assists);
+    const xg = apps > 0 ? Math.max(0, rawXg - prior.xg) : 0;
+    const yellowCards = Math.max(0, rawYc - prior.yellow_cards);
+    const redCards = Math.max(0, rawRc - prior.red_cards);
+    const rawWeighted = (p.avg_rating ?? 0) * rawApps;
+    const avgRating =
+      apps > 0 && p.avg_rating
+        ? Math.max(0, (rawWeighted - prior.avg_rating_weighted) / apps)
+        : null;
+    return {
+      apps,
+      minutes,
+      goals,
+      assists,
+      xg,
+      avgRating,
+      yellowCards,
+      redCards,
+      prior,
+    };
+  }
   const [transferHistory, setTransferHistory] = useState<ClubTransferHistoryRow[]>([]);
   const [marketViewMode, setMarketViewMode] = useState<"market" | "history">("market");
   const [transferHistorySeason, setTransferHistorySeason] = useState<string>("");
   const [transferHistoryScope, setTransferHistoryScope] = useState<"all" | "club">("all");
   const [marketRefreshTick, setMarketRefreshTick] = useState<number>(0);
 
+  function getRemainingInjuryDays(inj: PlayerInjury): number {
+    const cd = liveState?.career_date;
+    if (cd && inj.expected_return_date) {
+      const parts = inj.expected_return_date.trim().split("/");
+      if (parts.length === 3) {
+        const rd = Number(parts[0]);
+        const rm = Number(parts[1]);
+        const ry = Number(parts[2]);
+        if (rd > 0 && rm > 0 && ry > 0) {
+          const curUtc = Date.UTC(cd.year, cd.month - 1, cd.day);
+          const retUtc = Date.UTC(ry, rm - 1, rd);
+          const diff = Math.round((retUtc - curUtc) / 86_400_000);
+          return Math.max(0, Math.min(inj.duration_days, diff));
+        }
+      }
+    }
+    return Math.max(0, inj.remaining_days ?? inj.duration_days);
+  }
+
   const activeInjuriesMap = useMemo(() => {
     const map = new Map<number, PlayerInjury>();
     for (const inj of playerInjuries) {
       if (inj.status === "active" && !map.has(inj.ea_player_id)) {
-        map.set(inj.ea_player_id, inj);
+        const rem = getRemainingInjuryDays(inj);
+        if (rem > 0) {
+          map.set(inj.ea_player_id, { ...inj, remaining_days: rem });
+        }
       }
     }
     return map;
-  }, [playerInjuries]);
+  }, [playerInjuries, liveState?.career_date?.day, liveState?.career_date?.month, liveState?.career_date?.year]);
 
   const [incomingTransferModal, setIncomingTransferModal] = useState<{
     msg: InboxMessage;
@@ -531,6 +706,73 @@ export function App() {
     return `${startY}/${String((startY + 1) % 100).padStart(2, "0")}`;
   }
 
+  function isTransferWindowOpen(month: number, day = 15): boolean {
+    return month === 1 || (month === 6 && day >= 15) || month === 7 || month === 8;
+  }
+
+  function getNextTransferWindow(
+    cd?: { day: number; month: number; year: number } | null
+  ): {
+    open: boolean;
+    hasDate: boolean;
+    label: string;
+    effectiveDate: string;
+    effectiveDateInt: number;
+    agreedDate: string;
+  } {
+    if (!cd) {
+      return {
+        open: false,
+        hasDate: false,
+        label: "Sincroniza FC 25",
+        effectiveDate: "próxima ventana",
+        effectiveDateInt: 0,
+        agreedDate: "",
+      };
+    }
+    const { day, month, year } = cd;
+    const agreedDate = `${day}/${month}/${year}`;
+    if (isTransferWindowOpen(month, day)) {
+      const label = month === 1 ? `Enero ${year}` : `Verano ${year}`;
+      return {
+        open: true,
+        hasDate: true,
+        label,
+        effectiveDate: agreedDate,
+        effectiveDateInt: year * 10000 + month * 100 + day,
+        agreedDate,
+      };
+    }
+    if ((month >= 2 && month <= 5) || (month === 6 && day < 15)) {
+      return {
+        open: false,
+        hasDate: true,
+        label: `Verano (15/6/${year})`,
+        effectiveDate: `15/6/${year}`,
+        effectiveDateInt: year * 10000 + 615,
+        agreedDate,
+      };
+    }
+    return {
+      open: false,
+      hasDate: true,
+      label: `Enero (1/1/${year + 1})`,
+      effectiveDate: `1/1/${year + 1}`,
+      effectiveDateInt: (year + 1) * 10000 + 101,
+      agreedDate,
+    };
+  }
+
+  async function refreshPendingTransfers() {
+    if (!overview) return;
+    try {
+      const list = await invoke<PendingTransferRow[]>("list_pending_transfers");
+      setPendingTransfers(list);
+    } catch {
+      // ignore
+    }
+  }
+
   async function refreshTransferHistory() {
     if (!overview) return;
     try {
@@ -554,6 +796,11 @@ export function App() {
     wage: number;
     transferType: string;
     notes?: string;
+    contractYears?: number;
+    loanMonths?: number;
+    buyOptionType?: string;
+    buyOptionFee?: number;
+    sellOnPct?: number;
   }) {
     if (!overview) return;
     const cd = liveState?.career_date;
@@ -572,6 +819,11 @@ export function App() {
         wage: entry.wage,
         transferType: entry.transferType,
         notes: entry.notes ?? "",
+        contractYears: entry.contractYears ?? null,
+        loanMonths: entry.loanMonths ?? null,
+        buyOptionType: entry.buyOptionType ?? null,
+        buyOptionFee: entry.buyOptionFee ?? null,
+        sellOnPct: entry.sellOnPct ?? null,
       });
       await refreshTransferHistory();
       setMarketRefreshTick((t) => t + 1);
@@ -614,13 +866,50 @@ export function App() {
     }
   }
 
-  async function applyInjuryBridgeFitness(injuredIds: number[], recoveredIds: number[]) {
-    const updates = [
-      ...injuredIds.map((pid) => ({ ea_player_id: pid, fitness: 5 })),
+  async function refreshMedicalProfiles(squadList?: LiveSquadPlayer[]) {
+    if (!overview) return;
+    const targetSquad = squadList ?? liveState?.squad ?? [];
+    if (targetSquad.length === 0) return;
+    try {
+      const profs = await invoke<PlayerMedicalProfile[]>("get_squad_medical_profiles", {
+        squad: targetSquad,
+      });
+      const map = new Map<number, PlayerMedicalProfile>();
+      for (const pr of profs) map.set(pr.ea_player_id, pr);
+      setMedicalProfilesMap(map);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function applyInjuryBridgeFitness(
+    activeInjuries: PlayerInjury[],
+    recoveredIds: number[],
+    overrideUpdates?: Array<{ ea_player_id: number; fitness: number }>
+  ) {
+    const nonInfiltratedActive = activeInjuries.filter((inj) => !inj.is_infiltrated);
+    const infiltratedIds = activeInjuries
+      .filter((inj) => inj.is_infiltrated)
+      .map((inj) => inj.ea_player_id);
+    const updates = overrideUpdates ?? [
+      ...nonInfiltratedActive.map((inj) => ({
+        ea_player_id: inj.ea_player_id,
+        fitness: Math.max(5, Math.min(80, inj.fitness_impact || 5)),
+      })),
+      ...infiltratedIds.map((pid) => ({ ea_player_id: pid, fitness: 95 })),
       ...recoveredIds.map((pid) => ({ ea_player_id: pid, fitness: 95 })),
     ];
-    if (updates.length === 0) return;
-    await sendBridgeAction("set_fitness_batch", { updates });
+    if (updates.length === 0 && nonInfiltratedActive.length === 0) return;
+    const ok = await sendBridgeAction("set_fitness_batch", {
+      updates,
+      active_injuries: nonInfiltratedActive.map((inj) => ({
+        ea_player_id: inj.ea_player_id,
+        fitness: Math.max(5, Math.min(80, inj.fitness_impact || 5)),
+      })),
+    });
+    if (ok && recoveredIds.length > 0) {
+      await invoke("mark_injuries_fitness_restored", { eaPlayerIds: recoveredIds }).catch(() => {});
+    }
   }
 
   async function refreshInbox() {
@@ -639,23 +928,48 @@ export function App() {
   }
 
   useEffect(() => {
+    careerOpenRef.current = Boolean(overview);
+    matchSyncSeasonRef.current = getCurrentSeasonLabel();
     if (overview) {
       refreshInbox();
       refreshPromises();
       refreshInjuries();
       refreshTransferHistory();
+      refreshPendingTransfers();
+      invoke<PlayedMatchRow[]>("list_played_matches", { seasonLabel: null })
+        .then(setPlayedMatches)
+        .catch(() => setPlayedMatches([]));
+      invoke<LiveFixture[]>("sync_career_fixtures_cache", {
+        seasonLabel: getCurrentSeasonLabel(),
+        fixtures: [],
+      })
+        .then(setCachedFixtures)
+        .catch(() => {});
+      invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
+        seasonLabel: getCurrentSeasonLabel(),
+        standings: [],
+      })
+        .then(setCachedStandings)
+        .catch(() => {});
     } else {
       setInboxMessages([]);
       setSelectedInboxId(null);
       setPlayerPromises([]);
       setPlayerInjuries([]);
       setTransferHistory([]);
+      setPendingTransfers([]);
+      setPlayedMatches([]);
+      setCachedFixtures([]);
+      setCachedStandings([]);
+      setSelectedPlayedMatch(null);
     }
-  }, [overview]);
+  }, [overview, liveState?.career_date?.year, liveState?.career_date?.month]);
 
   useEffect(() => {
     if (!overview || !detailPlayer) {
       setDetailSeasonHistory([]);
+      setDetailMovements([]);
+      setDetailMatchMinutes([]);
       return;
     }
     invoke<PlayerSeasonHistoryRow[]>("get_player_season_history", {
@@ -663,40 +977,160 @@ export function App() {
     })
       .then(setDetailSeasonHistory)
       .catch(() => setDetailSeasonHistory([]));
-  }, [overview, detailPlayer?.ea_player_id]);
-
-  useEffect(() => {
-    if (!overview || !liveState?.in_cm || liveState.squad.length === 0) return;
-    const seasonLabel = getCurrentSeasonLabel();
-    invoke("save_player_season_snapshot", {
-      squad: liveState.squad,
-      seasonLabel,
-      eaTeamId: liveState.user_team_id ?? 0,
-      teamName: liveState.user_team_name ?? overview.career_name ?? "Mi Club",
-    }).catch(() => {});
-  }, [overview, liveState?.in_cm, liveState?.squad, liveState?.career_date?.year, liveState?.career_date?.month]);
-
-  useEffect(() => {
-    if (!overview || !liveState?.in_cm || !liveState.all_player_stats?.length) return;
-    invoke("save_all_players_season_snapshot", {
-      entries: liveState.all_player_stats,
-      seasonLabel: getCurrentSeasonLabel(),
-    }).catch(() => {});
-  }, [overview, liveState?.in_cm, liveState?.all_player_stats]);
-
-  useEffect(() => {
-    if (!overview || !liveState?.in_cm || !liveState.transfer_history?.length) return;
-    invoke<ClubTransferHistoryRow[]>("sync_live_transfer_history", {
-      items: liveState.transfer_history,
-      seasonLabel: getCurrentSeasonLabel(),
-      userTeamId: liveState.user_team_id ?? null,
+    invoke<PlayerMovementRow[]>("list_player_movements", {
+      eaPlayerId: detailPlayer.ea_player_id,
     })
-      .then((list) => {
-        setTransferHistory(list);
+      .then(setDetailMovements)
+      .catch(() => setDetailMovements([]));
+    invoke<PlayerMatchMinuteRecord[]>("get_player_match_minutes_history", {
+      eaPlayerId: detailPlayer.ea_player_id,
+      seasonLabel: null,
+    })
+      .then(setDetailMatchMinutes)
+      .catch(() => setDetailMatchMinutes([]));
+  }, [overview, detailPlayer?.ea_player_id, transferHistory.length, marketRefreshTick, playedMatches.length]);
+
+  useEffect(() => {
+    if (!overview || !liveState?.in_cm) return;
+    let cancelled = false;
+    const seasonLabel = getCurrentSeasonLabel();
+    const cd = liveState.career_date;
+    const inGameDate = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
+
+    const runSync = async () => {
+      if (liveState.transfer_history?.length) {
+        try {
+          const list = await invoke<ClubTransferHistoryRow[]>("sync_live_transfer_history", {
+            items: liveState.transfer_history,
+            seasonLabel,
+            userTeamId: liveState.user_team_id ?? null,
+          });
+          if (!cancelled) {
+            setTransferHistory(list);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (liveState.squad.length > 0 || (liveState.player_links?.length ?? 0) > 0) {
+        try {
+          await invoke("sync_live_world_to_db", {
+            squad: liveState.squad ?? [],
+            playerLinks: liveState.player_links ?? [],
+            userTeamId: liveState.user_team_id ?? null,
+            seasonLabel,
+            inGameDate,
+          });
+        } catch {
+          // ignore
+        }
+      }
+      if (liveState.all_player_stats?.length) {
+        try {
+          await invoke("save_all_players_season_snapshot", {
+            entries: liveState.all_player_stats,
+            seasonLabel,
+            inGameDate,
+            userTeamId: liveState.user_team_id ?? null,
+          });
+        } catch {
+          // ignore
+        }
+      }
+      if (liveState.squad.length > 0) {
+        try {
+          await invoke("save_player_season_snapshot", {
+            squad: liveState.squad,
+            seasonLabel,
+            eaTeamId: liveState.user_team_id ?? 0,
+            teamName: liveState.user_team_name ?? overview.career_name ?? "Mi Club",
+            inGameDate,
+          });
+        } catch {
+          // ignore
+        }
+        let mergedFixtures = liveState.fixtures ?? [];
+        try {
+          const cached = await invoke<LiveFixture[]>("sync_career_fixtures_cache", {
+            seasonLabel,
+            fixtures: mergedFixtures,
+          });
+          if (!cancelled && cached.length > 0) {
+            mergedFixtures = cached;
+            setCachedFixtures(cached);
+          }
+        } catch {
+          // ignore
+        }
+        if ((liveState.standings ?? []).length > 0) {
+          try {
+            const cachedSt = await invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
+              seasonLabel,
+              standings: liveState.standings ?? [],
+            });
+            if (!cancelled && cachedSt.length > 0) {
+              setCachedStandings(cachedSt);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          const matches = await invoke<PlayedMatchRow[]>("sync_played_matches_from_state", {
+            seasonLabel,
+            userTeamName: liveState.user_team_name ?? overview.career_name ?? "Mi Club",
+            careerDate: liveState.career_date ?? null,
+            squad: liveState.squad,
+            fixtures: mergedFixtures,
+          });
+          if (!cancelled) {
+            setPlayedMatches(matches);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if ((liveState.user_team_id ?? 0) > 0) {
+        try {
+          const priorRows = await invoke<PriorClubSeasonStat[]>(
+            "list_prior_club_season_stats",
+            {
+              seasonLabel,
+              currentEaTeamId: liveState.user_team_id ?? 0,
+            }
+          );
+          if (!cancelled) {
+            const map = new Map<number, PriorClubSeasonStat>();
+            for (const row of priorRows) {
+              map.set(row.ea_player_id, row);
+            }
+            setPriorClubStatsMap(map);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!cancelled) {
         setMarketRefreshTick((t) => t + 1);
-      })
-      .catch(() => {});
-  }, [overview, liveState?.in_cm, liveState?.transfer_history]);
+      }
+    };
+
+    runSync();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    overview,
+    liveState?.in_cm,
+    liveState?.squad,
+    liveState?.player_links,
+    liveState?.transfer_history,
+    liveState?.all_player_stats,
+    liveState?.user_team_id,
+    liveState?.career_date?.year,
+    liveState?.career_date?.month,
+    liveState?.career_date?.day,
+  ]);
 
   const lastInboxCareerDateRef = useRef<string | null>(null);
 
@@ -707,8 +1141,45 @@ export function App() {
     }
     const cd = liveState.career_date;
     const dateKey = `${cd.day}/${cd.month}/${cd.year}`;
+    const currentDateInt = cd.year * 10000 + cd.month * 100 + cd.day;
+
+    const runDuePendingTransfers = () => {
+      invoke<PendingTransferRow[]>("process_due_pending_transfers", {
+        currentDate: dateKey,
+        currentDateInt,
+        seasonLabel: getCurrentSeasonLabel(),
+        currentYear: cd.year,
+      })
+        .then((executed) => {
+          if (executed.length > 0) {
+            refreshPendingTransfers();
+            refreshTransferHistory();
+            refreshInbox();
+            setNoticeModal({
+              tone: "success",
+              title:
+                executed.length === 1
+                  ? "¡Mercado abierto: operación oficial!"
+                  : `¡Mercado abierto: ${executed.length} operaciones oficiales!`,
+              message: `Se ha alcanzado la apertura de ventana (${dateKey}) y se han ejecutado en EA FC 25 los acuerdos previos pendientes.`,
+              details: [
+                ...executed.slice(0, 6).map(
+                  (pt) =>
+                    `${pt.player_name}: ${pt.from_team_name} → ${pt.to_team_name}${
+                      pt.fee > 0 ? ` (${formatMoney(pt.fee)})` : ""
+                    }`
+                ),
+                "Órdenes enviadas a EA FC 25: haz clic o navega en el juego para aplicarlas.",
+              ],
+            });
+          }
+        })
+        .catch(() => {});
+    };
+
     if (lastInboxCareerDateRef.current === null) {
       lastInboxCareerDateRef.current = dateKey;
+      runDuePendingTransfers();
       // Al conectar, evaluamos promesas activas y altas médicas pendientes
       invoke<PlayerPromise[]>("evaluate_player_promises", {
         squad: liveState.squad ?? [],
@@ -727,11 +1198,10 @@ export function App() {
       })
         .then((res) => {
           setPlayerInjuries(res.injuries);
-          const activeIds = res.injuries
-            .filter((i) => i.status === "active")
-            .map((i) => i.ea_player_id);
-          if (activeIds.length > 0 || res.newly_recovered_ids.length > 0) {
-            applyInjuryBridgeFitness(activeIds, res.newly_recovered_ids);
+          refreshMedicalProfiles(liveState.squad ?? []);
+          const activeInjs = res.injuries.filter((i) => i.status === "active");
+          if (activeInjs.length > 0 || res.newly_recovered_ids.length > 0) {
+            applyInjuryBridgeFitness(activeInjs, res.newly_recovered_ids);
           }
           if (res.newly_recovered_ids.length > 0) refreshInbox();
         })
@@ -740,12 +1210,15 @@ export function App() {
     }
     if (lastInboxCareerDateRef.current !== dateKey) {
       lastInboxCareerDateRef.current = dateKey;
+      runDuePendingTransfers();
       invoke<InboxMessage[]>("simulate_inbox_messages", {
         squad: liveState.squad ?? [],
         userTeamId: liveState.user_team_id ?? null,
         userTeamName: liveState.user_team_name ?? overview.career_name ?? "Mi Club",
         inGameDate: dateKey,
         currentYear: cd.year,
+        manual: false,
+        isNationalTeam: isManagingNationalTeam,
       })
         .then((msgs) => {
           setInboxMessages(msgs);
@@ -760,16 +1233,49 @@ export function App() {
       })
         .then((res) => {
           setPlayerInjuries(res.injuries);
-          applyInjuryBridgeFitness(res.newly_injured_ids, res.newly_recovered_ids);
+          refreshMedicalProfiles(liveState.squad ?? []);
+          const activeInjs = res.injuries.filter((i) => i.status === "active");
           if (res.newly_injured_ids.length > 0 || res.newly_recovered_ids.length > 0) {
+            const changedSet = new Set(res.newly_injured_ids);
+            const changedUpdates = [
+              ...activeInjs
+                .filter((i) => !i.is_infiltrated && changedSet.has(i.ea_player_id))
+                .map((i) => ({ ea_player_id: i.ea_player_id, fitness: i.fitness_impact || 5 })),
+              ...res.newly_recovered_ids.map((pid) => ({ ea_player_id: pid, fitness: 95 })),
+            ];
+            applyInjuryBridgeFitness(activeInjs, res.newly_recovered_ids, changedUpdates);
             refreshInbox();
           }
         })
         .catch(() => {});
     }
-  }, [overview, liveState?.in_cm, liveState?.career_date?.day, liveState?.career_date?.month, liveState?.career_date?.year]);
+  }, [overview, liveState?.in_cm, liveState?.career_date?.day, liveState?.career_date?.month, liveState?.career_date?.year, isManagingNationalTeam]);
+
+  useEffect(() => {
+    if (!overview || !liveState?.user_team_id) {
+      setIsDbTeamNational(false);
+      return;
+    }
+    invoke<boolean>("is_team_national", { eaTeamId: liveState.user_team_id })
+      .then(setIsDbTeamNational)
+      .catch(() => setIsDbTeamNational(false));
+  }, [overview, liveState?.user_team_id]);
+
+  useEffect(() => {
+    if (overview && liveState?.squad?.length) {
+      refreshMedicalProfiles(liveState.squad);
+    }
+  }, [overview, liveState?.squad?.length, playerInjuries.length]);
 
   async function handleSimulateInbox() {
+    if (isManagingNationalTeam) {
+      setNoticeModal({
+        tone: "info",
+        title: "Selección Nacional",
+        message: "Mientras diriges una selección nacional no hay ofertas de fichajes ni cesiones de clubes.",
+      });
+      return;
+    }
     const cd = liveState?.career_date;
     const inGameDate = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
     try {
@@ -779,6 +1285,8 @@ export function App() {
         userTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
         inGameDate,
         currentYear: cd?.year ?? refYear,
+        manual: true,
+        isNationalTeam: isManagingNationalTeam,
       });
       setInboxMessages(msgs);
       if (msgs.length > 0) setSelectedInboxId(msgs[0].id);
@@ -883,7 +1391,8 @@ export function App() {
   }, [overview, activeTab, leaguesViewMode]);
 
   const activeStandingLeagueId = useMemo(() => {
-    const liveLeagues = (liveState?.standings ?? []).filter(
+    const baseSt = cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? []);
+    const liveLeagues = baseSt.filter(
       (l) => (l.is_women ? 1 : 0) === genderMode
     );
     const sourceLeagues =
@@ -896,6 +1405,7 @@ export function App() {
       sourceLeagues[0];
     return found?.league_id ?? liveState?.user_league_id ?? 53;
   }, [
+    cachedStandings,
     liveState?.standings,
     liveState?.user_league_id,
     historyStandings,
@@ -923,7 +1433,7 @@ export function App() {
   }, [overview, activeTab, activeStandingLeagueId]);
 
   async function handleSaveStandingsSnapshot() {
-    const st = liveState?.standings ?? [];
+    const st = cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? []);
     if (st.length === 0) return;
     const cd = liveState?.career_date;
     const y = cd ? (cd.month >= 7 ? cd.year : cd.year - 1) : refYear;
@@ -990,12 +1500,43 @@ export function App() {
       .catch(() => {});
 
     const unlistenState = listen<CareerStatePayload>("bridge:career_state", (ev) => {
-      setLiveState(ev.payload);
+      const next = ev.payload;
+      setLiveState((prev) => {
+        if (next.partial && prev && prev.in_cm && next.in_cm) {
+          return {
+            ...prev,
+            ...next,
+            user_league_id: next.user_league_id ?? prev.user_league_id,
+            standings: next.standings?.length ? next.standings : prev.standings,
+            comp_progress: next.comp_progress?.length ? next.comp_progress : prev.comp_progress,
+            transfer_history: next.transfer_history?.length
+              ? next.transfer_history
+              : prev.transfer_history,
+            all_player_stats: next.all_player_stats?.length
+              ? next.all_player_stats
+              : prev.all_player_stats,
+            player_links: next.player_links?.length ? next.player_links : prev.player_links,
+          };
+        }
+        return next;
+      });
       setBridgeFeedback(
-        ev.payload.in_cm
-          ? `Sincronizado (${ev.payload.trigger_event ?? "auto"}): ${ev.payload.user_team_name ?? "Modo Carrera"}`
+        next.in_cm
+          ? `Sincronizado (${next.trigger_event ?? "auto"}): ${next.user_team_name ?? "Modo Carrera"}`
           : "EA FC 25 fuera de Modo Carrera"
       );
+    });
+
+    const unlistenMatch = listen<Record<string, unknown>>("bridge:match_result", (ev) => {
+      if (!careerOpenRef.current) return;
+      invoke<PlayedMatchRow[]>("record_match_result_payload", {
+        seasonLabel: matchSyncSeasonRef.current,
+        payload: ev.payload,
+      })
+        .then((rows) => {
+          setPlayedMatches(rows);
+        })
+        .catch(() => {});
     });
 
     const unlistenAck = listen<CommandAckPayload>("bridge:command_ack", (ev) => {
@@ -1021,6 +1562,7 @@ export function App() {
         apply_injury_gameplay: "Sliders de lesiones en EA FC 25",
         set_fitness: "Forma física actualizada",
         set_fitness_batch: "Forma física actualizada",
+        edit_player: "Jugador editado en EA FC 25",
       };
       const label = actionLabels[ev.payload.action];
       if (label) {
@@ -1051,6 +1593,7 @@ export function App() {
 
     return () => {
       unlistenState.then((fn) => fn());
+      unlistenMatch.then((fn) => fn());
       unlistenAck.then((fn) => fn());
       window.removeEventListener("click", closeCtx);
     };
@@ -1397,29 +1940,33 @@ export function App() {
           cmp = (pa.pot ?? 0) - (pb.pot ?? 0);
           break;
         case "apps":
-          cmp = (pa.apps ?? 0) - (pb.apps ?? 0);
+          cmp = getClubScopedStats(pa).apps - getClubScopedStats(pb).apps;
           break;
         case "min":
-          cmp = getLiveMinutes(pa) - getLiveMinutes(pb);
+          cmp = getClubScopedStats(pa).minutes - getClubScopedStats(pb).minutes;
           break;
         case "goals":
-          cmp = (pa.goals ?? 0) - (pb.goals ?? 0);
+          cmp = getClubScopedStats(pa).goals - getClubScopedStats(pb).goals;
           break;
         case "assists":
-          cmp = (pa.assists ?? 0) - (pb.assists ?? 0);
+          cmp = getClubScopedStats(pa).assists - getClubScopedStats(pb).assists;
           break;
         case "xg":
-          cmp = Number(getLiveXg(pa)) - Number(getLiveXg(pb));
+          cmp = getClubScopedStats(pa).xg - getClubScopedStats(pb).xg;
           break;
         case "rating": {
-          const ra = pa.avg_rating ? (pa.avg_rating > 10 ? pa.avg_rating / 10 : pa.avg_rating) : 0;
-          const rb = pb.avg_rating ? (pb.avg_rating > 10 ? pb.avg_rating / 10 : pb.avg_rating) : 0;
+          const sa = getClubScopedStats(pa).avgRating;
+          const sb = getClubScopedStats(pb).avgRating;
+          const ra = sa ? (sa > 10 ? sa / 10 : sa) : 0;
+          const rb = sb ? (sb > 10 ? sb / 10 : sb) : 0;
           cmp = ra - rb;
           break;
         }
         case "cards": {
-          const ca = (pa.yellow_cards ?? 0) + (pa.red_cards ?? 0) * 3;
-          const cb = (pb.yellow_cards ?? 0) + (pb.red_cards ?? 0) * 3;
+          const sa = getClubScopedStats(pa);
+          const sb = getClubScopedStats(pb);
+          const ca = sa.yellowCards + sa.redCards * 3;
+          const cb = sb.yellowCards + sb.redCards * 3;
           cmp = ca - cb;
           break;
         }
@@ -1513,6 +2060,21 @@ export function App() {
       resNum += 1;
     }
 
+    const mapById = new Map(updates.map((u) => [u.ea_player_id, u.jersey]));
+    setLiveState((prev) =>
+      prev
+        ? {
+            ...prev,
+            squad: prev.squad.map((sp) =>
+              mapById.has(sp.playerid) ? { ...sp, jersey: mapById.get(sp.playerid)! } : sp
+            ),
+          }
+        : prev
+    );
+    await invoke("update_player_jerseys_in_db", {
+      updates: updates.map((u) => [u.ea_player_id, u.jersey]),
+    }).catch(() => {});
+    setMarketRefreshTick((t) => t + 1);
     const ok = await sendBridgeAction("set_jersey_number", { updates });
     if (ok) {
       setNoticeModal({
@@ -1609,6 +2171,27 @@ export function App() {
   }
 
   async function startTransferNegotiation(p: PlayerRow) {
+    if (isManagingNationalTeam) {
+      setNoticeModal({
+        tone: "warning",
+        title: "Modo Selección Nacional",
+        message: "Las selecciones nacionales no pueden fichar ni solicitar cesiones de futbolistas.",
+      });
+      return;
+    }
+    if (p.ea_player_id && pendingTransferByPid.has(p.ea_player_id)) {
+      const existing = pendingTransferByPid.get(p.ea_player_id)!;
+      setNoticeModal({
+        tone: "warning",
+        title: "Acuerdo ya cerrado",
+        message: `Ya existe un preacuerdo cerrado por ${p.full_name}.`,
+        details: [
+          `Se hará oficial el ${existing.effective_date} (${existing.from_team_name} → ${existing.to_team_name}).`,
+          "Puedes revisarlo o cancelarlo desde HUB de Fichajes → Historial.",
+        ],
+      });
+      return;
+    }
     const cd = liveState?.career_date;
     const year = cd?.year ?? refYear;
     const month = cd?.month ?? 1;
@@ -1953,90 +2536,92 @@ export function App() {
         </div>
 
         <nav className="nav-menu">
-          <button
-            type="button"
-            className={activeTab === "club" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setActiveTab("club");
-              setDetailPlayer(null);
-            }}
-            title="Mi Club"
-          >
-            {sidebarCollapsed ? "MC" : "Mi Club"}
-          </button>
-          <button
-            type="button"
-            className={activeTab === "inbox" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setActiveTab("inbox");
-              setDetailPlayer(null);
-            }}
-            title="Buzón de Mensajes"
-          >
-            {sidebarCollapsed
-              ? "BZ"
-              : unreadInboxCount > 0
-                ? `Buzón (${unreadInboxCount})`
-                : "Buzón"}
-          </button>
-          <button
-            type="button"
-            className={activeTab === "squad" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setActiveTab("squad");
-              setDetailPlayer(null);
-            }}
-            title="Plantilla"
-          >
-            {sidebarCollapsed ? "PL" : `Plantilla (${liveState?.squad.length ?? 0})`}
-          </button>
-          <button
-            type="button"
-            className={activeTab === "calendar" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setActiveTab("calendar");
-              setDetailPlayer(null);
-            }}
-            title="Calendario"
-          >
-            {sidebarCollapsed ? "CL" : "Calendario"}
-          </button>
-          <button
-            type="button"
-            className={activeTab === "market" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setActiveTab("market");
-              setDetailPlayer(null);
-            }}
-            title="HUB de Fichajes"
-          >
-            {sidebarCollapsed ? "FJ" : "HUB de Fichajes"}
-          </button>
-          <button
-            type="button"
-            className={activeTab === "leagues" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setActiveTab("leagues");
-              setDetailPlayer(null);
-            }}
-            title="Ligas y Equipos"
-          >
-            {sidebarCollapsed ? "LG" : "Ligas y Equipos"}
-          </button>
-          <button
-            type="button"
-            className={activeTab === "rules" ? "nav-item active" : "nav-item"}
-            onClick={() => {
-              setActiveTab("rules");
-              setDetailPlayer(null);
-            }}
-            title="Reglas y Assets"
-          >
-            {sidebarCollapsed ? "RG" : "Reglas y Assets"}
-          </button>
+          {(
+            [
+              {
+                id: "club",
+                short: "HB",
+                label: "Inicio · HUB",
+                title: "Inicio · HUB del Mánager",
+              },
+              {
+                id: "inbox",
+                short: "BZ",
+                label: "Buzón",
+                badge: unreadInboxCount > 0 ? unreadInboxCount : null,
+                title: "Buzón de Mensajes",
+              },
+              {
+                id: "squad",
+                short: "PL",
+                label: "Plantilla",
+                badge: liveState?.squad.length ?? 0,
+                title: "Plantilla y Enfermería",
+              },
+              {
+                id: "market",
+                short: "FJ",
+                label: "Fichajes",
+                badge: pendingTransfers.length > 0 ? pendingTransfers.length : null,
+                title: "HUB de Fichajes y Mercado",
+              },
+              {
+                id: "club_info",
+                short: "CL",
+                label: "Club",
+                title: "Club, Economía y Directiva",
+              },
+              {
+                id: "career",
+                short: "CR",
+                label: "Carrera",
+                title: "Trayectoria Histórica",
+              },
+              {
+                id: "calendar",
+                short: "AG",
+                label: "Calendario",
+                title: "Calendario y Próximos Partidos",
+              },
+              {
+                id: "leagues",
+                short: "CP",
+                label: "Competiciones",
+                title: "Ligas, Clasificaciones y Estadísticas",
+              },
+            ] as Array<{
+              id: HubTab;
+              short: string;
+              label: string;
+              badge?: number | null;
+              title: string;
+            }>
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={activeTab === item.id ? "nav-item active" : "nav-item"}
+              onClick={() => {
+                setActiveTab(item.id);
+                setDetailPlayer(null);
+              }}
+              title={item.title}
+            >
+              {sidebarCollapsed ? (
+                <span>{item.short}</span>
+              ) : (
+                <span className="nav-item-inner">
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && item.badge !== null && (
+                    <span className="nav-pill-count">{item.badge}</span>
+                  )}
+                </span>
+              )}
+            </button>
+          ))}
         </nav>
 
-        {!sidebarCollapsed && (
+        {!sidebarCollapsed ? (
           <>
             <div className="bridge-box">
               <div className="bridge-head">
@@ -2076,45 +2661,59 @@ export function App() {
                 Lanzar FC 25 + LE
               </button>
 
+              <div className="bridge-mini-actions" role="toolbar" aria-label="Configuración y partida">
+                <button
+                  type="button"
+                  className={activeTab === "rules" ? "bridge-mini-btn active" : "bridge-mini-btn"}
+                  title="Ajustes: Masculino/Femenino, Reglas, Escudos y Assets"
+                  onClick={() => {
+                    setActiveTab("rules");
+                    setDetailPlayer(null);
+                  }}
+                >
+                  ⚙ Ajustes
+                </button>
+                <button
+                  type="button"
+                  className="bridge-mini-btn"
+                  title="Cambiar de partida"
+                  onClick={() => {
+                    setOverview(null);
+                    refreshLauncher();
+                  }}
+                >
+                  ⇄ Partida
+                </button>
+              </div>
+
               {bridgeFeedback && <small className="bridge-feedback">{bridgeFeedback}</small>}
             </div>
-
-            <div className="gender-toggle" role="group" aria-label="Modo de competición">
-              <button
-                type="button"
-                className={genderMode === 0 ? "active" : ""}
-                onClick={() => {
-                  setGenderMode(0);
-                  setSelectedLeague(null);
-                  setSelectedTeam(null);
-                }}
-              >
-                Masculino
-              </button>
-              <button
-                type="button"
-                className={genderMode === 1 ? "active" : ""}
-                onClick={() => {
-                  setGenderMode(1);
-                  setSelectedLeague(null);
-                  setSelectedTeam(null);
-                }}
-              >
-                Femenino
-              </button>
-            </div>
-
+          </>
+        ) : (
+          <div className="sidebar-utility-collapsed">
             <button
               type="button"
-              className="btn-secondary"
+              className={activeTab === "rules" ? "dock-icon-btn active" : "dock-icon-btn"}
+              title="Configuración: Reglas, Escudos y Assets"
+              onClick={() => {
+                setActiveTab("rules");
+                setDetailPlayer(null);
+              }}
+            >
+              ⚙
+            </button>
+            <button
+              type="button"
+              className="dock-icon-btn"
+              title="Cambiar de partida"
               onClick={() => {
                 setOverview(null);
                 refreshLauncher();
               }}
             >
-              Cambiar de partida
+              ⇄
             </button>
-          </>
+          </div>
         )}
       </aside>
 
@@ -2137,6 +2736,66 @@ export function App() {
                     ← Volver
                   </button>
                   <div className="profile-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => {
+                        const baseAttrs: Record<string, number> = {};
+                        for (const grp of ATTRIBUTE_GROUPS) {
+                          for (const it of grp.items) {
+                            const v = parsedAttributes[it.key];
+                            baseAttrs[it.key] = typeof v === "number" ? v : (liveDetail?.ovr ?? detailPlayer.ovr ?? 65);
+                          }
+                        }
+                        const labelToPosId: Record<string, number> = {
+                          POR: 0, CAD: 2, LD: 3, DFC: 5, LI: 7, CAI: 8, MCD: 10,
+                          MD: 12, MC: 14, MI: 16, MCO: 18, SD: 21, ED: 23, DC: 25, EI: 27,
+                        };
+                        const nameParts = (detailPlayer.full_name || "").trim().split(/\s+/);
+                        const initFirst =
+                          detailPlayer.first_name?.trim() ||
+                          (nameParts.length > 1 ? nameParts.slice(0, -1).join(" ") : nameParts[0] || "");
+                        const initLast =
+                          detailPlayer.last_name?.trim() ||
+                          (nameParts.length > 1 ? nameParts[nameParts.length - 1] : "");
+                        const bdMatch = (detailPlayer.birth_date || "").match(/^(\d{4})-(\d{2}-\d{2})$/);
+                        const initBirthYear = bdMatch
+                          ? Number(bdMatch[1])
+                          : detailPlayer.age
+                            ? refYear - detailPlayer.age
+                            : refYear - 22;
+                        const initMonthDay = bdMatch ? bdMatch[2] : "06-15";
+                        setEditPlayerModal({
+                          player: detailPlayer,
+                          isOwnSquad: Boolean(liveDetail),
+                          tab: "info",
+                          firstName: initFirst,
+                          lastName: initLast,
+                          commonName: detailPlayer.common_name ?? "",
+                          jerseyName: detailPlayer.jersey_name || initLast || detailPlayer.full_name,
+                          birthYear: initBirthYear,
+                          birthMonthDay: initMonthDay,
+                          ovr: liveDetail?.ovr ?? detailPlayer.ovr,
+                          pot: liveDetail?.pot ?? detailPlayer.pot,
+                          positionId:
+                            liveDetail?.position_id ??
+                            labelToPosId[(detailPlayer.position || "").toUpperCase()] ??
+                            14,
+                          height: detailPlayer.height || 180,
+                          weight: detailPlayer.weight || 75,
+                          preferredFoot: detailPlayer.preferred_foot || 1,
+                          skillMoves: detailPlayer.skill_moves || 3,
+                          weakFoot: detailPlayer.weak_foot || 3,
+                          jersey: liveDetail?.jersey ?? detailPlayer.jersey_number ?? 0,
+                          wage: liveDetail?.wage ?? detailPlayer.wage_est ?? 25000,
+                          contractUntil: liveDetail?.contract_until ?? detailPlayer.contract_until ?? refYear + 3,
+                          attrs: baseAttrs,
+                          saving: false,
+                        });
+                      }}
+                    >
+                      Editar jugador
+                    </button>
                     {liveDetail ? (
                       <>
                         <button
@@ -2211,6 +2870,8 @@ export function App() {
                       <>
                         <button
                           type="button"
+                          disabled={isManagingNationalTeam}
+                          title={isManagingNationalTeam ? "Las selecciones nacionales no realizan fichajes" : undefined}
                           onClick={() => startTransferNegotiation(detailPlayer)}
                         >
                           Fichar para mi club
@@ -2218,7 +2879,26 @@ export function App() {
                         <button
                           type="button"
                           className="btn-secondary"
-                          onClick={() =>
+                          disabled={isManagingNationalTeam}
+                          title={isManagingNationalTeam ? "Las selecciones nacionales no realizan cesiones" : undefined}
+                          onClick={() => {
+                            if (isManagingNationalTeam) return;
+                            if (
+                              detailPlayer.ea_player_id &&
+                              pendingTransferByPid.has(detailPlayer.ea_player_id)
+                            ) {
+                              const existing = pendingTransferByPid.get(detailPlayer.ea_player_id)!;
+                              setNoticeModal({
+                                tone: "warning",
+                                title: "Acuerdo ya cerrado",
+                                message: `Ya existe un preacuerdo cerrado por ${detailPlayer.full_name}.`,
+                                details: [
+                                  `Fecha efectiva: ${existing.effective_date} (${existing.from_team_name} → ${existing.to_team_name}).`,
+                                  "Puedes revisarlo o cancelarlo desde HUB de Fichajes → Historial.",
+                                ],
+                              });
+                              return;
+                            }
                             setTransferModal({
                               mode: "loan",
                               phase: "club",
@@ -2237,8 +2917,8 @@ export function App() {
                               counterYears: null,
                               counterBonus: null,
                               lastMessage: "",
-                            })
-                          }
+                            });
+                          }}
                         >
                           Pedir cesión
                         </button>
@@ -2257,7 +2937,7 @@ export function App() {
                       />
                     ) : (
                       <div className="face-placeholder face-lg">
-                        {detailPlayer.jersey_number ?? "—"}
+                        {liveDetail?.jersey ?? detailPlayer.jersey_number ?? "—"}
                       </div>
                     )}
                     <div className="detail-main-info">
@@ -2265,6 +2945,11 @@ export function App() {
                         <h2 style={{ margin: 0, fontSize: "1.2rem" }}>
                           {detailPlayer.full_name}
                         </h2>
+                        {(liveDetail?.jersey ?? detailPlayer.jersey_number) ? (
+                          <span className="badge">
+                            #{liveDetail?.jersey ?? detailPlayer.jersey_number}
+                          </span>
+                        ) : null}
                         {getFlagUrl(assets, detailPlayer.nationality_id) && (
                           <img
                             src={getFlagUrl(assets, detailPlayer.nationality_id)!}
@@ -2274,14 +2959,26 @@ export function App() {
                         )}
                       </div>
                       <div className="detail-club-row">
-                        {getCrestUrl(assets, detailPlayer.ea_team_id) && (
+                        {getCrestUrl(
+                          assets,
+                          liveDetail ? liveState?.user_team_id : detailPlayer.ea_team_id
+                        ) && (
                           <img
-                            src={getCrestUrl(assets, detailPlayer.ea_team_id)!}
+                            src={
+                              getCrestUrl(
+                                assets,
+                                liveDetail ? liveState?.user_team_id : detailPlayer.ea_team_id
+                              )!
+                            }
                             alt=""
                             className="club-crest-xs"
                           />
                         )}
-                        <strong>{detailPlayer.team_name}</strong>
+                        <strong>
+                          {liveDetail
+                            ? (liveState?.user_team_name ?? detailPlayer.team_name)
+                            : detailPlayer.team_name}
+                        </strong>
                         <span className={`pos-pill pos-${getPosLine(detailPlayer.position)}`}>
                           {detailPlayer.position}
                         </span>
@@ -2399,47 +3096,128 @@ export function App() {
                     perfFallback
                   );
 
+                  const scoped = getClubScopedStats(liveDetail);
                   const rawComps = liveDetail.comp_stats ?? [];
                   const hasNonZeroComp = rawComps.some((c) => c.apps > 0);
-                  const compRows =
-                    rawComps.length > 0
-                      ? rawComps
-                          .filter((c) => !hasNonZeroComp || c.apps > 0)
-                          .map((c, idx) => ({
-                            comp_name:
-                              c.comp_name && c.comp_name !== "Temporada"
-                                ? c.comp_name
-                                : `Competición ${idx + 1}`,
-                            apps: c.apps,
-                            minutes_played:
-                              c.minutes_played && c.minutes_played > 0
-                                ? c.minutes_played
-                                : c.apps * 76,
-                            goals: c.goals,
-                            assists: c.assists,
-                            avg_rating: c.avg_rating ?? null,
-                            yellow_cards: c.yellow_cards,
-                            red_cards: c.red_cards,
-                            xg:
-                              typeof c.xg === "number"
-                                ? c.xg
-                                : c.goals * 0.85 + c.assists * 0.22 + c.apps * 0.1,
-                          }))
-                      : (liveDetail.apps ?? 0) > 0
-                        ? [
-                            {
-                              comp_name: "Competición 1",
-                              apps: liveDetail.apps ?? 0,
-                              minutes_played: getLiveMinutes(liveDetail),
-                              goals: liveDetail.goals ?? 0,
-                              assists: liveDetail.assists ?? 0,
-                              avg_rating: liveDetail.avg_rating ?? null,
-                              yellow_cards: liveDetail.yellow_cards ?? 0,
-                              red_cards: liveDetail.red_cards ?? 0,
-                              xg: Number(getLiveXg(liveDetail)),
-                            },
-                          ]
-                        : [];
+                  const nonZeroComps = rawComps.filter((c) => !hasNonZeroComp || c.apps > 0);
+
+                  // Combinar registro persistido + minutos en vivo de career_playermatchratinghistory
+                  const matchLogMap = new Map<number, PlayerMatchMinuteRecord>();
+                  for (const rec of detailMatchMinutes) {
+                    matchLogMap.set(rec.match_date_int, rec);
+                  }
+                  for (const mm of liveDetail.match_minutes ?? []) {
+                    if (mm.date_int > 0 && mm.mins > 0) {
+                      const prev = matchLogMap.get(mm.date_int);
+                      if (!prev || mm.mins > prev.minsplayed) {
+                        const y = Math.floor(mm.date_int / 10000);
+                        const m = Math.floor((mm.date_int % 10000) / 100);
+                        const d = mm.date_int % 100;
+                        const linkedPm = playedMatches.find(
+                          (pm) => pm.match_date_int === mm.date_int
+                        );
+                        matchLogMap.set(mm.date_int, {
+                          match_date_int: mm.date_int,
+                          match_date: `${d}/${m}/${y}`,
+                          minsplayed: mm.mins,
+                          rating: mm.rating ?? prev?.rating ?? null,
+                          position_id: mm.position ?? prev?.position_id ?? null,
+                          comp_id: linkedPm?.comp_id ?? prev?.comp_id ?? null,
+                          comp_name: linkedPm?.comp_name ?? prev?.comp_name ?? null,
+                          score_label:
+                            linkedPm &&
+                            linkedPm.user_goals !== null &&
+                            linkedPm.opp_goals !== null
+                              ? `${linkedPm.user_goals} - ${linkedPm.opp_goals}`
+                              : prev?.score_label ?? null,
+                        });
+                      }
+                    }
+                  }
+                  const realMatchLogs = Array.from(matchLogMap.values()).sort(
+                    (a, b) => b.match_date_int - a.match_date_int
+                  );
+                  const recordedCompMinutes = new Map<number, number>();
+                  for (const lg of realMatchLogs) {
+                    if (lg.comp_id && lg.comp_id > 0) {
+                      recordedCompMinutes.set(
+                        lg.comp_id,
+                        (recordedCompMinutes.get(lg.comp_id) ?? 0) + lg.minsplayed
+                      );
+                    }
+                  }
+
+                  const compRows = (() => {
+                    if (scoped.apps <= 0) return [];
+                    if (nonZeroComps.length === 0) {
+                      return [
+                        {
+                          comp_name: "Competición 1",
+                          apps: scoped.apps,
+                          minutes_played: scoped.minutes as number | null,
+                          goals: scoped.goals,
+                          assists: scoped.assists,
+                          avg_rating: scoped.avgRating,
+                          yellow_cards: scoped.yellowCards,
+                          red_cards: scoped.redCards,
+                          xg: scoped.xg,
+                        },
+                      ];
+                    }
+                    if (nonZeroComps.length === 1) {
+                      const c = nonZeroComps[0];
+                      return [
+                        {
+                          comp_name:
+                            c.comp_name && c.comp_name !== "Temporada"
+                              ? c.comp_name
+                              : "Competición 1",
+                          apps: scoped.prior ? scoped.apps : c.apps,
+                          minutes_played: scoped.minutes as number | null,
+                          goals: scoped.prior ? scoped.goals : c.goals,
+                          assists: scoped.prior ? scoped.assists : c.assists,
+                          avg_rating: scoped.prior ? scoped.avgRating : (c.avg_rating ?? null),
+                          yellow_cards: scoped.prior ? scoped.yellowCards : c.yellow_cards,
+                          red_cards: scoped.prior ? scoped.redCards : c.red_cards,
+                          xg: scoped.prior
+                            ? scoped.xg
+                            : typeof c.xg === "number"
+                              ? c.xg
+                              : c.goals * 0.85 + c.assists * 0.22 + c.apps * 0.1,
+                        },
+                      ];
+                    }
+                    // Con 2+ competiciones, no prorrateamos ni inventamos minutos: solo mostramos si son exactos
+                    return nonZeroComps.map((c, idx) => {
+                      const recorded =
+                        c.comp_id && c.comp_id > 0
+                          ? (recordedCompMinutes.get(c.comp_id) ?? 0)
+                          : 0;
+                      const exactMins =
+                        c.minutes_played && c.minutes_played > 0
+                          ? c.minutes_played
+                          : recorded > 0
+                            ? recorded
+                            : null;
+                      return {
+                        comp_name:
+                          c.comp_name && c.comp_name !== "Temporada"
+                            ? c.comp_name
+                            : `Competición ${idx + 1}`,
+                        apps: c.apps,
+                        minutes_played: exactMins,
+                        goals: c.goals,
+                        assists: c.assists,
+                        avg_rating: c.avg_rating ?? null,
+                        yellow_cards: c.yellow_cards,
+                        red_cards: c.red_cards,
+                        xg:
+                          typeof c.xg === "number"
+                            ? c.xg
+                            : c.goals * 0.85 + c.assists * 0.22 + c.apps * 0.1,
+                      };
+                    });
+                  })();
 
                   return (
                     <div className="profile-mid-grid">
@@ -2450,39 +3228,53 @@ export function App() {
                         <div className="live-stats-strip">
                           <div className="live-stat-card">
                             <span>PJ</span>
-                            <strong>{liveDetail.apps ?? 0}</strong>
+                            <strong>{scoped.apps}</strong>
                           </div>
                           <div className="live-stat-card">
                             <span>MIN</span>
-                            <strong>{getLiveMinutes(liveDetail)}&apos;</strong>
+                            <strong>{scoped.minutes}&apos;</strong>
                           </div>
                           <div className="live-stat-card">
                             <span>Goles</span>
-                            <strong>{liveDetail.goals ?? 0}</strong>
+                            <strong>{scoped.goals}</strong>
                           </div>
                           <div className="live-stat-card">
                             <span>Asist.</span>
-                            <strong>{liveDetail.assists ?? 0}</strong>
+                            <strong>{scoped.assists}</strong>
                           </div>
                           <div className="live-stat-card">
                             <span>xG</span>
-                            <strong>{getLiveXg(liveDetail)}</strong>
+                            <strong>{scoped.xg.toFixed(2)}</strong>
                           </div>
                           <div className="live-stat-card">
                             <span>Nota</span>
-                            <strong>{formatMatchRating(liveDetail.avg_rating)}</strong>
+                            <strong>{formatMatchRating(scoped.avgRating)}</strong>
                           </div>
                           <div className="live-stat-card">
                             <span>TA/TR</span>
                             <strong>
-                              {liveDetail.yellow_cards ?? 0}/{liveDetail.red_cards ?? 0}
+                              {scoped.yellowCards}/{scoped.redCards}
                             </strong>
                           </div>
                         </div>
 
+                        {scoped.prior && (
+                          <p
+                            className="muted"
+                            style={{ margin: "0 0 10px 0", fontSize: "0.78rem" }}
+                          >
+                            Estadísticas en tu club · Antes de llegar jugó{" "}
+                            <strong>{scoped.prior.apps} PJ</strong> ({scoped.prior.goals} G,{" "}
+                            {scoped.prior.assists} A) en{" "}
+                            <strong>{scoped.prior.team_names}</strong> esta temporada.
+                          </p>
+                        )}
+
                         {compRows.length === 0 ? (
                           <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
-                            Todavía no ha disputado partidos oficiales esta temporada.
+                            {scoped.prior
+                              ? "Todavía no ha debutado con tu club en partidos oficiales."
+                              : "Todavía no ha disputado partidos oficiales esta temporada."}
                           </p>
                         ) : (
                           <div className="table-wrap">
@@ -2506,7 +3298,16 @@ export function App() {
                                       <strong>{c.comp_name}</strong>
                                     </td>
                                     <td className="num">{c.apps}</td>
-                                    <td className="num muted">{c.minutes_played}&apos;</td>
+                                    <td
+                                      className="num muted"
+                                      title={
+                                        c.minutes_played === null
+                                          ? "EA FC 25 no separa los minutos por competición en memoria; revisa el registro real partido a partido abajo."
+                                          : undefined
+                                      }
+                                    >
+                                      {c.minutes_played !== null ? `${c.minutes_played}'` : "—"}
+                                    </td>
                                     <td className="num">{c.goals}</td>
                                     <td className="num">{c.assists}</td>
                                     <td className="num">{c.xg.toFixed(2)}</td>
@@ -2520,6 +3321,64 @@ export function App() {
                                 ))}
                               </tbody>
                             </table>
+                          </div>
+                        )}
+
+                        {realMatchLogs.length > 0 && (
+                          <div style={{ marginTop: 14, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                              <strong style={{ fontSize: "0.82rem" }}>
+                                Registro real por partido ({realMatchLogs.length})
+                              </strong>
+                              <small className="muted">
+                                Total acumulado exacto:{" "}
+                                <strong>
+                                  {realMatchLogs.reduce((acc, r) => acc + r.minsplayed, 0)}&apos;
+                                </strong>
+                              </small>
+                            </div>
+                            <div className="table-wrap" style={{ maxHeight: 190, overflowY: "auto" }}>
+                              <table className="compact-table">
+                                <thead>
+                                  <tr>
+                                    <th>Fecha</th>
+                                    <th>Competición</th>
+                                    <th>Marcador</th>
+                                    <th>Pos</th>
+                                    <th>Min</th>
+                                    <th>Nota</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {realMatchLogs.map((rec) => {
+                                    const linked = playedMatches.find(
+                                      (pm) => pm.match_date_int === rec.match_date_int
+                                    );
+                                    return (
+                                      <tr
+                                        key={rec.match_date_int}
+                                        className={linked ? "clickable-row" : undefined}
+                                        onClick={linked ? () => setSelectedPlayedMatch(linked) : undefined}
+                                        title={linked ? "Clic para ver el detalle completo del partido" : undefined}
+                                      >
+                                        <td className="num">{rec.match_date}</td>
+                                        <td>{rec.comp_name ?? "Partido registrado"}</td>
+                                        <td className="num muted">{rec.score_label ?? "—"}</td>
+                                        <td>
+                                          {rec.position_id !== null && rec.position_id !== undefined
+                                            ? posIdToLabel(rec.position_id)
+                                            : "—"}
+                                        </td>
+                                        <td className="num">
+                                          <strong>{rec.minsplayed}&apos;</strong>
+                                        </td>
+                                        <td className="num">{formatMatchRating(rec.rating)}</td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -2628,12 +3487,144 @@ export function App() {
                 </div>
 
                 <div className="card">
+                  <h3 className="profile-section-title">Perfil Médico e Historial de Lesiones</h3>
+                  {(() => {
+                    const pid = detailPlayer.ea_player_id ?? 0;
+                    const medProf = medicalProfilesMap.get(pid);
+                    const pInjuries = playerInjuries.filter((i) => i.ea_player_id === pid);
+                    const activeInj = pInjuries.find(
+                      (i) => i.status === "active" && getRemainingInjuryDays(i) > 0
+                    );
+                    const sevText = (sev: string) =>
+                      sev === "knock"
+                        ? "Tocado"
+                        : sev === "mild"
+                          ? "Leve"
+                          : sev === "moderate"
+                            ? "Moderada"
+                            : "Grave";
+                    return (
+                      <div className="form-stack" style={{ gap: 10 }}>
+                        <div className="inbox-terms-box" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                          <div>
+                            <small className="muted" style={{ display: "block" }}>
+                              Perfil médico
+                            </small>
+                            <strong>{medProf?.label ?? "Estándar"}</strong>
+                            <div className="muted" style={{ fontSize: "0.78rem" }}>
+                              {medProf?.note ?? "Sin incidencias registradas."}
+                            </div>
+                          </div>
+                          {activeInj ? (
+                            <span
+                              className="inbox-cat-pill cat-broken_promise"
+                              style={
+                                activeInj.severity === "knock"
+                                  ? {
+                                      background: "rgba(245, 158, 11, 0.16)",
+                                      borderColor: "rgba(245, 158, 11, 0.45)",
+                                      color: "#fbbf24",
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {activeInj.severity === "knock"
+                                ? `TOCADO (~${activeInj.fitness_impact}% forma) · hasta ${activeInj.expected_return_date}`
+                                : `LESIONADO · Alta: ${activeInj.expected_return_date} (${getRemainingInjuryDays(activeInj)}d)`}
+                            </span>
+                          ) : (
+                            <span className="inbox-cat-pill cat-promise_kept">Disponible</span>
+                          )}
+                        </div>
+                        {pInjuries.length === 0 ? (
+                          <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                            Sin lesiones registradas en esta carrera.
+                          </p>
+                        ) : (
+                          <div className="table-wrap">
+                            <table className="compact-table">
+                              <thead>
+                                <tr>
+                                  <th>Fecha</th>
+                                  <th>Lesión</th>
+                                  <th>Nivel</th>
+                                  <th>Causa</th>
+                                  <th>Duración</th>
+                                  <th>Alta</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {pInjuries.map((inj) => (
+                                  <tr key={inj.id}>
+                                    <td className="muted">{inj.start_date}</td>
+                                    <td><strong>{inj.injury_name}</strong></td>
+                                    <td>{sevText(inj.severity)}</td>
+                                    <td className="muted">{inj.cause}</td>
+                                    <td>{inj.duration_days}d</td>
+                                    <td className="muted">
+                                      {inj.status === "active"
+                                        ? `${inj.expected_return_date} (en curso)`
+                                        : inj.resolved_date || inj.expected_return_date}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div className="card">
                   <h3 className="profile-section-title">Histórico por Temporada</h3>
-                  {detailSeasonHistory.length === 0 ? (
-                    <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
-                      Aún no hay temporadas archivadas para este jugador. Se registran automáticamente al sincronizar tu Modo Carrera.
-                    </p>
-                  ) : (() => {
+                  {(() => {
+                    const curSeason = getCurrentSeasonLabel();
+                    const curTeamId = liveDetail
+                      ? (liveState?.user_team_id ?? 0)
+                      : (detailPlayer.ea_team_id ?? 0);
+                    const curTeamName = liveDetail
+                      ? (liveState?.user_team_name ?? detailPlayer.team_name)
+                      : detailPlayer.team_name;
+                    const hasCurrentTeamRow =
+                      curTeamId > 0 &&
+                      detailSeasonHistory.some(
+                        (r) => r.season_label === curSeason && r.ea_team_id === curTeamId
+                      );
+                    const historyRows: PlayerSeasonHistoryRow[] =
+                      !hasCurrentTeamRow && curTeamId > 0
+                        ? [
+                            {
+                              id: -1,
+                              season_label: curSeason,
+                              ea_player_id: detailPlayer.ea_player_id ?? 0,
+                              player_name: detailPlayer.full_name,
+                              ea_team_id: curTeamId,
+                              team_name: curTeamName,
+                              ovr: liveDetail?.ovr ?? detailPlayer.ovr,
+                              apps: 0,
+                              minutes_played: 0,
+                              goals: 0,
+                              assists: 0,
+                              xg: 0,
+                              avg_rating: 0,
+                              yellow_cards: 0,
+                              red_cards: 0,
+                              clean_sheets: 0,
+                            },
+                            ...detailSeasonHistory,
+                          ]
+                        : detailSeasonHistory;
+
+                    if (historyRows.length === 0) {
+                      return (
+                        <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                          Aún no hay temporadas archivadas para este jugador. Se registran automáticamente al sincronizar tu Modo Carrera.
+                        </p>
+                      );
+                    }
+
                     const isGk =
                       detailPlayer.position === "POR" ||
                       detailPlayer.position === "GK" ||
@@ -2657,7 +3648,7 @@ export function App() {
                             </tr>
                           </thead>
                           <tbody>
-                            {detailSeasonHistory.map((row) => {
+                            {historyRows.map((row) => {
                               const crest = getCrestUrl(assets, row.ea_team_id);
                               return (
                                 <tr key={row.id}>
@@ -2698,6 +3689,113 @@ export function App() {
                     );
                   })()}
                 </div>
+
+                <div className="card">
+                  <h3 className="profile-section-title">Movimientos de mercado</h3>
+                  {detailMovements.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                      Sin traspasos ni cesiones registrados durante esta carrera para este jugador.
+                    </p>
+                  ) : (
+                    <div className="table-wrap">
+                      <table className="compact-table">
+                        <thead>
+                          <tr>
+                            <th>Temp. / Fecha</th>
+                            <th>Origen</th>
+                            <th>Destino</th>
+                            <th>Tipo</th>
+                            <th className="num">Importe</th>
+                            <th>Condiciones / Cláusulas</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {detailMovements.map((mv) => {
+                            const condParts: string[] = [];
+                            if (mv.loan_months > 0) condParts.push(`${mv.loan_months} meses`);
+                            if (mv.contract_years > 0) condParts.push(`${mv.contract_years} años`);
+                            if (mv.buy_option_type !== "none" && mv.buy_option_fee > 0) {
+                              condParts.push(
+                                `${mv.buy_option_type === "mandatory" ? "Compra oblig." : "Opción compra"}: ${formatMoney(mv.buy_option_fee)}`
+                              );
+                            }
+                            if (mv.sell_on_pct > 0) {
+                              condParts.push(`${mv.sell_on_pct}% futura venta`);
+                            }
+                            if (mv.wage > 0) condParts.push(`${formatMoney(mv.wage)}/sem`);
+                            const condStr =
+                              condParts.length > 0 ? condParts.join(" · ") : (mv.notes || "—");
+
+                            return (
+                            <tr key={mv.id}>
+                              <td className="muted">
+                                <strong>{mv.season_label}</strong>
+                                {mv.in_game_date ? ` · ${mv.in_game_date}` : ""}
+                              </td>
+                              <td>
+                                <div className="team-cell">
+                                  {getCrestUrl(assets, mv.from_team_id) && (
+                                    <img
+                                      src={getCrestUrl(assets, mv.from_team_id)!}
+                                      alt=""
+                                      className="club-crest-xs"
+                                    />
+                                  )}
+                                  <span>{mv.from_team_name || "Agente libre"}</span>
+                                </div>
+                              </td>
+                              <td>
+                                <div className="team-cell">
+                                  {getCrestUrl(assets, mv.to_team_id) && (
+                                    <img
+                                      src={getCrestUrl(assets, mv.to_team_id)!}
+                                      alt=""
+                                      className="club-crest-xs"
+                                    />
+                                  )}
+                                  <span>{mv.to_team_name || "Agente libre"}</span>
+                                </div>
+                              </td>
+                              <td>
+                                <span className="inbox-cat-pill">
+                                  {mv.movement_type === "loan" || mv.movement_type === "loan_in" || mv.movement_type === "loan_out" || mv.movement_type === "ai_loan"
+                                    ? "Cesión"
+                                    : mv.movement_type === "release"
+                                      ? "Carta de libertad"
+                                      : mv.movement_type === "free"
+                                        ? "Agente libre"
+                                        : "Traspaso"}
+                                </span>
+                              </td>
+                              <td className="num">
+                                {mv.fee > 0 ? (
+                                  <strong
+                                    style={{
+                                      color:
+                                        mv.movement_type === "sale"
+                                          ? "#4ade80"
+                                          : mv.movement_type === "signing"
+                                            ? "#60a5fa"
+                                            : "#f8fafc",
+                                    }}
+                                  >
+                                    {formatMoney(mv.fee)}
+                                  </strong>
+                                ) : mv.movement_type === "free" || mv.movement_type === "release" ? (
+                                  <span className="muted">Libre</span>
+                                ) : (
+                                  "—"
+                                )}
+                              </td>
+                              <td className="muted">{condStr}</td>
+                            </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
               </section>
             );
           })()
@@ -2725,7 +3823,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    const list = (liveState?.squad ?? []).slice(0, 15).map((p) => ({
+                    const list = (liveState?.squad ?? []).map((p) => ({
                       ea_player_id: p.playerid,
                       ea_team_id: liveState?.user_team_id ?? 0,
                       is_gk: p.position_id === 0,
@@ -2734,7 +3832,7 @@ export function App() {
                   }}
                   disabled={!liveState?.in_cm || (liveState?.squad.length ?? 0) === 0}
                 >
-                  Capturar Caras 3D (Top 15)
+                  Capturar Caras 3D ({liveState?.squad.length ?? 0})
                 </button>
                 <button type="button" className="btn-secondary" onClick={handleSyncRenders}>
                   Cargar Renders ({assets?.renders_count ?? 0})
@@ -2760,14 +3858,468 @@ export function App() {
                 <strong className="pot">{squadStats.avgPot || "—"}</strong>
               </div>
               <div className="card kpi">
-                <span>En Transferibles / Cedibles</span>
+                <span>Enfermería / Acuerdos</span>
                 <strong>
-                  {squadStats.transferListed} / {squadStats.loanListed}
+                  {activeInjuriesMap.size} / {pendingTransfers.length}
                 </strong>
               </div>
             </div>
+
+            {(() => {
+              const squad = liveState?.squad ?? [];
+              const activeInjs = playerInjuries.filter(
+                (i) => i.status === "active" && getRemainingInjuryDays(i) > 0
+              );
+              const expiringContracts = squad.filter(
+                (p) => p.contract_until && p.contract_until <= refYear + 1
+              );
+              const cardWarnings = squad.filter((p) => (p.yellow_cards ?? 0) >= 4);
+              const userLeague = (cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? [])).find(
+                (s) => s.league_id === liveState?.user_league_id
+              );
+              const userStandingRow = userLeague?.teams.find(
+                (t) => t.team_id === liveState?.user_team_id
+              );
+              const unreadOffers = inboxMessages.filter(
+                (m) =>
+                  (m.status === "unread" || m.status === "read") &&
+                  (m.category === "transfer_offer" ||
+                    m.category === "loan_offer" ||
+                    m.category === "injury_report" ||
+                    m.category === "unhappy_player")
+              );
+
+              return (
+                <div className="profile-mid-grid" style={{ marginTop: 14 }}>
+                  <div className="card form-stack">
+                    <div className="squad-toolbar">
+                      <h3 className="profile-section-title" style={{ margin: 0 }}>
+                        Estado y Alertas de Plantilla
+                      </h3>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setActiveTab("squad")}
+                      >
+                        Ver Plantilla
+                      </button>
+                    </div>
+                    <div className="form-stack" style={{ gap: 8 }}>
+                      <div className="inbox-terms-box" style={{ justifyContent: "space-between" }}>
+                        <span>Partes médicos activos</span>
+                        <strong style={{ color: activeInjs.length > 0 ? "#fbbf24" : "#4ade80" }}>
+                          {activeInjs.length === 0
+                            ? "Sin bajas médicas"
+                            : `${activeInjs.length} jugador(es)`}
+                        </strong>
+                      </div>
+                      <div className="inbox-terms-box" style={{ justifyContent: "space-between" }}>
+                        <span>Contratos por expirar ({refYear}–{refYear + 1})</span>
+                        <strong>{expiringContracts.length}</strong>
+                      </div>
+                      <div className="inbox-terms-box" style={{ justifyContent: "space-between" }}>
+                        <span>Acumulación de tarjetas (4+ TA)</span>
+                        <strong style={{ color: cardWarnings.length > 0 ? "#fbbf24" : undefined }}>
+                          {cardWarnings.length} jugador(es)
+                        </strong>
+                      </div>
+                      <div className="inbox-terms-box" style={{ justifyContent: "space-between" }}>
+                        <span>Preacuerdos pendientes de ventana</span>
+                        <strong>{pendingTransfers.length}</strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="card form-stack">
+                    <div className="squad-toolbar">
+                      <h3 className="profile-section-title" style={{ margin: 0 }}>
+                        Buzón y Situación en Competición
+                      </h3>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setActiveTab("inbox")}
+                      >
+                        Abrir Buzón ({unreadInboxCount})
+                      </button>
+                    </div>
+                    {userStandingRow && userLeague && (
+                      <div className="inbox-terms-box" style={{ justifyContent: "space-between" }}>
+                        <span>{userLeague.league_name}</span>
+                        <strong>
+                          #{userStandingRow.pos} · {userStandingRow.pts} pts ({userStandingRow.played} PJ)
+                        </strong>
+                      </div>
+                    )}
+                    {(liveState?.matchups?.length ?? 0) > 0 && (
+                      <div className="inbox-terms-box" style={{ justifyContent: "space-between" }}>
+                        <span>Próximo cruce ({liveState!.matchups![0].comp_name})</span>
+                        <strong>
+                          {liveState!.matchups![0].home_name} vs {liveState!.matchups![0].away_name}
+                        </strong>
+                      </div>
+                    )}
+                    {unreadOffers.length === 0 ? (
+                      <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                        No hay ofertas ni avisos pendientes en el buzón ahora mismo.
+                      </p>
+                    ) : (
+                      <div className="form-stack" style={{ gap: 6 }}>
+                        {unreadOffers.slice(0, 4).map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className="btn-secondary"
+                            style={{ textAlign: "left", justifyContent: "space-between", display: "flex" }}
+                            onClick={() => {
+                              setSelectedInboxId(m.id);
+                              setActiveTab("inbox");
+                            }}
+                          >
+                            <span className="ellipsis">{m.subject}</span>
+                            <small className="muted">{m.in_game_date}</small>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </section>
         )}
+
+        {activeTab === "club_info" && (() => {
+          const squad = liveState?.squad ?? [];
+          const weeklyWages = squad.reduce((acc, p) => acc + (p.wage ?? 0), 0);
+          const userLeague = (cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? [])).find(
+            (s) => s.league_id === liveState?.user_league_id
+          );
+          const userStanding = userLeague?.teams.find(
+            (t) => t.team_id === liveState?.user_team_id
+          );
+          const brokenCount = playerPromises.filter((pr) => pr.status === "broken").length;
+          const keptCount = playerPromises.filter((pr) => pr.status === "kept").length;
+          const moraleScores = squad
+            .map((p) => p.morale?.morale)
+            .filter((v): v is number => typeof v === "number")
+            .map((v) => (v <= 5 ? v * 20 : v));
+          const avgMorale =
+            moraleScores.length > 0
+              ? Math.round(moraleScores.reduce((a, b) => a + b, 0) / moraleScores.length)
+              : 74;
+          const squadMood = Math.max(20, Math.min(99, avgMorale - brokenCount * 6 + keptCount * 3));
+          const leagueScoreBonus = userStanding
+            ? userStanding.pos <= 2
+              ? 14
+              : userStanding.pos <= 5
+                ? 6
+                : userStanding.pos >= 14
+                  ? -12
+                  : 0
+            : 0;
+          const boardMood = Math.max(20, Math.min(99, 72 + leagueScoreBonus - brokenCount * 4));
+          const fansMood = Math.max(
+            20,
+            Math.min(99, Math.round((squadMood * 0.45 + boardMood * 0.55)))
+          );
+          const moodLabel = (v: number) =>
+            v >= 78 ? "Muy alta" : v >= 60 ? "Favorable" : v >= 45 ? "Inquieta" : "Crítica";
+
+          return (
+            <section className="panel-scroll">
+              <header className="club-hero card">
+                <div className="club-hero-left">
+                  {userCrest ? (
+                    <img src={userCrest} alt="" className="club-crest-lg" />
+                  ) : (
+                    <div className="crest-placeholder">FC</div>
+                  )}
+                  <div>
+                    <span className="badge">
+                      {isManagingNationalTeam ? "Selección Nacional" : userLeague?.league_name ?? "Club en Modo Carrera"}
+                    </span>
+                    <h1>{liveState?.user_team_name ?? overview.career_name}</h1>
+                    <p className="muted">
+                      Temporada {getCurrentSeasonLabel()} · {squad.length} futbolistas en plantilla activa
+                    </p>
+                  </div>
+                </div>
+                <div className="hero-actions">
+                  <button type="button" onClick={() => setActiveTab("squad")}>
+                    Gestionar Plantilla
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setActiveTab("rules")}
+                  >
+                    ⚙ Reglas y Assets
+                  </button>
+                </div>
+              </header>
+
+              <div className="kpi-grid">
+                <div className="card kpi">
+                  <span>Presupuesto de fichajes</span>
+                  <strong>
+                    {liveState?.transfer_budget !== null && liveState?.transfer_budget !== undefined
+                      ? formatMoney(liveState.transfer_budget)
+                      : "—"}
+                  </strong>
+                </div>
+                <div className="card kpi">
+                  <span>Masa salarial semanal</span>
+                  <strong>{weeklyWages > 0 ? `${formatMoney(weeklyWages)}/sem` : "—"}</strong>
+                </div>
+                <div className="card kpi">
+                  <span>Nivel medio plantilla</span>
+                  <strong>
+                    {squadStats.avgOvr || "—"} <small className="pot">({squadStats.avgPot || "—"} POT)</small>
+                  </strong>
+                </div>
+                <div className="card kpi">
+                  <span>Posición en Liga</span>
+                  <strong>
+                    {userStanding ? `#${userStanding.pos} (${userStanding.pts} pts)` : "—"}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>
+                  Directiva, Afición y Vestuario
+                </h3>
+                <div className="morale-grid">
+                  <div className="morale-card">
+                    <span className="morale-label">Confianza Directiva</span>
+                    <strong>{boardMood}% · {moodLabel(boardMood)}</strong>
+                    <small className="muted">
+                      {userStanding
+                        ? `Clasificación actual: #${userStanding.pos} en ${userLeague?.league_name}`
+                        : "Sincroniza la clasificación para calibrar objetivos."}
+                    </small>
+                  </div>
+                  <div className="morale-card">
+                    <span className="morale-label">Ánimo Afición</span>
+                    <strong>{fansMood}% · {moodLabel(fansMood)}</strong>
+                    <small className="muted">
+                      Influye en la moral colectiva y empuje del equipo en casa.
+                    </small>
+                  </div>
+                  <div className="morale-card">
+                    <span className="morale-label">Ánimo Plantilla</span>
+                    <strong>{squadMood}% · {moodLabel(squadMood)}</strong>
+                    <small className="muted">
+                      Promesas cumplidas: {keptCount} · Rotas: {brokenCount}
+                    </small>
+                  </div>
+                </div>
+              </div>
+
+              <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>
+                  Competiciones en Curso ({liveState?.comp_progress?.length ?? 0})
+                </h3>
+                {!liveState?.comp_progress?.length ? (
+                  <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                    Sincroniza en EA FC 25 para listar las competiciones activas y trofeos conseguidos esta temporada.
+                  </p>
+                ) : (
+                  <div className="champions-grid">
+                    {liveState.comp_progress.map((cp, idx) => (
+                      <div key={`${cp.comp_name}-${idx}`} className="champion-season-card">
+                        <strong>{cp.comp_name}</strong>
+                        <span className={cp.won_trophy ? "inbox-cat-pill cat-promise_kept" : "inbox-cat-pill"}>
+                          {cp.won_trophy ? "Campeón" : `Temp. ${cp.season}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          );
+        })()}
+
+        {activeTab === "career" && (() => {
+          const uid = liveState?.user_team_id ?? null;
+          const clubOps = transferHistory.filter(
+            (t) =>
+              t.transfer_type === "signing" ||
+              t.transfer_type === "sale" ||
+              t.transfer_type === "loan_in" ||
+              t.transfer_type === "loan_out" ||
+              t.transfer_type === "free" ||
+              t.transfer_type === "release" ||
+              (uid !== null && (t.from_team_id === uid || t.to_team_id === uid))
+          );
+          const seasonMap = new Map<
+            string,
+            { season: string; signings: number; sales: number; loans: number; spent: number; earned: number }
+          >();
+          for (const op of clubOps) {
+            const cur = seasonMap.get(op.season_label) ?? {
+              season: op.season_label,
+              signings: 0,
+              sales: 0,
+              loans: 0,
+              spent: 0,
+              earned: 0,
+            };
+            if (op.transfer_type === "signing" || op.transfer_type === "free") {
+              cur.signings += 1;
+              cur.spent += op.fee ?? 0;
+            } else if (op.transfer_type === "sale") {
+              cur.sales += 1;
+              cur.earned += op.fee ?? 0;
+            } else if (op.transfer_type === "loan_in" || op.transfer_type === "loan_out") {
+              cur.loans += 1;
+            }
+            seasonMap.set(op.season_label, cur);
+          }
+          const seasonRows = Array.from(seasonMap.values()).sort((a, b) =>
+            b.season.localeCompare(a.season)
+          );
+          const totalSpent = seasonRows.reduce((a, r) => a + r.spent, 0);
+          const totalEarned = seasonRows.reduce((a, r) => a + r.earned, 0);
+          const netCareer = totalEarned - totalSpent;
+          const topSignings = [...clubOps]
+            .filter((o) => o.transfer_type === "signing" && o.fee > 0)
+            .sort((a, b) => b.fee - a.fee)
+            .slice(0, 5);
+          const topSales = [...clubOps]
+            .filter((o) => o.transfer_type === "sale" && o.fee > 0)
+            .sort((a, b) => b.fee - a.fee)
+            .slice(0, 5);
+
+          return (
+            <section className="panel-scroll">
+              <header className="section-head">
+                <div>
+                  <h2>Carrera del Mánager</h2>
+                  <small className="muted">
+                    Trayectoria acumulada en {overview.career_name} · Temporada actual {getCurrentSeasonLabel()}
+                  </small>
+                </div>
+              </header>
+
+              <div className="kpi-grid">
+                <div className="card kpi">
+                  <span>Temporadas con actividad</span>
+                  <strong>{Math.max(1, seasonRows.length)}</strong>
+                </div>
+                <div className="card kpi">
+                  <span>Inversión en fichajes</span>
+                  <strong style={{ color: "#f87171" }}>-{formatMoney(totalSpent)}</strong>
+                </div>
+                <div className="card kpi">
+                  <span>Ingresos por ventas</span>
+                  <strong style={{ color: "#4ade80" }}>+{formatMoney(totalEarned)}</strong>
+                </div>
+                <div className="card kpi">
+                  <span>Balance histórico neto</span>
+                  <strong style={{ color: netCareer >= 0 ? "#4ade80" : "#f87171" }}>
+                    {netCareer >= 0 ? "+" : ""}
+                    {formatMoney(netCareer)}
+                  </strong>
+                </div>
+              </div>
+
+              <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>
+                  Balance Económico y Movimientos por Temporada
+                </h3>
+                <div className="table-wrap">
+                  <table className="compact-table">
+                    <thead>
+                      <tr>
+                        <th>Temporada</th>
+                        <th className="num">Altas</th>
+                        <th className="num">Bajas</th>
+                        <th className="num">Cesiones</th>
+                        <th className="num">Gastado</th>
+                        <th className="num">Ingresado</th>
+                        <th className="num">Balance</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {seasonRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="muted">
+                            Aún no hay movimientos registrados en temporadas anteriores o en curso.
+                          </td>
+                        </tr>
+                      ) : (
+                        seasonRows.map((sr) => {
+                          const bal = sr.earned - sr.spent;
+                          return (
+                            <tr key={sr.season}>
+                              <td><strong>{sr.season}</strong></td>
+                              <td className="num">{sr.signings}</td>
+                              <td className="num">{sr.sales}</td>
+                              <td className="num">{sr.loans}</td>
+                              <td className="num" style={{ color: "#f87171" }}>-{formatMoney(sr.spent)}</td>
+                              <td className="num" style={{ color: "#4ade80" }}>+{formatMoney(sr.earned)}</td>
+                              <td className="num" style={{ color: bal >= 0 ? "#4ade80" : "#f87171" }}>
+                                {bal >= 0 ? "+" : ""}
+                                {formatMoney(bal)}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="profile-mid-grid">
+                <div className="card form-stack">
+                  <h3 className="profile-section-title" style={{ margin: 0 }}>
+                    Mayores Fichajes de la Carrera
+                  </h3>
+                  {topSignings.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>Sin fichajes con traspaso pagado todavía.</p>
+                  ) : (
+                    <ul className="fixture-list">
+                      {topSignings.map((t) => (
+                        <li key={t.id} className="fixture-item">
+                          <div className="fixture-item-top">
+                            <span>{t.season_label} · desde {t.from_team_name}</span>
+                            <strong style={{ color: "#f87171" }}>-{formatMoney(t.fee)}</strong>
+                          </div>
+                          <strong>{t.player_name}</strong>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="card form-stack">
+                  <h3 className="profile-section-title" style={{ margin: 0 }}>
+                    Mayores Ventas de la Carrera
+                  </h3>
+                  {topSales.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>Sin ventas registradas todavía.</p>
+                  ) : (
+                    <ul className="fixture-list">
+                      {topSales.map((t) => (
+                        <li key={t.id} className="fixture-item">
+                          <div className="fixture-item-top">
+                            <span>{t.season_label} · hacia {t.to_team_name}</span>
+                            <strong style={{ color: "#4ade80" }}>+{formatMoney(t.fee)}</strong>
+                          </div>
+                          <strong>{t.player_name}</strong>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {activeTab === "inbox" && (() => {
           const filteredMsgs = inboxMessages.filter((m) => {
@@ -2848,7 +4400,19 @@ export function App() {
                   </small>
                 </div>
                 <div className="squad-toolbar-group">
-                  <button type="button" onClick={handleSimulateInbox}>
+                  {isManagingNationalTeam && (
+                    <span
+                      className="inbox-cat-pill cat-unhappy_player"
+                      title="En selección nacional no se generan ofertas de fichajes de clubes"
+                    >
+                      Selección Nacional · Sin mercado de clubes
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSimulateInbox}
+                    disabled={isManagingNationalTeam}
+                  >
                     Simular mensajes
                   </button>
                 </div>
@@ -3170,6 +4734,76 @@ export function App() {
                             </>
                           )}
 
+                        {activeMsg.category === "injury_report" && activeMsg.ea_player_id && (() => {
+                          const payloadInjId =
+                            typeof parsedPayload.injury_id === "number"
+                              ? parsedPayload.injury_id
+                              : null;
+                          const matchedActive = playerInjuries.find(
+                            (i) =>
+                              i.status === "active" &&
+                              ((payloadInjId && i.id === payloadInjId) ||
+                                i.ea_player_id === activeMsg.ea_player_id)
+                          );
+                          if (!matchedActive) return null;
+                          if (matchedActive.is_infiltrated) {
+                            return (
+                              <span
+                                className="inbox-cat-pill cat-loan_offer"
+                                title="Jugará el próximo partido al 100%; tras ello cumplirá su recuperación ampliada"
+                              >
+                                Infiltración aplicada (100% para partido)
+                              </span>
+                            );
+                          }
+                          if (matchedActive.severity === "severe") return null;
+                          const extraDays =
+                            matchedActive.severity === "knock"
+                              ? 4
+                              : matchedActive.severity === "mild"
+                                ? 7
+                                : 11;
+                          return (
+                            <button
+                              type="button"
+                              className="btn-danger"
+                              title={`Permite jugar el próximo partido al 100%, alargando después la recuperación +${extraDays} días`}
+                              onClick={async () => {
+                                const cd = liveState?.career_date;
+                                const d = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
+                                try {
+                                  const res = await invoke<RushRecoveryResponse>(
+                                    "infiltrate_player_injury",
+                                    {
+                                      injuryId: matchedActive.id,
+                                      inGameDate: d,
+                                    }
+                                  );
+                                  setPlayerInjuries(res.injuries);
+                                  await refreshInbox();
+                                  const remActive = res.injuries.filter((x) => x.status === "active");
+                                  await applyInjuryBridgeFitness(remActive, [], [
+                                    { ea_player_id: matchedActive.ea_player_id, fitness: 95 },
+                                  ]);
+                                  setNoticeModal({
+                                    tone: "success",
+                                    title: "Infiltración aplicada para el partido",
+                                    message: res.message,
+                                  });
+                                } catch (err) {
+                                  setNoticeModal({
+                                    tone: "warning",
+                                    title: "No se pudo aplicar infiltración",
+                                    message: String(err),
+                                  });
+                                }
+                              }}
+                            >
+                              Infiltrar para el partido (100% · +{extraDays}d recup.)
+                            </button>
+                          );
+                        })()}
+
                         {isPendingDecision &&
                           activeMsg.category === "broken_promise" &&
                           activeMsg.ea_player_id && (
@@ -3292,6 +4926,22 @@ export function App() {
                 >
                   Enfermería ({activeInjuriesMap.size})
                 </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    const list = (liveState?.squad ?? []).map((p) => ({
+                      ea_player_id: p.playerid,
+                      ea_team_id: liveState?.user_team_id ?? 0,
+                      is_gk: p.position_id === 0,
+                    }));
+                    sendBridgeAction("capture_faces", { players: list });
+                  }}
+                  disabled={!liveState?.in_cm || (liveState?.squad.length ?? 0) === 0}
+                  title="Capturar los renders 3D de todos los futbolistas de la plantilla en EA FC 25"
+                >
+                  Cargar caras ({liveState?.squad.length ?? 0})
+                </button>
                 <button type="button" onClick={() => sendBridgeAction("sync_state")}>
                   Refrescar plantilla
                 </button>
@@ -3302,21 +4952,23 @@ export function App() {
               <div className="card" style={{ marginBottom: 12 }}>
                 <div className="squad-toolbar" style={{ marginBottom: 8 }}>
                   <div>
-                    <h3 style={{ margin: 0 }}>Enfermería del Club ({activeInjuriesMap.size} bajas activas)</h3>
+                    <h3 style={{ margin: 0 }}>Enfermería del Club ({activeInjuriesMap.size} incidencias activas)</h3>
                     <small className="muted">
-                      Las lesiones y altas médicas se gestionan automáticamente al avanzar días/partidos en EA FC 25 (forma física en 5 durante la baja y restaurada a 95 al recuperarse).
+                      Las molestias ("tocado") reducen la forma a 55–70%; las lesiones graves fijan la forma en 5 y se restauran a 95 al recibir el alta.
                     </small>
                   </div>
                 </div>
-                {playerInjuries.filter((i) => i.status === "active").length === 0 ? (
+                {playerInjuries.filter((i) => i.status === "active" && getRemainingInjuryDays(i) > 0).length === 0 ? (
                   <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
                     No hay jugadores lesionados actualmente. Pulsa <strong>Simular parte médico</strong> o avanza días/partidos en EA FC 25.
                   </p>
                 ) : (
                   <div className="form-stack" style={{ gap: 8 }}>
                     {playerInjuries
-                      .filter((i) => i.status === "active")
-                      .map((inj) => (
+                      .filter((i) => i.status === "active" && getRemainingInjuryDays(i) > 0)
+                      .map((inj) => {
+                        const remDays = getRemainingInjuryDays(inj);
+                        return (
                         <div
                           key={inj.id}
                           className="inbox-terms-box"
@@ -3324,13 +4976,32 @@ export function App() {
                         >
                           <div>
                             <div className="team-cell" style={{ gap: 8 }}>
-                              <span className={`inbox-cat-pill ${inj.severity === "severe" ? "cat-broken_promise" : "cat-unhappy_player"}`}>
-                                {inj.severity === "mild" ? "Leve" : inj.severity === "moderate" ? "Moderada" : "Grave"} · {inj.duration_days}d
+                              <span
+                                className={`inbox-cat-pill ${
+                                  inj.is_infiltrated
+                                    ? "cat-promise_kept"
+                                    : inj.severity === "severe"
+                                      ? "cat-broken_promise"
+                                      : inj.severity === "knock"
+                                        ? "cat-loan_offer"
+                                        : "cat-unhappy_player"
+                                }`}
+                              >
+                                {inj.is_infiltrated
+                                  ? "Infiltrado (100% partido)"
+                                  : inj.severity === "knock"
+                                    ? `Tocado (~${inj.fitness_impact}% forma)`
+                                    : inj.severity === "mild"
+                                      ? "Leve"
+                                      : inj.severity === "moderate"
+                                        ? "Moderada"
+                                        : "Grave"}{" "}
+                                · {remDays}d restantes
                               </span>
                               <strong>{inj.player_name}</strong>
                             </div>
                             <small className="muted">
-                              {inj.injury_name} · Causa: {inj.cause} · Alta prevista: <strong>{inj.expected_return_date}</strong>
+                              {inj.injury_name} · Causa: {inj.cause} · Duración: {inj.duration_days}d · Alta prevista: <strong>{inj.expected_return_date}</strong>
                             </small>
                           </div>
                           <div className="input-row" style={{ gap: 8 }}>
@@ -3345,41 +5016,59 @@ export function App() {
                                   inGameDate: d,
                                 });
                                 setPlayerInjuries(updated);
-                                await applyInjuryBridgeFitness([], [inj.ea_player_id]);
+                                const remainingActive = updated.filter(
+                                  (x) => x.status === "active" && x.ea_player_id !== inj.ea_player_id
+                                );
+                                await applyInjuryBridgeFitness(remainingActive, [inj.ea_player_id]);
                               }}
                             >
                               Dar alta
                             </button>
-                            <button
-                              type="button"
-                              className="btn-danger"
-                              title="Riesgo del 35% de recaída; si funciona vuelve al instante con fitness 85"
-                              onClick={async () => {
-                                const cd = liveState?.career_date;
-                                const d = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
-                                const res = await invoke<RushRecoveryResponse>("rush_player_recovery", {
-                                  injuryId: inj.id,
-                                  inGameDate: d,
-                                });
-                                setPlayerInjuries(res.injuries);
-                                if (res.outcome === "rushed") {
-                                  await sendBridgeAction("set_fitness", {
-                                    ea_player_id: inj.ea_player_id,
-                                    fitness: 85,
-                                  });
-                                }
-                                setNoticeModal({
-                                  tone: res.outcome === "relapse" ? "warning" : "success",
-                                  title: res.outcome === "relapse" ? "¡Recaída médica!" : "Infiltración aplicada",
-                                  message: res.message,
-                                });
-                              }}
-                            >
-                              Infiltrar / Forzar
-                            </button>
+                            {!inj.is_infiltrated && inj.severity !== "severe" && (
+                              <button
+                                type="button"
+                                className="btn-danger"
+                                title="Juega el próximo partido al 100% de forma, pero su recuperación posterior se alargará"
+                                onClick={async () => {
+                                  const cd = liveState?.career_date;
+                                  const d = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
+                                  try {
+                                    const res = await invoke<RushRecoveryResponse>(
+                                      "infiltrate_player_injury",
+                                      {
+                                        injuryId: inj.id,
+                                        inGameDate: d,
+                                      }
+                                    );
+                                    setPlayerInjuries(res.injuries);
+                                    await refreshInbox();
+                                    const remainingActive = res.injuries.filter(
+                                      (x) => x.status === "active"
+                                    );
+                                    await applyInjuryBridgeFitness(remainingActive, [], [
+                                      { ea_player_id: inj.ea_player_id, fitness: 95 },
+                                    ]);
+                                    setNoticeModal({
+                                      tone: "success",
+                                      title: "Infiltración aplicada",
+                                      message: res.message,
+                                    });
+                                  } catch (err) {
+                                    setNoticeModal({
+                                      tone: "warning",
+                                      title: "No se pudo infiltrar",
+                                      message: String(err),
+                                    });
+                                  }
+                                }}
+                              >
+                                Infiltrar (100% · +{inj.severity === "knock" ? 4 : inj.severity === "mild" ? 7 : 11}d)
+                              </button>
+                            )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                   </div>
                 )}
               </div>
@@ -3412,7 +5101,7 @@ export function App() {
                         { key: "cards", label: "TA/TR" },
                         { key: "wage", label: "Salario" },
                         { key: "contract", label: "Fin" },
-                        { key: "status", label: "Estado" },
+                        { key: "status", label: "Ánimo / Estado" },
                       ] as { key: SquadSortKey; label: string }[]
                     ).map((col) => {
                       const isActive = squadSort?.key === col.key;
@@ -3440,8 +5129,9 @@ export function App() {
                     const line = getPosLine(posLabel);
                     const face = getFaceUrl(assets, p.playerid);
                     const flag = getFlagUrl(assets, p.nationality_id);
-                    const minPlayed = getLiveMinutes(p);
-                    const xg = getLiveXg(p);
+                    const scopedStats = getClubScopedStats(p);
+                    const minPlayed = scopedStats.minutes;
+                    const xg = scopedStats.xg.toFixed(2);
                     const formationSlots = FORMATIONS[formation] ?? FORMATIONS["4-3-3"];
                     const slotBadge =
                       idx < 11 ? (
@@ -3549,30 +5239,6 @@ export function App() {
                             )}
                             <strong className="ellipsis">{p.name ?? `#${p.playerid}`}</strong>
                             {flag && <img src={flag} alt="" className="flag-icon" />}
-                            {p.transfer_listed && (
-                              <span
-                                className="squad-status-pill is-transfer"
-                                title="Declarado transferible"
-                              >
-                                TRANSF.
-                              </span>
-                            )}
-                            {p.loan_listed && (
-                              <span
-                                className="squad-status-pill is-loan"
-                                title="Declarado cedible"
-                              >
-                                CEDIBLE
-                              </span>
-                            )}
-                            {activeInjuriesMap.get(p.playerid) && (
-                              <span
-                                className="inbox-cat-pill cat-broken_promise"
-                                title={`${activeInjuriesMap.get(p.playerid)!.injury_name} (alta: ${activeInjuriesMap.get(p.playerid)!.expected_return_date})`}
-                              >
-                                +{activeInjuriesMap.get(p.playerid)!.duration_days}d
-                              </span>
-                            )}
                           </div>
                         </td>
                         <td>
@@ -3580,16 +5246,16 @@ export function App() {
                         </td>
                         <td className="num">{p.ovr ?? "—"}</td>
                         <td className="num pot">{p.pot ?? "—"}</td>
-                        <td className="num">{p.apps ?? 0}</td>
+                        <td className="num">{scopedStats.apps}</td>
                         <td className="num muted">{minPlayed}&apos;</td>
-                        <td className="num">{p.goals ?? 0}</td>
-                        <td className="num">{p.assists ?? 0}</td>
+                        <td className="num">{scopedStats.goals}</td>
+                        <td className="num">{scopedStats.assists}</td>
                         <td className="num">{xg}</td>
                         <td className="num">
-                          {formatMatchRating(p.avg_rating)}
+                          {formatMatchRating(scopedStats.avgRating)}
                         </td>
                         <td className="num muted">
-                          {p.yellow_cards ?? 0}/{p.red_cards ?? 0}
+                          {scopedStats.yellowCards}/{scopedStats.redCards}
                         </td>
                         <td className="num muted">
                           {p.wage && p.wage > 0 ? formatMoney(p.wage) : "—"}
@@ -3597,10 +5263,64 @@ export function App() {
                         <td className="num muted">{p.contract_until ?? "—"}</td>
                         <td>
                           <div className="status-pills">
-                            {p.transfer_listed && (
-                              <span className="tag tag-transfer">Transferible</span>
-                            )}
-                            {p.loan_listed && <span className="tag tag-loan">Cedible</span>}
+                            {(() => {
+                              const inj = activeInjuriesMap.get(p.playerid);
+                              const pt = pendingTransferByPid.get(p.playerid);
+                              const moraleInfo = normalizeMoraleValue(p.morale?.morale, 72);
+                              return (
+                                <>
+                                  {!inj && !pt && !p.transfer_listed && !p.loan_listed && (
+                                    <span className={`morale-pill ${moraleInfo.tone}`} style={{ fontSize: "0.7rem", padding: "2px 6px" }}>
+                                      {moraleInfo.label}
+                                    </span>
+                                  )}
+                                  {inj && (
+                                    <span
+                                      className="inbox-cat-pill cat-broken_promise"
+                                      style={
+                                        inj.is_infiltrated
+                                          ? {
+                                              background: "rgba(74, 222, 128, 0.15)",
+                                              borderColor: "rgba(74, 222, 128, 0.4)",
+                                              color: "#4ade80",
+                                            }
+                                          : inj.severity === "knock"
+                                            ? {
+                                                background: "rgba(245, 158, 11, 0.16)",
+                                                borderColor: "rgba(245, 158, 11, 0.45)",
+                                                color: "#fbbf24",
+                                              }
+                                            : undefined
+                                      }
+                                      title={`${inj.injury_name} · Alta: ${inj.expected_return_date}`}
+                                    >
+                                      {inj.is_infiltrated
+                                        ? "Infiltrado 100%"
+                                        : inj.severity === "knock"
+                                          ? `Tocado ~${inj.fitness_impact}%`
+                                          : `Baja +${inj.remaining_days}d`}
+                                    </span>
+                                  )}
+                                  {pt && (
+                                    <span
+                                      className="squad-status-pill"
+                                      style={{
+                                        background: "rgba(245, 158, 11, 0.16)",
+                                        borderColor: "rgba(245, 158, 11, 0.45)",
+                                        color: "#fbbf24",
+                                      }}
+                                      title={`Acuerdo cerrado → ${pt.to_team_name} (efectivo el ${pt.effective_date})`}
+                                    >
+                                      Acordado {pt.effective_date}
+                                    </span>
+                                  )}
+                                  {p.transfer_listed && (
+                                    <span className="tag tag-transfer">Transferible</span>
+                                  )}
+                                  {p.loan_listed && <span className="tag tag-loan">Cedible</span>}
+                                </>
+                              );
+                            })()}
                           </div>
                         </td>
                       </tr>
@@ -3697,7 +5417,8 @@ export function App() {
                       Mercado de Jugadores
                     </button>
                     <button type="button" className="active">
-                      Historial ({transferHistory.length})
+                      Historial ({transferHistory.length}
+                      {pendingTransfers.length > 0 ? ` · ${pendingTransfers.length} acord.` : ""})
                     </button>
                   </div>
                   <div className="pill-select">
@@ -3751,6 +5472,119 @@ export function App() {
                   </strong>
                 </div>
               </div>
+
+              {pendingTransfers.length > 0 && (
+                <div
+                  className="card"
+                  style={{
+                    borderColor: "rgba(245, 158, 11, 0.4)",
+                    background: "rgba(245, 158, 11, 0.06)",
+                  }}
+                >
+                  <div className="squad-toolbar" style={{ marginBottom: 10 }}>
+                    <div>
+                      <h3 style={{ margin: 0, color: "#fbbf24" }}>
+                        Acuerdos cerrados para el próximo mercado ({pendingTransfers.length})
+                      </h3>
+                      <small className="muted">
+                        Se ejecutarán automáticamente en EA FC 25 cuando el calendario alcance su fecha de apertura de ventana.
+                      </small>
+                    </div>
+                  </div>
+                  <div className="table-wrap">
+                    <table className="compact-table">
+                      <thead>
+                        <tr>
+                          <th>Ventana efectiva</th>
+                          <th>Operación</th>
+                          <th>Jugador</th>
+                          <th>Origen</th>
+                          <th>Destino</th>
+                          <th className="num">Importe / Condiciones</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {pendingTransfers.map((pt) => {
+                          const tl = typeLabel(pt.transfer_type);
+                          return (
+                            <tr key={pt.id}>
+                              <td>
+                                <strong style={{ color: "#fbbf24" }}>{pt.effective_date}</strong>
+                                <div className="muted" style={{ fontSize: "0.75rem" }}>
+                                  Acordado: {pt.agreed_date}
+                                </div>
+                              </td>
+                              <td>
+                                <span className={`inbox-cat-pill ${tl.cls}`}>{tl.text}</span>
+                              </td>
+                              <td>
+                                <strong>{pt.player_name}</strong>
+                              </td>
+                              <td>
+                                <div className="team-cell">
+                                  {getCrestUrl(assets, pt.from_team_id) && (
+                                    <img
+                                      src={getCrestUrl(assets, pt.from_team_id)!}
+                                      alt=""
+                                      className="club-crest-xs"
+                                    />
+                                  )}
+                                  <span>{pt.from_team_name || "—"}</span>
+                                </div>
+                              </td>
+                              <td>
+                                <div className="team-cell">
+                                  {getCrestUrl(assets, pt.to_team_id) && (
+                                    <img
+                                      src={getCrestUrl(assets, pt.to_team_id)!}
+                                      alt=""
+                                      className="club-crest-xs"
+                                    />
+                                  )}
+                                  <span>{pt.to_team_name || "—"}</span>
+                                </div>
+                              </td>
+                              <td className="num">
+                                {pt.fee > 0 ? (
+                                  <strong>{formatMoney(pt.fee)}</strong>
+                                ) : (
+                                  <span className="muted">Cesión</span>
+                                )}
+                                {pt.notes && (
+                                  <div className="muted" style={{ fontSize: "0.74rem" }}>
+                                    {pt.notes}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="num">
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  style={{ padding: "4px 8px", fontSize: "0.75rem" }}
+                                  onClick={async () => {
+                                    try {
+                                      const updated = await invoke<PendingTransferRow[]>(
+                                        "cancel_pending_transfer",
+                                        { id: pt.id }
+                                      );
+                                      setPendingTransfers(updated);
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }}
+                                >
+                                  Cancelar
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               <div className="table-wrap">
                 <table className="compact-table">
@@ -3815,12 +5649,23 @@ export function App() {
                               {t.fee > 0 ? (
                                 <strong
                                   style={{
-                                    color: t.transfer_type === "sale" ? "#4ade80" : "#f87171",
+                                    color:
+                                      t.transfer_type === "sale"
+                                        ? "#4ade80"
+                                        : t.transfer_type === "signing"
+                                          ? "#f87171"
+                                          : "#f8fafc",
                                   }}
                                 >
-                                  {t.transfer_type === "sale" ? "+" : "-"}
+                                  {t.transfer_type === "sale"
+                                    ? "+"
+                                    : t.transfer_type === "signing"
+                                      ? "-"
+                                      : ""}
                                   {formatMoney(t.fee)}
                                 </strong>
+                              ) : t.transfer_type === "free" || t.transfer_type === "release" ? (
+                                <span className="muted">Libre</span>
                               ) : (
                                 "—"
                               )}
@@ -3860,15 +5705,35 @@ export function App() {
                       type="button"
                       onClick={() => {
                         refreshTransferHistory();
+                        refreshPendingTransfers();
                         setMarketViewMode("history");
                       }}
                     >
-                      Historial ({transferHistory.length})
+                      Historial ({transferHistory.length}
+                      {pendingTransfers.length > 0 ? ` · ${pendingTransfers.length} acord.` : ""})
                     </button>
                   </div>
                   <span className="badge">{players.length} resultados</span>
                 </div>
               </header>
+
+              {isManagingNationalTeam && (
+                <div
+                  className="card"
+                  style={{
+                    marginBottom: 12,
+                    borderColor: "rgba(245, 158, 11, 0.45)",
+                    background: "rgba(245, 158, 11, 0.08)",
+                  }}
+                >
+                  <strong style={{ color: "#fbbf24" }}>
+                    Modo Selección Nacional ({liveState?.user_team_name})
+                  </strong>
+                  <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.85rem" }}>
+                    Puedes dirigir la selección, organizar la convocatoria y disputar partidos, pero las selecciones nacionales no realizan fichajes ni cesiones.
+                  </p>
+                </div>
+              )}
 
               <div className="table-wrap">
                 <table className="compact-table">
@@ -4104,6 +5969,34 @@ export function App() {
                       );
                     })}
                   </div>
+
+                  <div className="cal-footer-bar">
+                    <div className="cal-legend-row">
+                      <strong>Leyenda:</strong>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#10b981" }} />
+                        LaLiga
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#38bdf8" }} />
+                        Champions (UCL)
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#f59e0b" }} />
+                        Copa
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#a855f7" }} />
+                        Supercopa
+                      </span>
+                    </div>
+                    <div className="cal-legend-row">
+                      <strong>Fechas clave de mercado:</strong>
+                      <span>Verano: 15 Jun – 31 Ago (Deadline 24h)</span>
+                      <span>·</span>
+                      <span>Invierno: 1 Ene – 31 Ene (Deadline 24h)</span>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="sf-row">
@@ -4263,9 +6156,22 @@ export function App() {
         )}
 
         {activeTab === "leagues" && (() => {
-          const liveLeagues = (liveState?.standings ?? []).filter(
+          const allLiveLeagues = (cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? [])).filter(
             (l) => (l.is_women ? 1 : 0) === genderMode
           );
+          const userTid = liveState?.user_team_id ?? 0;
+          const userLid = liveState?.user_league_id ?? 0;
+          const isMyComp = (l: LiveLeagueStanding) =>
+            (userLid > 0 && l.league_id === userLid) ||
+            (userTid > 0 && l.teams.some((t) => t.team_id === userTid));
+          const myLeagues = allLiveLeagues.filter(isMyComp);
+          const otherLeagues = allLiveLeagues.filter((l) => !isMyComp(l));
+          const liveLeagues =
+            leaguesScope === "mine"
+              ? myLeagues.length > 0
+                ? myLeagues
+                : allLiveLeagues
+              : otherLeagues;
           const sourceLeagues =
             leaguesViewMode === "history"
               ? historyStandings.filter((l) => (l.is_women ? 1 : 0) === genderMode)
@@ -4289,10 +6195,23 @@ export function App() {
                 <div className="pill-select">
                   <button
                     type="button"
-                    className={leaguesViewMode === "standings" ? "active" : ""}
-                    onClick={() => setLeaguesViewMode("standings")}
+                    className={leaguesViewMode === "standings" && leaguesScope === "mine" ? "active" : ""}
+                    onClick={() => {
+                      setLeaguesViewMode("standings");
+                      setLeaguesScope("mine");
+                    }}
                   >
-                    Clasificación en Vivo
+                    Mis competiciones ({myLeagues.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={leaguesViewMode === "standings" && leaguesScope === "others" ? "active" : ""}
+                    onClick={() => {
+                      setLeaguesViewMode("standings");
+                      setLeaguesScope("others");
+                    }}
+                  >
+                    Otras competiciones ({otherLeagues.length})
                   </button>
                   <button
                     type="button"
@@ -4335,22 +6254,30 @@ export function App() {
                           )}
                         </select>
                       )}
-                      <select
-                        value={activeStanding?.league_id ?? ""}
-                        onChange={(e) =>
-                          setStandingsLeagueId(e.target.value ? Number(e.target.value) : null)
-                        }
-                      >
+                      <div className="comp-pills-bar">
                         {sourceLeagues.length === 0 ? (
-                          <option value="">Sin ligas sincronizadas</option>
+                          <span className="muted" style={{ fontSize: "0.84rem" }}>
+                            Sin competiciones sincronizadas en esta categoría
+                          </span>
                         ) : (
-                          sourceLeagues.map((l) => (
-                            <option key={l.league_id} value={l.league_id}>
-                              {l.league_name} ({l.teams.length})
-                            </option>
-                          ))
+                          sourceLeagues.map((l) => {
+                            const isActive = activeStanding?.league_id === l.league_id;
+                            return (
+                              <button
+                                key={l.league_id}
+                                type="button"
+                                className={`comp-pill${isActive ? " active" : ""}`}
+                                onClick={() => {
+                                  setStandingsLeagueId(l.league_id);
+                                  setSelectedMatchday(null);
+                                }}
+                              >
+                                {l.league_name} ({l.teams.length})
+                              </button>
+                            );
+                          })
                         )}
-                      </select>
+                      </div>
                     </div>
 
                     {leaguesViewMode === "standings" && (
@@ -4382,8 +6309,139 @@ export function App() {
                       </p>
                     </div>
                   ) : (
-                    <div className="league-hub-grid">
+                    <>
+                      {activeStanding.teams.every((t) => t.played === 0 && t.pts === 0) && (
+                        <div className="card" style={{ padding: "10px 14px", borderColor: "rgba(245, 158, 11, 0.35)" }}>
+                          <small className="muted">
+                            <strong>Nota técnica de EA FC 25:</strong> el juego mantiene la tabla{" "}
+                            <code>leagueteamlinks</code> a <strong>0</strong> en memoria durante esta competición
+                            (los puntos de ligas en curso los calcula internamente en C++ fuera del alcance de Lua).
+                            Las estadísticas de goleadores, asistentes, tarjetas y notas de la derecha sí se leen en directo.
+                          </small>
+                        </div>
+                      )}
+                      {(() => {
+                        const lgFixtures = activeStanding.fixtures ?? [];
+                        const mdSet = new Set<number>();
+                        let latestPlayedMd = 0;
+                        for (const fx of lgFixtures) {
+                          if (fx.matchday > 0) {
+                            mdSet.add(fx.matchday);
+                            if (fx.played && fx.matchday > latestPlayedMd) {
+                              latestPlayedMd = fx.matchday;
+                            }
+                          }
+                        }
+                        const allMds = Array.from(mdSet).sort((a, b) => a - b);
+                        const currentMd =
+                          selectedMatchday !== null && mdSet.has(selectedMatchday)
+                            ? selectedMatchday
+                            : latestPlayedMd > 0
+                              ? latestPlayedMd
+                              : allMds[0] ?? 1;
+                        const isHistoricalMd =
+                          allMds.length > 0 && latestPlayedMd > 0 && currentMd < latestPlayedMd;
+
+                        const displayTeams = (() => {
+                          if (!isHistoricalMd) return activeStanding.teams;
+                          const map = new Map<
+                            number,
+                            {
+                              team_id: number;
+                              name: string;
+                              pos: number;
+                              played: number;
+                              won: number;
+                              drawn: number;
+                              lost: number;
+                              gf: number;
+                              ga: number;
+                              gd: number;
+                              pts: number;
+                            }
+                          >();
+                          for (const t of activeStanding.teams) {
+                            map.set(t.team_id, {
+                              team_id: t.team_id,
+                              name: t.name,
+                              pos: 0,
+                              played: 0,
+                              won: 0,
+                              drawn: 0,
+                              lost: 0,
+                              gf: 0,
+                              ga: 0,
+                              gd: 0,
+                              pts: 0,
+                            });
+                          }
+                          for (const fx of lgFixtures) {
+                            if (
+                              fx.played &&
+                              fx.matchday > 0 &&
+                              fx.matchday <= currentMd &&
+                              fx.home_goals !== null &&
+                              fx.home_goals !== undefined &&
+                              fx.away_goals !== null &&
+                              fx.away_goals !== undefined
+                            ) {
+                              const ht = map.get(fx.home_team_id);
+                              const at = map.get(fx.away_team_id);
+                              if (ht && at) {
+                                ht.played += 1;
+                                at.played += 1;
+                                ht.gf += fx.home_goals;
+                                ht.ga += fx.away_goals;
+                                at.gf += fx.away_goals;
+                                at.ga += fx.home_goals;
+                                if (fx.home_goals > fx.away_goals) {
+                                  ht.won += 1;
+                                  ht.pts += 3;
+                                  at.lost += 1;
+                                } else if (fx.away_goals > fx.home_goals) {
+                                  at.won += 1;
+                                  at.pts += 3;
+                                  ht.lost += 1;
+                                } else {
+                                  ht.drawn += 1;
+                                  at.drawn += 1;
+                                  ht.pts += 1;
+                                  at.pts += 1;
+                                }
+                              }
+                            }
+                          }
+                          const arr = Array.from(map.values()).map((t) => ({
+                            ...t,
+                            gd: t.gf - t.ga,
+                          }));
+                          arr.sort(
+                            (a, b) =>
+                              b.pts - a.pts ||
+                              b.gd - a.gd ||
+                              b.gf - a.gf ||
+                              a.name.localeCompare(b.name, "es")
+                          );
+                          return arr;
+                        })();
+
+                        return (
+                      <div className="league-hub-grid">
                       <div className="table-wrap">
+                        {isHistoricalMd && (
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", background: "rgba(16, 185, 129, 0.1)", borderBottom: "1px solid var(--border)", fontSize: "0.78rem" }}>
+                            <span>
+                              Viendo clasificación acumulada hasta <strong>Jornada {currentMd}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              className="btn-tiny"
+                              onClick={() => setSelectedMatchday(latestPlayedMd)}
+                            >
+                              Volver a actual (J{latestPlayedMd})
+                            </button>
+                          </div>
+                        )}
                         <table className="compact-table">
                           <thead>
                             <tr>
@@ -4400,7 +6458,7 @@ export function App() {
                             </tr>
                           </thead>
                           <tbody>
-                            {activeStanding.teams.map((tm, idx) => {
+                            {displayTeams.map((tm, idx) => {
                               const crest = getCrestUrl(assets, tm.team_id);
                               const isUser = tm.team_id === liveState?.user_team_id;
                               return (
@@ -4434,107 +6492,232 @@ export function App() {
                         </table>
                       </div>
 
-                      <div className="card form-stack">
-                        <h3 className="profile-section-title">
-                          Estadísticas de {activeStanding.league_name}
-                        </h3>
-                        <div className="leader-tabs">
-                          {(
-                            [
-                              { id: "scorers", label: "Goleadores" },
-                              { id: "assisters", label: "Asistentes" },
-                              { id: "clean_sheets", label: "P. a Cero" },
-                              { id: "yellows", label: "Amarillas" },
-                              { id: "reds", label: "Rojas" },
-                              { id: "ratings", label: "Mejor Nota" },
-                            ] as const
-                          ).map((tab) => (
-                            <button
-                              key={tab.id}
-                              type="button"
-                              className={leaderCategory === tab.id ? "active" : ""}
-                              onClick={() => setLeaderCategory(tab.id)}
-                            >
-                              {tab.label}
-                            </button>
-                          ))}
+                      <div className="league-right-col">
+                        <div className="card league-round-card">
+                          {(() => {
+                            const lgFixtures = activeStanding.fixtures ?? [];
+                            const mdSet = new Set<number>();
+                            let latestPlayedMd = 1;
+                            for (const fx of lgFixtures) {
+                              if (fx.matchday > 0) {
+                                mdSet.add(fx.matchday);
+                                if (fx.played && fx.matchday > latestPlayedMd) {
+                                  latestPlayedMd = fx.matchday;
+                                }
+                              }
+                            }
+                            const allMds = Array.from(mdSet).sort((a, b) => a - b);
+                            const currentMd =
+                              selectedMatchday !== null && mdSet.has(selectedMatchday)
+                                ? selectedMatchday
+                                : mdSet.has(latestPlayedMd)
+                                  ? latestPlayedMd
+                                  : allMds[0] ?? 1;
+                            const curIdx = allMds.indexOf(currentMd);
+                            const mdFixtures = lgFixtures.filter((fx) => fx.matchday === currentMd);
+
+                            return (
+                              <>
+                                <div className="league-round-head">
+                                  <h3 className="profile-section-title" style={{ margin: 0 }}>
+                                    Jornadas
+                                  </h3>
+                                  {allMds.length > 0 && (
+                                    <div className="league-round-nav">
+                                      <button
+                                        type="button"
+                                        className="btn-tiny"
+                                        disabled={curIdx <= 0}
+                                        onClick={() =>
+                                          curIdx > 0 && setSelectedMatchday(allMds[curIdx - 1])
+                                        }
+                                      >
+                                        ‹
+                                      </button>
+                                      <select
+                                        className="league-round-select"
+                                        value={currentMd}
+                                        onChange={(e) => setSelectedMatchday(Number(e.target.value))}
+                                      >
+                                        {allMds.map((md) => (
+                                          <option key={md} value={md}>
+                                            Jornada {md}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        type="button"
+                                        className="btn-tiny"
+                                        disabled={curIdx < 0 || curIdx >= allMds.length - 1}
+                                        onClick={() =>
+                                          curIdx >= 0 &&
+                                          curIdx < allMds.length - 1 &&
+                                          setSelectedMatchday(allMds[curIdx + 1])
+                                        }
+                                      >
+                                        ›
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {mdFixtures.length === 0 ? (
+                                  <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
+                                    Sin partidos de jornada registrados para {activeStanding.league_name}.
+                                  </p>
+                                ) : (
+                                  <div className="league-round-list">
+                                    {mdFixtures.map((fx, fi) => {
+                                      const hCrest = getCrestUrl(assets, fx.home_team_id);
+                                      const aCrest = getCrestUrl(assets, fx.away_team_id);
+                                      const isUserRow =
+                                        fx.home_team_id === liveState?.user_team_id ||
+                                        fx.away_team_id === liveState?.user_team_id;
+                                      return (
+                                        <div
+                                          key={`${fx.date_int}-${fx.home_team_id}-${fi}`}
+                                          className={
+                                            isUserRow
+                                              ? "league-round-row is-user"
+                                              : "league-round-row"
+                                          }
+                                        >
+                                          <div className="lr-team lr-home">
+                                            <span className="lr-name">{fx.home_name}</span>
+                                            {hCrest && (
+                                              <img src={hCrest} alt="" className="club-crest-xs" />
+                                            )}
+                                          </div>
+                                          <span className="lr-score">
+                                            {fx.played &&
+                                            fx.home_goals !== null &&
+                                            fx.home_goals !== undefined &&
+                                            fx.away_goals !== null &&
+                                            fx.away_goals !== undefined
+                                              ? `${fx.home_goals} - ${fx.away_goals}`
+                                              : fx.match_time ?? "vs"}
+                                          </span>
+                                          <div className="lr-team lr-away">
+                                            {aCrest && (
+                                              <img src={aCrest} alt="" className="club-crest-xs" />
+                                            )}
+                                            <span className="lr-name">{fx.away_name}</span>
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
                         </div>
 
-                        {(() => {
-                          const list = activeStanding.leaders?.[leaderCategory] ?? [];
-                          if (list.length === 0) {
+                        <div className="card league-stats-card">
+                          <h3 className="profile-section-title" style={{ marginBottom: 6 }}>
+                            Estadísticas de {activeStanding.league_name}
+                          </h3>
+                          <div className="leader-tabs">
+                            {(
+                              [
+                                { id: "scorers", label: "Goleadores" },
+                                { id: "assisters", label: "Asistentes" },
+                                { id: "clean_sheets", label: "P. a Cero" },
+                                { id: "yellows", label: "Amarillas" },
+                                { id: "reds", label: "Rojas" },
+                                { id: "ratings", label: "Mejor Nota" },
+                              ] as const
+                            ).map((tab) => (
+                              <button
+                                key={tab.id}
+                                type="button"
+                                className={leaderCategory === tab.id ? "active" : ""}
+                                onClick={() => setLeaderCategory(tab.id)}
+                              >
+                                {tab.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          {(() => {
+                            const list = activeStanding.leaders?.[leaderCategory] ?? [];
+                            if (list.length === 0) {
+                              return (
+                                <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                                  Sin estadísticas registradas todavía en esta categoría para{" "}
+                                  {activeStanding.league_name}.
+                                </p>
+                              );
+                            }
+                            const valHeader =
+                              leaderCategory === "scorers"
+                                ? "Goles"
+                                : leaderCategory === "assisters"
+                                  ? "Asist."
+                                  : leaderCategory === "clean_sheets"
+                                    ? "P. Cero"
+                                    : leaderCategory === "yellows"
+                                      ? "TA"
+                                      : leaderCategory === "reds"
+                                        ? "TR"
+                                        : "Nota";
                             return (
-                              <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
-                                Sin estadísticas registradas todavía en esta categoría para{" "}
-                                {activeStanding.league_name}.
-                              </p>
+                              <div className="table-wrap league-stats-scroll">
+                                <table className="compact-table">
+                                  <thead>
+                                    <tr>
+                                      <th style={{ width: 32 }}>#</th>
+                                      <th>Jugador ({list.length})</th>
+                                      <th>Club</th>
+                                      <th>PJ</th>
+                                      <th>{valHeader}</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {list.map((it, rIdx) => {
+                                      const crest = getCrestUrl(assets, it.team_id);
+                                      const isUser = it.team_id === liveState?.user_team_id;
+                                      return (
+                                        <tr
+                                          key={`${it.player_id}-${rIdx}`}
+                                          className={isUser ? "user-club-row" : undefined}
+                                        >
+                                          <td className="num muted">{rIdx + 1}</td>
+                                          <td>
+                                            <strong>{it.name}</strong>
+                                          </td>
+                                          <td>
+                                            <div className="team-cell">
+                                              {crest && (
+                                                <img
+                                                  src={crest}
+                                                  alt=""
+                                                  className="club-crest-xs"
+                                                />
+                                              )}
+                                              <span className="muted">{it.team_name}</span>
+                                            </div>
+                                          </td>
+                                          <td className="num muted">{it.apps}</td>
+                                          <td className="num leader-val">
+                                            {leaderCategory === "ratings"
+                                              ? formatMatchRating(it.value)
+                                              : Math.round(it.value)}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
+                              </div>
                             );
-                          }
-                          const valHeader =
-                            leaderCategory === "scorers"
-                              ? "Goles"
-                              : leaderCategory === "assisters"
-                                ? "Asist."
-                                : leaderCategory === "clean_sheets"
-                                  ? "P. Cero"
-                                  : leaderCategory === "yellows"
-                                    ? "TA"
-                                    : leaderCategory === "reds"
-                                      ? "TR"
-                                      : "Nota";
-                          return (
-                            <div className="table-wrap">
-                              <table className="compact-table">
-                                <thead>
-                                  <tr>
-                                    <th style={{ width: 32 }}>#</th>
-                                    <th>Jugador</th>
-                                    <th>Club</th>
-                                    <th>PJ</th>
-                                    <th>{valHeader}</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {list.map((it, rIdx) => {
-                                    const crest = getCrestUrl(assets, it.team_id);
-                                    const isUser = it.team_id === liveState?.user_team_id;
-                                    return (
-                                      <tr
-                                        key={`${it.player_id}-${rIdx}`}
-                                        className={isUser ? "user-club-row" : undefined}
-                                      >
-                                        <td className="num muted">{rIdx + 1}</td>
-                                        <td>
-                                          <strong>{it.name}</strong>
-                                        </td>
-                                        <td>
-                                          <div className="team-cell">
-                                            {crest && (
-                                              <img
-                                                src={crest}
-                                                alt=""
-                                                className="club-crest-xs"
-                                              />
-                                            )}
-                                            <span className="muted">{it.team_name}</span>
-                                          </div>
-                                        </td>
-                                        <td className="num muted">{it.apps}</td>
-                                        <td className="num leader-val">
-                                          {leaderCategory === "ratings"
-                                            ? formatMatchRating(it.value)
-                                            : Math.round(it.value)}
-                                        </td>
-                                      </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
-                          );
-                        })()}
+                          })()}
+                        </div>
                       </div>
                     </div>
+                        );
+                      })()}
+                    </>
                   )}
 
                   {activeStanding && (() => {
@@ -4728,7 +6911,9 @@ export function App() {
 
         {activeTab === "calendar" && (() => {
           const cd = liveState?.career_date;
-          const isSummerOpen = cd ? cd.month === 7 || cd.month === 8 : false;
+          const isSummerOpen = cd
+            ? (cd.month === 6 && cd.day >= 15) || cd.month === 7 || cd.month === 8
+            : false;
           const isWinterOpen = cd ? cd.month === 1 : false;
           const isDeadlineDay = cd
             ? (cd.month === 8 && cd.day === 31) || (cd.month === 1 && cd.day === 31)
@@ -4739,10 +6924,16 @@ export function App() {
           const firstJsDay = new Date(calViewYear, calViewMonth - 1, 1).getDay();
           const leadingEmpty = (firstJsDay + 6) % 7;
 
-          const fixtures = liveState?.fixtures ?? [];
+          const fixtures =
+            cachedFixtures.length > 0 ? cachedFixtures : (liveState?.fixtures ?? []);
           const fixturesInMonth = fixtures.filter(
             (f) => f.year === calViewYear && f.month === calViewMonth
           );
+          const playedMatchesInMonth = playedMatches.filter((pm) => {
+            const y = Math.floor(pm.match_date_int / 10000);
+            const m = Math.floor((pm.match_date_int % 10000) / 100);
+            return y === calViewYear && m === calViewMonth;
+          });
 
           const shiftCalMonth = (delta: number) => {
             let m = calViewMonth + delta;
@@ -4880,6 +7071,9 @@ export function App() {
                         (calViewMonth === 8 && dNum === 31) ||
                         (calViewMonth === 1 && dNum === 31);
                       const dayFixtures = fixturesInMonth.filter((f) => f.day === dNum);
+                      const dayPlayed = playedMatchesInMonth.filter(
+                        (pm) => pm.match_date_int % 100 === dNum
+                      );
                       const cls = [
                         "cal-day",
                         isToday ? "is-today" : "",
@@ -4888,7 +7082,16 @@ export function App() {
                         .filter(Boolean)
                         .join(" ");
                       return (
-                        <div key={dNum} className={cls}>
+                        <div
+                          key={dNum}
+                          className={cls}
+                          onContextMenu={(e) => {
+                            if ((e.target as HTMLElement).closest(".cal-match-card")) return;
+                            e.preventDefault();
+                            const dStr = `${calViewYear}-${String(calViewMonth).padStart(2, "0")}-${String(dNum).padStart(2, "0")}`;
+                            setCalDayMenu({ x: e.clientX, y: e.clientY, dateStr: dStr });
+                          }}
+                        >
                           <div className="cal-day-head">
                             <span>{dNum}</span>
                             {isToday && <span className="cal-tag cal-tag-today">HOY</span>}
@@ -4898,55 +7101,357 @@ export function App() {
                               DEADLINE 24h
                             </span>
                           )}
-                          {dayFixtures.map((fx, fi) => {
-                            const rival = fx.is_home ? fx.away_name : fx.home_name;
-                            const prefix = fx.is_home ? "vs" : "@";
-                            return (
-                              <span
-                                key={fi}
-                                className="cal-tag cal-tag-match"
-                                title={`${fx.comp_name}: ${fx.home_name} - ${fx.away_name}`}
-                              >
-                                {prefix} {rival}
-                              </span>
-                            );
-                          })}
+                          {(() => {
+                            // Unificar fixtures reales (con escudo y resultado) + playedMatches (con stats/goleadores/minutos)
+                            const matchedPmIds = new Set<number>();
+                            const cards: React.ReactNode[] = [];
+
+                            for (let fi = 0; fi < dayFixtures.length; fi++) {
+                              const fx = dayFixtures[fi];
+                              const rivalId = fx.is_home ? fx.away_team_id : fx.home_team_id;
+                              const rivalName = fx.is_home ? fx.away_name : fx.home_name;
+                              const crest = getCrestUrl(assets, rivalId);
+                              const linkedPm = dayPlayed.find((pm) => !matchedPmIds.has(pm.id));
+                              if (linkedPm) matchedPmIds.add(linkedPm.id);
+
+                              const hasScore =
+                                fx.played && fx.home_goals !== null && fx.away_goals !== null;
+                              const uGoals = hasScore
+                                ? fx.is_home
+                                  ? fx.home_goals!
+                                  : fx.away_goals!
+                                : linkedPm?.user_goals ?? null;
+                              const oGoals = hasScore
+                                ? fx.is_home
+                                  ? fx.away_goals!
+                                  : fx.home_goals!
+                                : linkedPm?.opp_goals ?? null;
+                              const resTone =
+                                uGoals !== null && oGoals !== null
+                                  ? uGoals > oGoals
+                                    ? "win"
+                                    : uGoals < oGoals
+                                      ? "loss"
+                                      : "draw"
+                                  : "upcoming";
+
+                              const openMatch = () => {
+                                if (linkedPm) {
+                                  setSelectedPlayedMatch({
+                                    ...linkedPm,
+                                    comp_name:
+                                      linkedPm.comp_name && linkedPm.comp_name !== "Partido disputado"
+                                        ? linkedPm.comp_name
+                                        : fx.comp_name,
+                                    home_team_name: fx.home_name,
+                                    away_team_name: fx.away_name,
+                                    is_home: fx.is_home,
+                                    user_goals: uGoals ?? null,
+                                    opp_goals: oGoals ?? null,
+                                  });
+                                } else if (hasScore) {
+                                  setSelectedPlayedMatch({
+                                    id: -(fx.year * 10000 + fx.month * 100 + fx.day),
+                                    season_label: getCurrentSeasonLabel(),
+                                    match_date_int: fx.year * 10000 + fx.month * 100 + fx.day,
+                                    match_date: `${fx.day}/${fx.month}/${fx.year}`,
+                                    comp_id: 0,
+                                    comp_name: fx.comp_name,
+                                    user_team_name: liveState?.user_team_name ?? "Mi Club",
+                                    home_team_name: fx.home_name,
+                                    away_team_name: fx.away_name,
+                                    user_goals: uGoals ?? null,
+                                    opp_goals: oGoals ?? null,
+                                    is_home: fx.is_home,
+                                    source: "fixture_mem",
+                                    players: [],
+                                  });
+                                }
+                              };
+
+                              const displayScore =
+                                uGoals !== null && oGoals !== null
+                                  ? fx.is_home
+                                    ? `${uGoals}-${oGoals}`
+                                    : `${oGoals}-${uGoals}`
+                                  : fx.match_time ?? (fx.is_home ? "CASA" : "FUERA");
+
+                              const compLow = (fx.comp_name || "").toLowerCase();
+                              const compMeta = compLow.includes("champions")
+                                ? { cls: "comp-ucl", label: "UCL" }
+                                : compLow.includes("europa league")
+                                  ? { cls: "comp-ucl", label: "UEL" }
+                                  : compLow.includes("super")
+                                    ? { cls: "comp-super", label: "SUP" }
+                                    : compLow.includes("copa")
+                                      ? { cls: "comp-cup", label: "COPA" }
+                                      : { cls: "comp-liga", label: "LIGA" };
+
+                              cards.push(
+                                <button
+                                  key={`fx-${fi}`}
+                                  type="button"
+                                  className={`cal-match-card tone-${resTone} ${compMeta.cls}`}
+                                  disabled={!linkedPm && !hasScore}
+                                  onClick={openMatch}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    setCalCtxMenu({
+                                      x: e.clientX,
+                                      y: e.clientY,
+                                      fx,
+                                      pm: linkedPm ?? null,
+                                    });
+                                  }}
+                                  title={`${fx.comp_name} · ${fx.home_name} vs ${fx.away_name} (${fx.is_home ? "En casa" : "Fuera de casa"})${fx.match_time ? ` · ${fx.match_time}` : ""} · Clic derecho para opciones`}
+                                >
+                                  <span className={`cal-comp-tag ${compMeta.cls}`}>{compMeta.label}</span>
+                                  <div className="cal-match-top">
+                                    {crest ? (
+                                      <img src={crest} alt="" className="cal-match-crest" />
+                                    ) : (
+                                      <span className="cal-match-loc">{fx.is_home ? "L" : "V"}</span>
+                                    )}
+                                    <span
+                                      className={`cal-match-score${uGoals === null || oGoals === null ? " is-time" : ""}`}
+                                    >
+                                      {displayScore}
+                                    </span>
+                                  </div>
+                                  <span className="cal-match-rival">
+                                    {fx.is_home ? "CASA" : "FUERA"} · {rivalName}
+                                  </span>
+                                </button>
+                              );
+                            }
+
+                            if (dayFixtures.length === 0) {
+                              for (const pm of dayPlayed) {
+                                if (matchedPmIds.has(pm.id)) continue;
+                                const hasScore = pm.user_goals !== null && pm.opp_goals !== null;
+                                const resTone = hasScore
+                                  ? pm.user_goals! > pm.opp_goals!
+                                    ? "win"
+                                    : pm.user_goals! < pm.opp_goals!
+                                      ? "loss"
+                                      : "draw"
+                                  : "played";
+                                cards.push(
+                                  <button
+                                    key={`pm-${pm.id}`}
+                                    type="button"
+                                    className={`cal-match-card tone-${resTone}`}
+                                    onClick={() => setSelectedPlayedMatch(pm)}
+                                    title={`${pm.match_date} · ${pm.comp_name} (clic para ver estadísticas y minutos)`}
+                                  >
+                                    <span className="cal-match-rival">{pm.comp_name}</span>
+                                    <span className="cal-match-score">
+                                      {hasScore ? `${pm.user_goals}-${pm.opp_goals}` : `${pm.players.length}j`}
+                                    </span>
+                                  </button>
+                                );
+                              }
+                            }
+                            return cards;
+                          })()}
                         </div>
                       );
                     })}
                   </div>
+
+                  <div className="cal-footer-bar">
+                    <div className="cal-legend-row">
+                      <strong>Leyenda:</strong>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#10b981" }} />
+                        LaLiga
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#38bdf8" }} />
+                        Champions (UCL)
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#f59e0b" }} />
+                        Copa
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#a855f7" }} />
+                        Supercopa
+                      </span>
+                    </div>
+                    <div className="cal-legend-row">
+                      <strong>Fechas clave de mercado:</strong>
+                      <span>Verano: 15 Jun – 31 Ago (Deadline 24h)</span>
+                      <span>·</span>
+                      <span>Invierno: 1 Ene – 31 Ene (Deadline 24h)</span>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="card form-stack">
-                  <h3 className="profile-section-title">Próximos Partidos</h3>
-                  {fixtures.length === 0 ? (
-                    <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
-                      EA FC 25 no expone las fechas de los próximos partidos de Modo Carrera en{" "}
-                      <code>LE.db</code>. Aquí aparecerán los cruces sorteados (abajo) y el
-                      historial de partidos que vayas completando.
-                    </p>
-                  ) : (
-                    <ul className="fixture-list">
-                      {fixtures.slice(0, 10).map((fx, idx) => (
-                        <li key={idx} className="fixture-item">
-                          <div className="fixture-item-top">
-                            <span>
-                              {fx.day}/{fx.month}/{fx.year}
-                              {fx.match_time ? ` · ${fx.match_time}` : ""}
-                            </span>
-                            <span>{fx.comp_name}</span>
-                          </div>
-                          <strong>
-                            {fx.home_name}{" "}
-                            {fx.played && fx.home_goals !== null && fx.away_goals !== null
-                              ? `${fx.home_goals} - ${fx.away_goals}`
-                              : "vs"}{" "}
-                            {fx.away_name}
-                          </strong>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  <div style={{ borderBottom: "1px solid var(--border)", paddingBottom: 10 }}>
+                    <h3 className="profile-section-title" style={{ marginBottom: 6 }}>
+                      Próximos Partidos
+                    </h3>
+                    {(() => {
+                      const upcoming = fixtures.filter((fx) => !fx.played);
+                      if (upcoming.length === 0) {
+                        return (
+                          <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                            Pulsa <strong>Sincronizar FC 25</strong> en tu Modo Carrera para cargar los
+                            próximos partidos reales de la temporada.
+                          </p>
+                        );
+                      }
+                      return (
+                        <ul className="fixture-list" style={{ maxHeight: 320, overflowY: "auto" }}>
+                          {upcoming.slice(0, 12).map((fx, idx) => {
+                            const rId = fx.is_home ? fx.away_team_id : fx.home_team_id;
+                            const rCrest = getCrestUrl(assets, rId);
+                            return (
+                              <li
+                                key={idx}
+                                className="fixture-item"
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  setCalCtxMenu({ x: e.clientX, y: e.clientY, fx, pm: null });
+                                }}
+                              >
+                                <div className="fixture-item-top">
+                                  <span>
+                                    {fx.day}/{fx.month}/{fx.year}
+                                    {fx.match_time ? ` · ${fx.match_time}` : ""}
+                                  </span>
+                                  <span>{fx.comp_name}</span>
+                                </div>
+                                <div className="team-cell">
+                                  {rCrest && <img src={rCrest} alt="" className="club-crest-xs" />}
+                                  <strong>
+                                    {fx.home_name} vs {fx.away_name}
+                                  </strong>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      );
+                    })()}
+                  </div>
+
+                  <div>
+                    <h3 className="profile-section-title" style={{ marginBottom: 6 }}>
+                      Partidos Disputados ({playedMatches.length})
+                    </h3>
+                    {playedMatches.length === 0 ? (
+                      <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                        Cada partido que completes en EA FC 25 se guardará aquí automáticamente con su
+                        marcador, goleadores, asistentes y minutos reales.
+                      </p>
+                    ) : (
+                      <ul className="fixture-list" style={{ maxHeight: 320, overflowY: "auto" }}>
+                        {playedMatches.map((pm) => {
+                          const linkedFx = fixtures.find(
+                            (fx) => fx.year * 10000 + fx.month * 100 + fx.day === pm.match_date_int
+                          );
+                          const uGoals =
+                            pm.user_goals !== null
+                              ? pm.user_goals
+                              : linkedFx && linkedFx.played && linkedFx.home_goals !== null && linkedFx.away_goals !== null
+                                ? linkedFx.is_home
+                                  ? linkedFx.home_goals
+                                  : linkedFx.away_goals
+                                : null;
+                          const oGoals =
+                            pm.opp_goals !== null
+                              ? pm.opp_goals
+                              : linkedFx && linkedFx.played && linkedFx.home_goals !== null && linkedFx.away_goals !== null
+                                ? linkedFx.is_home
+                                  ? linkedFx.away_goals
+                                  : linkedFx.home_goals
+                                : null;
+                          const hasScore = uGoals !== null && oGoals !== null;
+                          const isBackfill = pm.source === "pmrh_backfill";
+                          const rivalId = linkedFx
+                            ? linkedFx.is_home
+                              ? linkedFx.away_team_id
+                              : linkedFx.home_team_id
+                            : null;
+                          const rivalCrest = getCrestUrl(assets, rivalId);
+                          const scorers = pm.players.filter((p) => p.goals > 0);
+                          const isHomeFlag = linkedFx ? linkedFx.is_home : pm.is_home !== false;
+                          const scoreLabel = hasScore
+                            ? isHomeFlag
+                              ? `${uGoals} - ${oGoals}`
+                              : `${oGoals} - ${uGoals}`
+                            : `${pm.players.length} jug.`;
+                          return (
+                            <li
+                              key={pm.id}
+                              className="fixture-item is-clickable"
+                              onClick={() =>
+                                setSelectedPlayedMatch(
+                                  linkedFx
+                                    ? {
+                                        ...pm,
+                                        comp_name:
+                                          pm.comp_name !== "Partido disputado"
+                                            ? pm.comp_name
+                                            : linkedFx.comp_name,
+                                        home_team_name: linkedFx.home_name,
+                                        away_team_name: linkedFx.away_name,
+                                        is_home: linkedFx.is_home,
+                                        user_goals: uGoals ?? null,
+                                        opp_goals: oGoals ?? null,
+                                      }
+                                    : pm
+                                )
+                              }
+                            >
+                              <div className="fixture-item-top">
+                                <span>
+                                  {pm.match_date} · {isHomeFlag ? "Casa" : "Fuera"}
+                                </span>
+                                <span>
+                                  {linkedFx ? linkedFx.comp_name : isBackfill ? "Histórico · Min/Nota" : pm.comp_name}
+                                </span>
+                              </div>
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                                <div className="team-cell">
+                                  {rivalCrest && <img src={rivalCrest} alt="" className="club-crest-xs" />}
+                                  <strong>
+                                    {linkedFx
+                                      ? `${linkedFx.home_name} vs ${linkedFx.away_name}`
+                                      : pm.home_team_name && pm.away_team_name
+                                        ? `${pm.home_team_name} vs ${pm.away_team_name}`
+                                        : pm.user_team_name}
+                                  </strong>
+                                </div>
+                                <span
+                                  className={
+                                    hasScore
+                                      ? `cal-score-pill tone-${uGoals! > oGoals! ? "win" : uGoals! < oGoals! ? "loss" : "draw"}`
+                                      : "badge-soft"
+                                  }
+                                >
+                                  {scoreLabel}
+                                </span>
+                              </div>
+                              {scorers.length > 0 && (
+                                <small className="muted" style={{ display: "block", marginTop: 3 }}>
+                                  Goles:{" "}
+                                  {scorers
+                                    .map((s) =>
+                                      s.goals > 1 ? `${s.player_name} (${s.goals})` : s.player_name
+                                    )
+                                    .join(", ")}
+                                </small>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
 
                   {(liveState?.matchups?.length ?? 0) > 0 && (
                     <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
@@ -4969,31 +7474,6 @@ export function App() {
                     </div>
                   )}
 
-                  <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
-                    <h4 style={{ margin: "0 0 8px", fontSize: "0.85rem" }}>
-                      Fechas clave de mercado
-                    </h4>
-                    <ul className="fixture-list">
-                      <li className="fixture-item">
-                        <div className="fixture-item-top">
-                          <span>1 Jul – 31 Ago</span>
-                          <span>Verano</span>
-                        </div>
-                        <small className="muted">
-                          Último día (31 Ago): reloj de 24h hasta las 00:00.
-                        </small>
-                      </li>
-                      <li className="fixture-item">
-                        <div className="fixture-item-top">
-                          <span>1 Ene – 31 Ene</span>
-                          <span>Invierno</span>
-                        </div>
-                        <small className="muted">
-                          Último día (31 Ene): reloj de 24h hasta las 00:00.
-                        </small>
-                      </li>
-                    </ul>
-                  </div>
                 </div>
               </div>
             </section>
@@ -5002,6 +7482,42 @@ export function App() {
 
         {activeTab === "rules" && (
           <section className="panel-scroll form-stack">
+            <div className="card form-stack">
+              <h2>Ajustes Generales</h2>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
+                <div>
+                  <strong>Rama de Competición (Base de Datos y Ligas)</strong>
+                  <small className="muted" style={{ display: "block", marginTop: 2 }}>
+                    Cambia entre fútbol masculino y femenino en el mercado, directorio y clasificaciones.
+                  </small>
+                </div>
+                <div className="pill-select" role="group" aria-label="Rama de competición">
+                  <button
+                    type="button"
+                    className={genderMode === 0 ? "active" : ""}
+                    onClick={() => {
+                      setGenderMode(0);
+                      setSelectedLeague(null);
+                      setSelectedTeam(null);
+                    }}
+                  >
+                    ♂ Fútbol Masculino
+                  </button>
+                  <button
+                    type="button"
+                    className={genderMode === 1 ? "active" : ""}
+                    onClick={() => {
+                      setGenderMode(1);
+                      setSelectedLeague(null);
+                      setSelectedTeam(null);
+                    }}
+                  >
+                    ♀ Fútbol Femenino
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <div className="card form-stack">
               <h2>Reglas de Realismo (SQLite)</h2>
               {rules && (
@@ -5269,6 +7785,7 @@ export function App() {
               </button>
               <button
                 type="button"
+                disabled={isManagingNationalTeam}
                 onClick={() => {
                   const p = ctxMenu.marketPlayer!;
                   setCtxMenu(null);
@@ -5279,9 +7796,24 @@ export function App() {
               </button>
               <button
                 type="button"
+                disabled={isManagingNationalTeam}
                 onClick={() => {
                   const p = ctxMenu.marketPlayer!;
                   setCtxMenu(null);
+                  if (isManagingNationalTeam) return;
+                  if (p.ea_player_id && pendingTransferByPid.has(p.ea_player_id)) {
+                    const existing = pendingTransferByPid.get(p.ea_player_id)!;
+                    setNoticeModal({
+                      tone: "warning",
+                      title: "Acuerdo ya cerrado",
+                      message: `Ya existe un preacuerdo cerrado por ${p.full_name}.`,
+                      details: [
+                        `Fecha efectiva: ${existing.effective_date} (${existing.from_team_name} → ${existing.to_team_name}).`,
+                        "Puedes revisarlo o cancelarlo desde HUB de Fichajes → Historial.",
+                      ],
+                    });
+                    return;
+                  }
                   setTransferModal({
                     mode: "loan",
                     phase: "ready",
@@ -5344,6 +7876,30 @@ export function App() {
               Club actual: {transferModal.player.team_name} · Destino:{" "}
               <strong>{liveState?.user_team_name ?? "Sin club sincronizado"}</strong>
             </p>
+            {(() => {
+              const win = getNextTransferWindow(liveState?.career_date);
+              const isFreeOrigin =
+                !transferModal.player.ea_team_id ||
+                transferModal.player.ea_team_id === 111592 ||
+                transferModal.player.ea_team_id === 131368 ||
+                transferModal.player.team_name.toLowerCase().includes("agente");
+              if (transferModal.mode !== "renew" && !win.open && !isFreeOrigin) {
+                return (
+                  <div
+                    className="neg-msg"
+                    style={{
+                      marginBottom: 10,
+                      borderColor: "rgba(245, 158, 11, 0.45)",
+                      color: "#fbbf24",
+                    }}
+                  >
+                    Ventana de fichajes cerrada · Puedes cerrar el acuerdo hoy y se ejecutará en EA FC 25 el{" "}
+                    <strong>{win.effectiveDate}</strong>.
+                  </div>
+                );
+              }
+              return null;
+            })()}
 
             {(transferModal.mode === "transfer" || transferModal.mode === "renew") && (
               <>
@@ -5859,8 +8415,79 @@ export function App() {
                   }
                   onClick={async () => {
                     const m = transferModal;
+                    const win = getNextTransferWindow(liveState?.career_date);
+                    const isFreeOrigin =
+                      !m.player.ea_team_id ||
+                      m.player.ea_team_id === 111592 ||
+                      m.player.ea_team_id === 131368 ||
+                      m.player.team_name.toLowerCase().includes("agente");
+                    if (m.mode !== "renew" && !win.hasDate && !isFreeOrigin) {
+                      setNoticeModal({
+                        tone: "warning",
+                        title: "Sincronización requerida",
+                        message: "Sincroniza EA FC 25 para comprobar si la ventana de fichajes está abierta.",
+                      });
+                      return;
+                    }
                     setTransferModal(null);
                     if (m.mode === "transfer") {
+                      if (!win.open && !isFreeOrigin) {
+                        try {
+                          const updatedPending = await invoke<PendingTransferRow[]>(
+                            "schedule_pending_transfer",
+                            {
+                              input: {
+                                season_label: getCurrentSeasonLabel(),
+                                agreed_date: win.agreedDate,
+                                effective_date: win.effectiveDate,
+                                effective_date_int: win.effectiveDateInt,
+                                action: "transfer_player",
+                                transfer_type: "signing",
+                                ea_player_id: m.player.ea_player_id ?? 0,
+                                db_player_id: m.player.id > 0 ? m.player.id : null,
+                                player_name: m.player.full_name,
+                                from_team_id: m.player.ea_team_id ?? null,
+                                from_team_name: m.player.team_name ?? "Club origen",
+                                to_team_id: liveState?.user_team_id ?? null,
+                                to_team_name:
+                                  liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                                fee: m.fee,
+                                signing_bonus: m.signingBonus,
+                                wage: m.wage,
+                                contract_years: m.years,
+                                release_clause: m.releaseClause > 0 ? m.releaseClause : -1,
+                                loan_months: 0,
+                                buy_option_type: "none",
+                                buy_option_fee: 0,
+                                sell_on_pct: m.sellOnPct,
+                                notes: `${m.years} años${
+                                  m.sellOnPct > 0 ? ` · ${m.sellOnPct}% futura venta` : ""
+                                }`,
+                              },
+                            }
+                          );
+                          setPendingTransfers(updatedPending);
+                          setNoticeModal({
+                            tone: "success",
+                            title: "¡Acuerdo cerrado para el próximo mercado!",
+                            message: `${m.player.full_name} se incorporará a ${
+                              liveState?.user_team_name ?? "tu club"
+                            } el ${win.effectiveDate}.`,
+                            details: [
+                              `Traspaso pactado: ${formatMoney(m.fee)}`,
+                              `Salario: ${formatMoney(m.wage)}/sem · ${m.years} años`,
+                              `El mercado está cerrado: seguirá en ${m.player.team_name} hasta el ${win.effectiveDate} y se ejecutará automáticamente al abrirse la ventana.`,
+                            ],
+                          });
+                        } catch (err) {
+                          setNoticeModal({
+                            tone: "warning",
+                            title: "No se pudo cerrar el preacuerdo",
+                            message: String(err),
+                          });
+                        }
+                        return;
+                      }
                       const ok = await sendBridgeAction("transfer_player", {
                         ea_player_id: m.player.ea_player_id,
                         to_team_id: liveState?.user_team_id,
@@ -5877,6 +8504,7 @@ export function App() {
                         fee: m.fee,
                         wage: m.wage,
                         contractUntil: refYear + m.years,
+                        seasonLabel: getCurrentSeasonLabel(),
                       }).catch(() => {});
                       await recordClubTransfer({
                         eaPlayerId: m.player.ea_player_id ?? 0,
@@ -5888,6 +8516,8 @@ export function App() {
                         fee: m.fee,
                         wage: m.wage,
                         transferType: m.fee > 0 ? "signing" : "free",
+                        contractYears: m.years,
+                        sellOnPct: m.sellOnPct,
                         notes: `${m.years} años${m.sellOnPct > 0 ? ` · ${m.sellOnPct}% futura venta` : ""}`,
                       });
                       if (ok) {
@@ -5936,6 +8566,60 @@ export function App() {
                         });
                       }
                     } else {
+                      if (!win.open && !isFreeOrigin) {
+                        try {
+                          const updatedPending = await invoke<PendingTransferRow[]>(
+                            "schedule_pending_transfer",
+                            {
+                              input: {
+                                season_label: getCurrentSeasonLabel(),
+                                agreed_date: win.agreedDate,
+                                effective_date: win.effectiveDate,
+                                effective_date_int: win.effectiveDateInt,
+                                action: "loan_player",
+                                transfer_type: "loan_in",
+                                ea_player_id: m.player.ea_player_id ?? 0,
+                                db_player_id: m.player.id > 0 ? m.player.id : null,
+                                player_name: m.player.full_name,
+                                from_team_id: m.player.ea_team_id ?? null,
+                                from_team_name: m.player.team_name ?? "Club origen",
+                                to_team_id: liveState?.user_team_id ?? null,
+                                to_team_name:
+                                  liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                                fee: 0,
+                                signing_bonus: 0,
+                                wage: m.player.wage_est,
+                                contract_years: 1,
+                                release_clause: -1,
+                                loan_months: m.loanMonths,
+                                buy_option_type: "none",
+                                buy_option_fee: 0,
+                                sell_on_pct: 0,
+                                notes: `Cesión ${m.loanMonths} meses`,
+                              },
+                            }
+                          );
+                          setPendingTransfers(updatedPending);
+                          setNoticeModal({
+                            tone: "success",
+                            title: "¡Cesión acordada para el próximo mercado!",
+                            message: `${m.player.full_name} llegará cedido a ${
+                              liveState?.user_team_name ?? "tu club"
+                            } el ${win.effectiveDate}.`,
+                            details: [
+                              `Duración de la cesión: ${m.loanMonths} meses`,
+                              `Mercado cerrado: permanecerá en ${m.player.team_name} hasta el ${win.effectiveDate}.`,
+                            ],
+                          });
+                        } catch (err) {
+                          setNoticeModal({
+                            tone: "warning",
+                            title: "No se pudo cerrar el preacuerdo",
+                            message: String(err),
+                          });
+                        }
+                        return;
+                      }
                       const ok = await sendBridgeAction("loan_player", {
                         ea_player_id: m.player.ea_player_id,
                         to_team_id: liveState?.user_team_id,
@@ -5952,6 +8636,7 @@ export function App() {
                         fee: 0,
                         wage: m.player.wage_est,
                         transferType: "loan_in",
+                        loanMonths: m.loanMonths,
                         notes: `Cesión ${m.loanMonths} meses`,
                       });
                       if (ok) {
@@ -5970,13 +8655,27 @@ export function App() {
                     }
                   }}
                 >
-                  {transferModal.mode === "transfer" &&
-                  liveState?.transfer_budget !== null &&
-                  liveState?.transfer_budget !== undefined &&
-                  transferModal.fee + transferModal.signingBonus >
-                    liveState.transfer_budget
-                    ? "Presupuesto insuficiente"
-                    : "Firmar y Ejecutar en EA FC 25"}
+                  {(() => {
+                    if (
+                      transferModal.mode === "transfer" &&
+                      liveState?.transfer_budget !== null &&
+                      liveState?.transfer_budget !== undefined &&
+                      transferModal.fee + transferModal.signingBonus >
+                        liveState.transfer_budget
+                    ) {
+                      return "Presupuesto insuficiente";
+                    }
+                    const win = getNextTransferWindow(liveState?.career_date);
+                    const isFreeOrigin =
+                      !transferModal.player.ea_team_id ||
+                      transferModal.player.ea_team_id === 111592 ||
+                      transferModal.player.ea_team_id === 131368 ||
+                      transferModal.player.team_name.toLowerCase().includes("agente");
+                    if (transferModal.mode !== "renew" && !win.open && !isFreeOrigin) {
+                      return `Acordar para ${win.effectiveDate}`;
+                    }
+                    return "Firmar y Ejecutar en EA FC 25";
+                  })()}
                 </button>
               )}
             </div>
@@ -6102,6 +8801,15 @@ export function App() {
                           }
                         : prev
                     );
+                    if (detailPlayer?.ea_player_id === pid) {
+                      setDetailPlayer((prev) =>
+                        prev ? { ...prev, jersey_number: parsedNum } : prev
+                      );
+                    }
+                    await invoke("update_player_jerseys_in_db", {
+                      updates: [[pid, parsedNum]],
+                    }).catch(() => {});
+                    setMarketRefreshTick((t) => t + 1);
                     const ok = await sendBridgeAction("set_jersey_number", {
                       updates: [{ ea_player_id: pid, jersey: parsedNum }],
                     });
@@ -6144,6 +8852,26 @@ export function App() {
                 </div>
               </div>
             </div>
+
+            {(() => {
+              const win = getNextTransferWindow(liveState?.career_date);
+              if (!win.open) {
+                return (
+                  <div
+                    className="neg-msg"
+                    style={{
+                      marginBottom: 10,
+                      borderColor: "rgba(245, 158, 11, 0.45)",
+                      color: "#fbbf24",
+                    }}
+                  >
+                    Ventana de fichajes cerrada · El acuerdo se ejecutará en EA FC 25 al abrirse el mercado el{" "}
+                    <strong>{win.effectiveDate}</strong>.
+                  </div>
+                );
+              }
+              return null;
+            })()}
 
             <div className="inbox-terms-box" style={{ marginBottom: 12 }}>
               <div>
@@ -6272,7 +9000,75 @@ export function App() {
                   onClick={async () => {
                     const m = incomingTransferModal;
                     const finalFee = m.status === "agreed" ? m.askedFee : m.currentOffer;
+                    const win = getNextTransferWindow(liveState?.career_date);
+                    if (!win.hasDate) {
+                      setNoticeModal({
+                        tone: "warning",
+                        title: "Sincronización requerida",
+                        message: "Sincroniza EA FC 25 para comprobar si la ventana de mercado está abierta.",
+                      });
+                      return;
+                    }
                     setIncomingTransferModal(null);
+                    if (!win.open) {
+                      try {
+                        const updatedPending = await invoke<PendingTransferRow[]>(
+                          "schedule_pending_transfer",
+                          {
+                            input: {
+                              season_label: getCurrentSeasonLabel(),
+                              agreed_date: win.agreedDate,
+                              effective_date: win.effectiveDate,
+                              effective_date_int: win.effectiveDateInt,
+                              action: "sell_player",
+                              transfer_type: "sale",
+                              ea_player_id: m.eaPlayerId,
+                              db_player_id: null,
+                              player_name: m.playerName,
+                              from_team_id: liveState?.user_team_id ?? null,
+                              from_team_name:
+                                liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                              to_team_id: m.buyerTeamId,
+                              to_team_name: m.buyerTeamName,
+                              fee: finalFee,
+                              signing_bonus: 0,
+                              wage: m.playerWage,
+                              contract_years: 4,
+                              release_clause: -1,
+                              loan_months: 0,
+                              buy_option_type: "none",
+                              buy_option_fee: 0,
+                              sell_on_pct: m.sellOnPct,
+                              notes:
+                                m.sellOnPct > 0
+                                  ? `${m.sellOnPct}% futura venta`
+                                  : "Traspaso definitivo",
+                            },
+                          }
+                        );
+                        setPendingTransfers(updatedPending);
+                        await updateInboxStatus(m.msg.id, "accepted");
+                        setNoticeModal({
+                          tone: "success",
+                          title: "¡Venta acordada para el próximo mercado!",
+                          message: `${m.playerName} saldrá rumbo al ${m.buyerTeamName} el ${win.effectiveDate}.`,
+                          details: [
+                            `Ingreso pactado: +${formatMoney(finalFee)}`,
+                            m.sellOnPct > 0
+                              ? `Cláusula de futura venta acordada: ${m.sellOnPct}%`
+                              : "Sin cláusula de futura venta",
+                            `El mercado está cerrado: seguirá en tu plantilla hasta el ${win.effectiveDate}.`,
+                          ],
+                        });
+                      } catch (err) {
+                        setNoticeModal({
+                          tone: "warning",
+                          title: "No se pudo cerrar el acuerdo",
+                          message: String(err),
+                        });
+                      }
+                      return;
+                    }
                     const ok = await sendBridgeAction("sell_player", {
                       ea_player_id: m.eaPlayerId,
                       to_team_id: m.buyerTeamId,
@@ -6292,6 +9088,8 @@ export function App() {
                       fee: finalFee,
                       wage: m.playerWage,
                       transferType: "sale",
+                      contractYears: 4,
+                      sellOnPct: m.sellOnPct,
                       notes: m.sellOnPct > 0 ? `${m.sellOnPct}% futura venta` : "Traspaso definitivo",
                     });
                     if (ok) {
@@ -6310,11 +9108,17 @@ export function App() {
                     }
                   }}
                 >
-                  Aceptar {formatMoney(
-                    incomingTransferModal.status === "agreed"
-                      ? incomingTransferModal.askedFee
-                      : incomingTransferModal.currentOffer
-                  )}
+                  {(() => {
+                    const win = getNextTransferWindow(liveState?.career_date);
+                    const amount = formatMoney(
+                      incomingTransferModal.status === "agreed"
+                        ? incomingTransferModal.askedFee
+                        : incomingTransferModal.currentOffer
+                    );
+                    return win.open
+                      ? `Aceptar ${amount}`
+                      : `Acordar venta (${win.effectiveDate}) · ${amount}`;
+                  })()}
                 </button>
               )}
 
@@ -6401,6 +9205,26 @@ export function App() {
                 </div>
               </div>
             </div>
+
+            {(() => {
+              const win = getNextTransferWindow(liveState?.career_date);
+              if (!win.open) {
+                return (
+                  <div
+                    className="neg-msg"
+                    style={{
+                      marginBottom: 10,
+                      borderColor: "rgba(245, 158, 11, 0.45)",
+                      color: "#fbbf24",
+                    }}
+                  >
+                    Ventana de fichajes cerrada · La cesión se ejecutará en EA FC 25 al abrirse el mercado el{" "}
+                    <strong>{win.effectiveDate}</strong>.
+                  </div>
+                );
+              }
+              return null;
+            })()}
 
             <div className="inbox-terms-box" style={{ marginBottom: 12 }}>
               <div>
@@ -6585,7 +9409,84 @@ export function App() {
                     const m = incomingLoanModal;
                     const finalSplit =
                       m.status === "agreed" ? m.askedWageSplitPct : m.currentWageSplitPct;
+                    const win = getNextTransferWindow(liveState?.career_date);
+                    if (!win.hasDate) {
+                      setNoticeModal({
+                        tone: "warning",
+                        title: "Sincronización requerida",
+                        message: "Sincroniza EA FC 25 para comprobar si la ventana de mercado está abierta.",
+                      });
+                      return;
+                    }
                     setIncomingLoanModal(null);
+                    if (!win.open) {
+                      try {
+                        const loanNotes = `${m.loanMonths}m · ${finalSplit}% ficha${
+                          m.buyOptionType !== "none"
+                            ? ` · ${
+                                m.buyOptionType === "mandatory" ? "Compra oblig." : "Opción compra"
+                              } ${formatMoney(m.buyOptionFee)}`
+                            : ""
+                        }`;
+                        const updatedPending = await invoke<PendingTransferRow[]>(
+                          "schedule_pending_transfer",
+                          {
+                            input: {
+                              season_label: getCurrentSeasonLabel(),
+                              agreed_date: win.agreedDate,
+                              effective_date: win.effectiveDate,
+                              effective_date_int: win.effectiveDateInt,
+                              action: "loan_player",
+                              transfer_type: "loan_out",
+                              ea_player_id: m.eaPlayerId,
+                              db_player_id: null,
+                              player_name: m.playerName,
+                              from_team_id: liveState?.user_team_id ?? null,
+                              from_team_name:
+                                liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                              to_team_id: m.buyerTeamId,
+                              to_team_name: m.buyerTeamName,
+                              fee: 0,
+                              signing_bonus: 0,
+                              wage: m.playerWage,
+                              contract_years: 1,
+                              release_clause: -1,
+                              loan_months: m.loanMonths,
+                              buy_option_type: m.buyOptionType,
+                              buy_option_fee: m.buyOptionType !== "none" ? m.buyOptionFee : 0,
+                              sell_on_pct: 0,
+                              notes: loanNotes,
+                            },
+                          }
+                        );
+                        setPendingTransfers(updatedPending);
+                        await updateInboxStatus(m.msg.id, "accepted");
+                        setNoticeModal({
+                          tone: "success",
+                          title: "¡Cesión acordada para el próximo mercado!",
+                          message: `${m.playerName} saldrá cedido al ${m.buyerTeamName} el ${win.effectiveDate}.`,
+                          details: [
+                            `Duración: ${m.loanMonths} meses`,
+                            `Reparto salarial: ${finalSplit}% asumido por ${m.buyerTeamName}`,
+                            m.buyOptionType === "none"
+                              ? "Sin opción de compra"
+                              : `${
+                                  m.buyOptionType === "mandatory"
+                                    ? "Compra obligatoria"
+                                    : "Opción de compra"
+                                }: ${formatMoney(m.buyOptionFee)}`,
+                            `El mercado está cerrado: seguirá en tu plantilla hasta el ${win.effectiveDate}.`,
+                          ],
+                        });
+                      } catch (err) {
+                        setNoticeModal({
+                          tone: "warning",
+                          title: "No se pudo cerrar el preacuerdo",
+                          message: String(err),
+                        });
+                      }
+                      return;
+                    }
                     const ok = await sendBridgeAction("loan_player", {
                       ea_player_id: m.eaPlayerId,
                       to_team_id: m.buyerTeamId,
@@ -6603,6 +9504,9 @@ export function App() {
                       fee: 0,
                       wage: m.playerWage,
                       transferType: "loan_out",
+                      loanMonths: m.loanMonths,
+                      buyOptionType: m.buyOptionType,
+                      buyOptionFee: m.buyOptionType !== "none" ? m.buyOptionFee : 0,
                       notes: `${m.loanMonths}m · ${finalSplit}% ficha${
                         m.buyOptionType !== "none" ? ` · ${m.buyOptionType === "mandatory" ? "Compra oblig." : "Opción compra"} ${formatMoney(m.buyOptionFee)}` : ""
                       }`,
@@ -6623,11 +9527,16 @@ export function App() {
                     }
                   }}
                 >
-                  Aceptar cesión (
-                  {incomingLoanModal.status === "agreed"
-                    ? incomingLoanModal.askedWageSplitPct
-                    : incomingLoanModal.currentWageSplitPct}
-                  %)
+                  {(() => {
+                    const win = getNextTransferWindow(liveState?.career_date);
+                    const pct =
+                      incomingLoanModal.status === "agreed"
+                        ? incomingLoanModal.askedWageSplitPct
+                        : incomingLoanModal.currentWageSplitPct;
+                    return win.open
+                      ? `Aceptar cesión (${pct}%)`
+                      : `Acordar cesión (${win.effectiveDate}) · ${pct}%`;
+                  })()}
                 </button>
               )}
 
@@ -6691,6 +9600,1190 @@ export function App() {
           </div>
         </div>
       )}
+
+      {calDayMenu && (
+        <div
+          className="modal-backdrop"
+          style={{ background: "transparent" }}
+          onClick={() => setCalDayMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setCalDayMenu(null);
+          }}
+        >
+          <div
+            className="context-menu"
+            style={{ top: calDayMenu.y, left: calDayMenu.x }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const dStr = calDayMenu.dateStr;
+                setCalDayMenu(null);
+                setAddingFixture({
+                  dateStr: dStr,
+                  matchTime: "20:00",
+                  compName: "UEFA Super Cup",
+                  rivalSearch: "",
+                  rivalTeamId: 483,
+                  rivalName: "Villarreal CF",
+                  isHome: true,
+                  homeGoals: "2",
+                  awayGoals: "1",
+                  played: true,
+                  linkLiveStats: true,
+                });
+              }}
+            >
+              Añadir partido en este día
+            </button>
+          </div>
+        </div>
+      )}
+
+      {addingFixture && (() => {
+        const qLow = addingFixture.rivalSearch.trim().toLowerCase();
+        const rivalMatches = qLow
+          ? teams.filter((t) => t.name.toLowerCase().includes(qLow)).slice(0, 8)
+          : [];
+        return (
+          <div className="modal-backdrop" onClick={() => setAddingFixture(null)}>
+            <div className="card modal" onClick={(e) => e.stopPropagation()}>
+              <h3 style={{ marginTop: 0 }}>Añadir partido al calendario</h3>
+              <div className="form-stack">
+                <label>
+                  Competición
+                  <select
+                    value={addingFixture.compName}
+                    onChange={(e) =>
+                      setAddingFixture({ ...addingFixture, compName: e.target.value })
+                    }
+                  >
+                    <option value="UEFA Super Cup">UEFA Super Cup</option>
+                    <option value="Supercopa de España">Supercopa de España</option>
+                    <option value="Copa de España">Copa del Rey</option>
+                    <option value="LALIGA EA SPORTS">LALIGA EA SPORTS</option>
+                    <option value="UEFA Champions League">UEFA Champions League</option>
+                  </select>
+                </label>
+                <label>
+                  Buscar club rival (actual: {addingFixture.rivalName} #{addingFixture.rivalTeamId})
+                  <input
+                    type="text"
+                    placeholder="Ej: Villarreal, Real Madrid, FC Barcelona..."
+                    value={addingFixture.rivalSearch}
+                    onChange={(e) =>
+                      setAddingFixture({ ...addingFixture, rivalSearch: e.target.value })
+                    }
+                  />
+                </label>
+                {rivalMatches.length > 0 && (
+                  <div className="comp-pills-bar">
+                    {rivalMatches.map((tm) => {
+                      const tmEaId = tm.ea_team_id ?? tm.id;
+                      return (
+                        <button
+                          key={tm.id}
+                          type="button"
+                          className={`comp-pill${addingFixture.rivalTeamId === tmEaId ? " active" : ""}`}
+                          onClick={() =>
+                            setAddingFixture({
+                              ...addingFixture,
+                              rivalTeamId: tmEaId,
+                              rivalName: tm.name,
+                              rivalSearch: "",
+                            })
+                          }
+                        >
+                          {tm.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <label>
+                    Fecha
+                    <input
+                      type="date"
+                      value={addingFixture.dateStr}
+                      onChange={(e) =>
+                        setAddingFixture({ ...addingFixture, dateStr: e.target.value })
+                      }
+                    />
+                  </label>
+                  <label>
+                    Hora
+                    <input
+                      type="text"
+                      value={addingFixture.matchTime}
+                      onChange={(e) =>
+                        setAddingFixture({ ...addingFixture, matchTime: e.target.value })
+                      }
+                    />
+                  </label>
+                </div>
+                <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, flexDirection: "row" }}>
+                    <input
+                      type="checkbox"
+                      checked={addingFixture.isHome}
+                      onChange={(e) =>
+                        setAddingFixture({ ...addingFixture, isHome: e.target.checked })
+                      }
+                    />
+                    Jugamos en casa (Local)
+                  </label>
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, flexDirection: "row" }}>
+                    <input
+                      type="checkbox"
+                      checked={addingFixture.played}
+                      onChange={(e) =>
+                        setAddingFixture({ ...addingFixture, played: e.target.checked })
+                      }
+                    />
+                    Partido disputado
+                  </label>
+                </div>
+                {addingFixture.played && (
+                  <>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                      <label>
+                        Goles Local ({addingFixture.isHome ? liveState?.user_team_name ?? "Mi Club" : addingFixture.rivalName})
+                        <input
+                          type="number"
+                          min={0}
+                          max={30}
+                          value={addingFixture.homeGoals}
+                          onChange={(e) =>
+                            setAddingFixture({ ...addingFixture, homeGoals: e.target.value })
+                          }
+                        />
+                      </label>
+                      <label>
+                        Goles Visitante ({addingFixture.isHome ? addingFixture.rivalName : liveState?.user_team_name ?? "Mi Club"})
+                        <input
+                          type="number"
+                          min={0}
+                          max={30}
+                          value={addingFixture.awayGoals}
+                          onChange={(e) =>
+                            setAddingFixture({ ...addingFixture, awayGoals: e.target.value })
+                          }
+                        />
+                      </label>
+                    </div>
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, flexDirection: "row" }}>
+                      <input
+                        type="checkbox"
+                        checked={addingFixture.linkLiveStats}
+                        onChange={(e) =>
+                          setAddingFixture({ ...addingFixture, linkLiveStats: e.target.checked })
+                        }
+                      />
+                      Enlazar estadísticas reales de EA FC 25 (minutos del día, goles y notas)
+                    </label>
+                  </>
+                )}
+              </div>
+              <div className="squad-toolbar-group" style={{ marginTop: 14, justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setAddingFixture(null)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const parts = addingFixture.dateStr.split("-").map(Number);
+                    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return;
+                    const dateInt = parts[0] * 10000 + parts[1] * 100 + parts[2];
+                    const compLow = addingFixture.compName.toLowerCase();
+                    const compId = compLow.includes("super cup")
+                      ? 88
+                      : compLow.includes("supercopa")
+                        ? 1225
+                        : compLow.includes("copa")
+                          ? 1224
+                          : compLow.includes("champions")
+                            ? 91
+                            : 1333;
+                    const playerStats: Array<{
+                      playerid: number;
+                      name: string;
+                      position_id: number | null;
+                      minutes_played: number;
+                      goals: number;
+                      assists: number;
+                      yellow_cards: number;
+                      red_cards: number;
+                      clean_sheets: number;
+                      saves: number;
+                      rating: number | null;
+                    }> = [];
+
+                    if (addingFixture.played && addingFixture.linkLiveStats && liveState?.squad) {
+                      for (const p of liveState.squad) {
+                        const mm = (p.match_minutes ?? []).find((x) => x.date_int === dateInt);
+                        const cs = (p.comp_stats ?? []).find(
+                          (c) =>
+                            c.comp_id === compId ||
+                            (c.comp_name ?? "").toLowerCase().includes(compLow.split(" ")[0] ?? "")
+                        );
+                        const appsSingle = cs && cs.apps === 1;
+                        if (mm || appsSingle) {
+                          const rawRating = cs?.avg_rating ?? mm?.rating ?? null;
+                          const normRating =
+                            rawRating !== null
+                              ? rawRating > 10
+                                ? Number((rawRating * 0.1).toFixed(1))
+                                : rawRating
+                              : null;
+                          playerStats.push({
+                            playerid: p.playerid,
+                            name: p.name ?? `Jugador #${p.playerid}`,
+                            position_id: mm?.position ?? p.position_id ?? null,
+                            minutes_played: mm?.mins ?? (appsSingle ? 90 : 0),
+                            goals: appsSingle ? cs!.goals : 0,
+                            assists: appsSingle ? cs!.assists : 0,
+                            yellow_cards: appsSingle ? cs!.yellow_cards : 0,
+                            red_cards: appsSingle ? cs!.red_cards : 0,
+                            clean_sheets: appsSingle ? cs!.clean_sheets : 0,
+                            saves: appsSingle ? cs!.saves ?? 0 : 0,
+                            rating: normRating,
+                          });
+                        }
+                      }
+                    }
+
+                    try {
+                      const updated = await invoke<LiveFixture[]>("add_manual_calendar_fixture", {
+                        seasonLabel: getCurrentSeasonLabel(),
+                        dateInt,
+                        matchTime: addingFixture.matchTime.trim() || null,
+                        compName: addingFixture.compName,
+                        compId,
+                        userTeamId: liveState?.user_team_id ?? 240,
+                        userTeamName: liveState?.user_team_name ?? overview?.career_name ?? "Mi Club",
+                        rivalTeamId: addingFixture.rivalTeamId,
+                        rivalName: addingFixture.rivalName,
+                        isHome: addingFixture.isHome,
+                        homeGoals:
+                          addingFixture.played && addingFixture.homeGoals.trim() !== ""
+                            ? Number(addingFixture.homeGoals)
+                            : null,
+                        awayGoals:
+                          addingFixture.played && addingFixture.awayGoals.trim() !== ""
+                            ? Number(addingFixture.awayGoals)
+                            : null,
+                        played: addingFixture.played,
+                        playerStats,
+                      });
+                      setCachedFixtures(updated);
+                      const pmRows = await invoke<PlayedMatchRow[]>("list_played_matches", {
+                        seasonLabel: null,
+                      });
+                      setPlayedMatches(pmRows);
+                      setAddingFixture(null);
+                    } catch {
+                      setAddingFixture(null);
+                    }
+                  }}
+                >
+                  Guardar partido
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {calCtxMenu && (
+        <div
+          className="modal-backdrop"
+          style={{ background: "transparent" }}
+          onClick={() => setCalCtxMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setCalCtxMenu(null);
+          }}
+        >
+          <div
+            className="context-menu"
+            style={{ top: calCtxMenu.y, left: calCtxMenu.x }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const { fx, pm } = calCtxMenu;
+                setCalCtxMenu(null);
+                if (pm) {
+                  setSelectedPlayedMatch({
+                    ...pm,
+                    comp_name:
+                      pm.comp_name && pm.comp_name !== "Partido disputado"
+                        ? pm.comp_name
+                        : fx.comp_name,
+                    home_team_name: fx.home_name,
+                    away_team_name: fx.away_name,
+                    is_home: fx.is_home,
+                    user_goals:
+                      fx.played && fx.home_goals != null && fx.away_goals != null
+                        ? (fx.is_home
+                            ? fx.home_goals
+                            : fx.away_goals) ?? null
+                        : pm.user_goals,
+                    opp_goals:
+                      fx.played && fx.home_goals != null && fx.away_goals != null
+                        ? (fx.is_home
+                            ? fx.away_goals
+                            : fx.home_goals) ?? null
+                        : pm.opp_goals,
+                  });
+                } else {
+                  setSelectedPlayedMatch({
+                    id: -(fx.year * 10000 + fx.month * 100 + fx.day),
+                    season_label: getCurrentSeasonLabel(),
+                    match_date_int: fx.year * 10000 + fx.month * 100 + fx.day,
+                    match_date: `${fx.day}/${fx.month}/${fx.year}`,
+                    comp_id: 0,
+                    comp_name: fx.comp_name,
+                    user_team_name: liveState?.user_team_name ?? "Mi Club",
+                    home_team_name: fx.home_name,
+                    away_team_name: fx.away_name,
+                    user_goals:
+                      fx.played && fx.home_goals != null && fx.away_goals != null
+                        ? (fx.is_home
+                            ? fx.home_goals
+                            : fx.away_goals) ?? null
+                        : null,
+                    opp_goals:
+                      fx.played && fx.home_goals != null && fx.away_goals != null
+                        ? (fx.is_home
+                            ? fx.away_goals
+                            : fx.home_goals) ?? null
+                        : null,
+                    is_home: fx.is_home,
+                    source: "fixture_mem",
+                    players: [],
+                  });
+                }
+              }}
+            >
+              Ver acta del partido
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const { fx } = calCtxMenu;
+                setCalCtxMenu(null);
+                const dateStr = `${fx.year}-${String(fx.month).padStart(2, "0")}-${String(fx.day).padStart(2, "0")}`;
+                setEditingFixture({
+                  oldDateInt: fx.year * 10000 + fx.month * 100 + fx.day,
+                  homeTeamId: fx.home_team_id,
+                  awayTeamId: fx.away_team_id,
+                  homeName: fx.home_name,
+                  awayName: fx.away_name,
+                  dateStr,
+                  matchTime: fx.match_time ?? "",
+                  compName: fx.comp_name,
+                  homeGoals: fx.home_goals !== null && fx.home_goals !== undefined ? String(fx.home_goals) : "",
+                  awayGoals: fx.away_goals !== null && fx.away_goals !== undefined ? String(fx.away_goals) : "",
+                  played: fx.played,
+                });
+              }}
+            >
+              Editar información del partido
+            </button>
+          </div>
+        </div>
+      )}
+
+      {editingFixture && (
+        <div className="modal-backdrop" onClick={() => setEditingFixture(null)}>
+          <div className="card modal" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>Editar partido</h3>
+            <p className="muted" style={{ marginTop: 0, fontSize: "0.86rem" }}>
+              {editingFixture.homeName} vs {editingFixture.awayName}
+            </p>
+            <div className="form-stack">
+              <label>
+                Competición
+                <input
+                  type="text"
+                  value={editingFixture.compName}
+                  onChange={(e) =>
+                    setEditingFixture({ ...editingFixture, compName: e.target.value })
+                  }
+                />
+              </label>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <label>
+                  Fecha
+                  <input
+                    type="date"
+                    value={editingFixture.dateStr}
+                    onChange={(e) =>
+                      setEditingFixture({ ...editingFixture, dateStr: e.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Hora
+                  <input
+                    type="text"
+                    placeholder="20:00"
+                    value={editingFixture.matchTime}
+                    onChange={(e) =>
+                      setEditingFixture({ ...editingFixture, matchTime: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, flexDirection: "row" }}>
+                <input
+                  type="checkbox"
+                  checked={editingFixture.played}
+                  onChange={(e) =>
+                    setEditingFixture({ ...editingFixture, played: e.target.checked })
+                  }
+                />
+                Partido disputado
+              </label>
+              {editingFixture.played && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <label>
+                    Goles {editingFixture.homeName}
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      value={editingFixture.homeGoals}
+                      onChange={(e) =>
+                        setEditingFixture({ ...editingFixture, homeGoals: e.target.value })
+                      }
+                    />
+                  </label>
+                  <label>
+                    Goles {editingFixture.awayName}
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      value={editingFixture.awayGoals}
+                      onChange={(e) =>
+                        setEditingFixture({ ...editingFixture, awayGoals: e.target.value })
+                      }
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+            <div className="squad-toolbar-group" style={{ marginTop: 14, justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setEditingFixture(null)}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const parts = editingFixture.dateStr.split("-").map(Number);
+                  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return;
+                  const newDateInt = parts[0] * 10000 + parts[1] * 100 + parts[2];
+                  const hg =
+                    editingFixture.played && editingFixture.homeGoals.trim() !== ""
+                      ? Number(editingFixture.homeGoals)
+                      : null;
+                  const ag =
+                    editingFixture.played && editingFixture.awayGoals.trim() !== ""
+                      ? Number(editingFixture.awayGoals)
+                      : null;
+                  try {
+                    const updated = await invoke<LiveFixture[]>("update_calendar_fixture", {
+                      seasonLabel: getCurrentSeasonLabel(),
+                      oldDateInt: editingFixture.oldDateInt,
+                      homeTeamId: editingFixture.homeTeamId,
+                      awayTeamId: editingFixture.awayTeamId,
+                      newDateInt,
+                      matchTime: editingFixture.matchTime.trim() || null,
+                      compName: editingFixture.compName.trim() || "Competición",
+                      homeGoals: hg,
+                      awayGoals: ag,
+                      played: editingFixture.played,
+                    });
+                    setCachedFixtures(updated);
+                    const pmRows = await invoke<PlayedMatchRow[]>("list_played_matches", {
+                      seasonLabel: null,
+                    });
+                    setPlayedMatches(pmRows);
+                    setEditingFixture(null);
+                  } catch {
+                    setEditingFixture(null);
+                  }
+                }}
+              >
+                Guardar cambios
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {selectedPlayedMatch && (() => {
+        const pm = selectedPlayedMatch;
+        const hasScore = pm.user_goals !== null && pm.opp_goals !== null;
+        const isBackfill = pm.source === "pmrh_backfill";
+        const scorers = pm.players.filter((p) => p.goals > 0);
+        const assisters = pm.players.filter((p) => p.assists > 0);
+        const cards = pm.players.filter((p) => p.yellow_cards > 0 || p.red_cards > 0);
+        const motmPlayer = pm.players.find((p) => p.is_motm);
+        return (
+          <div className="modal-backdrop" onClick={() => setSelectedPlayedMatch(null)}>
+            <div
+              className="card modal match-detail-modal"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="match-detail-header">
+                <div>
+                  <span className="notice-badge">{pm.comp_name}</span>
+                  <h3 style={{ margin: "6px 0 2px" }}>
+                    {pm.user_team_name || "Mi Club"}{" "}
+                    {hasScore ? `${pm.user_goals} - ${pm.opp_goals}` : "· Partido disputado"}
+                    {pm.away_team_name && pm.away_team_name !== "Historial de minutos" && pm.away_team_name !== "Rival" && pm.home_team_name && pm.home_team_name !== pm.user_team_name
+                      ? ` (${pm.home_team_name} vs ${pm.away_team_name})`
+                      : ""}
+                  </h3>
+                  <small className="muted">
+                    Fecha: {pm.match_date} · Temporada {pm.season_label}
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setSelectedPlayedMatch(null)}
+                >
+                  Cerrar
+                </button>
+              </div>
+
+              {isBackfill && (
+                <div className="card" style={{ padding: "10px 12px", borderColor: "rgba(245, 158, 11, 0.35)" }}>
+                  <small className="muted">
+                    <strong>Partido previo a la captura en directo:</strong> EA FC 25 solo conserva en{" "}
+                    <code>career_playermatchratinghistory</code> los minutos jugados, posición y nota de encuentros
+                    anteriores (no almacena goleadores, asistencias, paradas ni tarjetas por partido).{" "}
+                    <strong>A partir del próximo partido que juegues o simules</strong> se registrará automáticamente
+                    el desglose completo mediante los eventos post-partido.
+                  </small>
+                </div>
+              )}
+
+              {(scorers.length > 0 || assisters.length > 0 || cards.length > 0 || motmPlayer) && (
+                <div className="match-events-grid">
+                  {scorers.length > 0 && (
+                    <div className="match-event-box">
+                      <span>Goleadores</span>
+                      <ul>
+                        {scorers.map((s) => (
+                          <li key={`g-${s.ea_player_id}`}>
+                            <strong>{s.player_name}</strong>
+                            {s.goals > 1 ? ` ×${s.goals}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {assisters.length > 0 && (
+                    <div className="match-event-box">
+                      <span>Asistencias</span>
+                      <ul>
+                        {assisters.map((a) => (
+                          <li key={`a-${a.ea_player_id}`}>
+                            <strong>{a.player_name}</strong>
+                            {a.assists > 1 ? ` ×${a.assists}` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {(cards.length > 0 || motmPlayer) && (
+                    <div className="match-event-box">
+                      <span>Destacados y Tarjetas</span>
+                      <ul>
+                        {motmPlayer && (
+                          <li>
+                            MVP: <strong>{motmPlayer.player_name}</strong>
+                          </li>
+                        )}
+                        {cards.map((c) => (
+                          <li key={`c-${c.ea_player_id}`}>
+                            {c.player_name}:{" "}
+                            {c.yellow_cards > 0 ? `${c.yellow_cards} TA ` : ""}
+                            {c.red_cards > 0 ? `${c.red_cards} TR` : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <h4 style={{ margin: "0 0 8px", fontSize: "0.9rem" }}>
+                  Participación y Minutos Reales ({pm.players.length} futbolistas)
+                </h4>
+                <div className="table-wrap" style={{ maxHeight: 340, overflowY: "auto" }}>
+                  <table className="compact-table">
+                    <thead>
+                      <tr>
+                        <th>Jugador</th>
+                        <th>Pos</th>
+                        <th>Min</th>
+                        <th>G</th>
+                        <th>A</th>
+                        <th>Paradas</th>
+                        <th>TA/TR</th>
+                        <th>Nota</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pm.players.map((pl) => (
+                        <tr key={pl.ea_player_id}>
+                          <td>
+                            <strong>{pl.player_name}</strong>
+                            {pl.is_motm && (
+                              <span className="badge-soft" style={{ marginLeft: 6 }}>
+                                MVP
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            {pl.position_id !== null && pl.position_id !== undefined
+                              ? posIdToLabel(pl.position_id)
+                              : "—"}
+                          </td>
+                          <td className="num">
+                            <strong>{pl.minutes_played > 0 ? `${pl.minutes_played}'` : "—"}</strong>
+                          </td>
+                          <td className="num">{isBackfill ? "—" : pl.goals}</td>
+                          <td className="num">{isBackfill ? "—" : pl.assists}</td>
+                          <td className="num muted">
+                            {isBackfill ? "—" : pl.saves > 0 ? pl.saves : "—"}
+                          </td>
+                          <td className="num muted">
+                            {isBackfill ? "—" : `${pl.yellow_cards}/${pl.red_cards}`}
+                          </td>
+                          <td className="num">{formatMatchRating(pl.rating)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {editPlayerModal && (() => {
+        const em = editPlayerModal;
+        const POS_SELECT_OPTIONS: Array<{ id: number; label: string }> = [
+          { id: 0, label: "POR (Portero)" },
+          { id: 3, label: "LD (Lateral derecho)" },
+          { id: 2, label: "CAD (Carrilero derecho)" },
+          { id: 5, label: "DFC (Defensa central)" },
+          { id: 7, label: "LI (Lateral izquierdo)" },
+          { id: 8, label: "CAI (Carrilero izquierdo)" },
+          { id: 10, label: "MCD (Mediocentro defensivo)" },
+          { id: 14, label: "MC (Mediocentro)" },
+          { id: 12, label: "MD (Medio derecho)" },
+          { id: 16, label: "MI (Medio izquierdo)" },
+          { id: 18, label: "MCO (Mediapunta)" },
+          { id: 23, label: "ED (Extremo derecho)" },
+          { id: 27, label: "EI (Extremo izquierdo)" },
+          { id: 21, label: "SD (Segundo delantero)" },
+          { id: 25, label: "DC (Delantero centro)" },
+        ];
+        const handleSaveEditedPlayer = async () => {
+          if (em.saving) return;
+          setEditPlayerModal((prev) => (prev ? { ...prev, saving: true } : null));
+          try {
+            const clampedAttrs: Record<string, number> = {};
+            for (const [k, v] of Object.entries(em.attrs)) {
+              clampedAttrs[k] = Math.max(1, Math.min(99, Math.round(v)));
+            }
+            const clampedBirthYear = Math.max(1970, Math.min(refYear - 14, Math.round(em.birthYear || refYear - 20)));
+            const birthDateIso = `${clampedBirthYear}-${em.birthMonthDay || "06-15"}`;
+            const [bm, bd] = (em.birthMonthDay || "06-15").split("-").map((n) => Number(n) || 1);
+            const eaBirthDays = Math.round(
+              (Date.UTC(clampedBirthYear, bm - 1, bd) - Date.UTC(1582, 9, 15)) / 86_400_000
+            );
+            const updated = await invoke<PlayerRow | null>("update_player_in_db", {
+              input: {
+                ea_player_id: em.player.ea_player_id,
+                first_name: em.firstName.trim(),
+                last_name: em.lastName.trim(),
+                common_name: em.commonName.trim(),
+                jersey_name: em.jerseyName.trim(),
+                birth_date: birthDateIso,
+                ovr: Math.max(1, Math.min(99, Math.round(em.ovr))),
+                pot: Math.max(1, Math.min(99, Math.round(em.pot))),
+                position_id: em.positionId,
+                position_label: posIdToLabel(em.positionId),
+                height: Math.max(140, Math.min(225, Math.round(em.height))),
+                weight: Math.max(45, Math.min(130, Math.round(em.weight))),
+                preferred_foot: em.preferredFoot,
+                skill_moves: Math.max(1, Math.min(5, Math.round(em.skillMoves))),
+                weak_foot: Math.max(1, Math.min(5, Math.round(em.weakFoot))),
+                jersey_number: em.jersey >= 1 && em.jersey <= 99 ? Math.round(em.jersey) : null,
+                wage: em.wage > 0 ? Math.round(em.wage) : null,
+                contract_until: em.contractUntil > 2000 ? Math.round(em.contractUntil) : null,
+                attributes_json: JSON.stringify(clampedAttrs),
+                ref_year: refYear,
+              },
+            });
+            if (updated) {
+              setDetailPlayer(updated);
+            }
+            const luaFields: Record<string, number> = {
+              overallrating: Math.max(1, Math.min(99, Math.round(em.ovr))),
+              potential: Math.max(1, Math.min(99, Math.round(em.pot))),
+              birthdate: eaBirthDays,
+              preferredposition1: em.positionId,
+              height: Math.max(140, Math.min(225, Math.round(em.height))),
+              weight: Math.max(45, Math.min(130, Math.round(em.weight))),
+              preferredfoot: em.preferredFoot,
+              skillmoves: Math.max(1, Math.min(5, Math.round(em.skillMoves))),
+              weakfootabilitytypecode: Math.max(1, Math.min(5, Math.round(em.weakFoot))),
+              contractvaliduntil: Math.round(em.contractUntil),
+              ...clampedAttrs,
+            };
+            await sendBridgeAction("edit_player", {
+              ea_player_id: em.player.ea_player_id,
+              fields: luaFields,
+              names: {
+                firstname: em.firstName.trim(),
+                surname: em.lastName.trim(),
+                commonname: em.commonName.trim(),
+                playerjerseyname: em.jerseyName.trim(),
+              },
+              jersey: em.isOwnSquad && em.jersey >= 1 && em.jersey <= 99 ? Math.round(em.jersey) : null,
+              wage: em.isOwnSquad && em.wage > 0 ? Math.round(em.wage) : null,
+            });
+            setMarketRefreshTick((t) => t + 1);
+            setEditPlayerModal(null);
+          } catch (err) {
+            setEditPlayerModal((prev) => (prev ? { ...prev, saving: false } : null));
+            setNoticeModal({
+              tone: "error",
+              title: "Error al guardar jugador",
+              message: String(err),
+            });
+          }
+        };
+
+        return (
+          <div className="modal-backdrop" onClick={() => !em.saving && setEditPlayerModal(null)}>
+            <div
+              className="card modal player-editor-modal"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="match-detail-header">
+                <div>
+                  <span className="notice-badge">Editor de Jugador</span>
+                  <h3 style={{ margin: "6px 0 2px" }}>{em.player.full_name}</h3>
+                  <small className="muted">
+                    Los cambios se guardan en Touchline FC y se aplican en caliente en EA FC 25 (solo campos numéricos seguros).
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={em.saving}
+                  onClick={() => setEditPlayerModal(null)}
+                >
+                  Cerrar
+                </button>
+              </div>
+
+              <div className="pill-select" role="tablist" aria-label="Secciones del editor">
+                <button
+                  type="button"
+                  className={em.tab === "info" ? "active" : ""}
+                  onClick={() => setEditPlayerModal((p) => (p ? { ...p, tab: "info" } : null))}
+                >
+                  Información
+                </button>
+                <button
+                  type="button"
+                  className={em.tab === "stats" ? "active" : ""}
+                  onClick={() => setEditPlayerModal((p) => (p ? { ...p, tab: "stats" } : null))}
+                >
+                  Estadísticas (34)
+                </button>
+                <button
+                  type="button"
+                  className={em.tab === "appearance" ? "active" : ""}
+                  onClick={() => setEditPlayerModal((p) => (p ? { ...p, tab: "appearance" } : null))}
+                >
+                  Aspecto físico (próximamente)
+                </button>
+              </div>
+
+              {em.tab === "info" && (
+                <div className="form-stack" style={{ gap: 10 }}>
+                  <div className="editor-info-grid">
+                    <label>
+                      Nombre
+                      <input
+                        type="text"
+                        value={em.firstName}
+                        placeholder="Nombre"
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, firstName: e.target.value } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Apellido
+                      <input
+                        type="text"
+                        value={em.lastName}
+                        placeholder="Apellido"
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, lastName: e.target.value } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Apodo (opcional)
+                      <input
+                        type="text"
+                        value={em.commonName}
+                        placeholder="Ej. Pedri, Rodri..."
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, commonName: e.target.value } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Nombre en camiseta
+                      <input
+                        type="text"
+                        value={em.jerseyName}
+                        placeholder="Ej. GRIEZMANN"
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, jerseyName: e.target.value } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Año de nacimiento ({Math.max(14, refYear - (em.birthYear || refYear - 20))} años)
+                      <input
+                        type="number"
+                        min={1970}
+                        max={refYear - 14}
+                        value={em.birthYear}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, birthYear: Number(e.target.value) || refYear - 20 } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Pie hábil
+                      <select
+                        value={em.preferredFoot}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, preferredFoot: Number(e.target.value) } : null))
+                        }
+                      >
+                        <option value={1}>Derecho</option>
+                        <option value={2}>Zurdo</option>
+                      </select>
+                    </label>
+                    <label>
+                      Altura (cm)
+                      <input
+                        type="number"
+                        min={140}
+                        max={225}
+                        value={em.height}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, height: Number(e.target.value) || 175 } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Peso (kg)
+                      <input
+                        type="number"
+                        min={45}
+                        max={130}
+                        value={em.weight}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, weight: Number(e.target.value) || 70 } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Dorsal (1–99)
+                      <input
+                        type="number"
+                        min={0}
+                        max={99}
+                        value={em.jersey}
+                        disabled={!em.isOwnSquad}
+                        title={!em.isOwnSquad ? "El dorsal solo se edita en jugadores de tu club" : undefined}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, jersey: Number(e.target.value) || 0 } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Fin de contrato (año)
+                      <input
+                        type="number"
+                        min={2025}
+                        max={2060}
+                        value={em.contractUntil}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, contractUntil: Number(e.target.value) || refYear + 2 } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Salario semanal (€)
+                      <input
+                        type="number"
+                        min={500}
+                        step={500}
+                        value={em.wage}
+                        disabled={!em.isOwnSquad}
+                        title={!em.isOwnSquad ? "El salario en vivo solo se edita en jugadores de tu club" : undefined}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, wage: Number(e.target.value) || 500 } : null))
+                        }
+                      />
+                    </label>
+                  </div>
+                  <small className="muted" style={{ fontSize: "0.76rem" }}>
+                    Todos los cambios (incluido nombre, apodo, camiseta y año de nacimiento) se guardan en Touchline FC
+                    y se envían directamente a EA FC 25. Navega por un menú del juego para que los aplique al instante.
+                  </small>
+                </div>
+              )}
+
+              {em.tab === "stats" && (
+                <div className="form-stack" style={{ gap: 10 }}>
+                  <div className="editor-stats-summary-bar">
+                    <label>
+                      Media (OVR)
+                      <input
+                        type="number"
+                        min={1}
+                        max={99}
+                        value={em.ovr}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, ovr: Number(e.target.value) || 1 } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Potencial (POT)
+                      <input
+                        type="number"
+                        min={1}
+                        max={99}
+                        value={em.pot}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, pot: Number(e.target.value) || 1 } : null))
+                        }
+                      />
+                    </label>
+                    <label>
+                      Posición principal
+                      <select
+                        value={em.positionId}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, positionId: Number(e.target.value) } : null))
+                        }
+                      >
+                        {POS_SELECT_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Filigranas (★)
+                      <select
+                        value={em.skillMoves}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, skillMoves: Number(e.target.value) } : null))
+                        }
+                      >
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <option key={n} value={n}>
+                            {"★".repeat(n)} ({n})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Pierna mala (★)
+                      <select
+                        value={em.weakFoot}
+                        onChange={(e) =>
+                          setEditPlayerModal((p) => (p ? { ...p, weakFoot: Number(e.target.value) } : null))
+                        }
+                      >
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <option key={n} value={n}>
+                            {"★".repeat(n)} ({n})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="editor-attrs-grid">
+                    {ATTRIBUTE_GROUPS.map((grp) => {
+                      const vals = grp.items.map((it) => em.attrs[it.key] ?? 50);
+                      const avg = Math.round(vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length));
+                      const bumpGroup = (delta: number) => {
+                        setEditPlayerModal((prev) => {
+                          if (!prev) return null;
+                          const nextAttrs = { ...prev.attrs };
+                          for (const it of grp.items) {
+                            nextAttrs[it.key] = Math.max(1, Math.min(99, (nextAttrs[it.key] ?? 50) + delta));
+                          }
+                          return { ...prev, attrs: nextAttrs };
+                        });
+                      };
+                      return (
+                        <div key={grp.title} className="editor-attr-group">
+                          <div className="editor-attr-group-head">
+                            <strong>
+                              {grp.title} <span className="muted">({avg})</span>
+                            </strong>
+                            <div style={{ display: "flex", gap: 3 }}>
+                              <button type="button" className="btn-tiny" onClick={() => bumpGroup(-3)}>
+                                -3
+                              </button>
+                              <button type="button" className="btn-tiny" onClick={() => bumpGroup(3)}>
+                                +3
+                              </button>
+                            </div>
+                          </div>
+                          <div className="editor-attr-list">
+                            {grp.items.map((it) => {
+                              const curVal = em.attrs[it.key] ?? 50;
+                              const valTone =
+                                curVal >= 85 ? "attr-elite" : curVal >= 75 ? "attr-good" : curVal >= 60 ? "attr-mid" : "attr-low";
+                              return (
+                                <label key={it.key} className="editor-attr-row">
+                                  <span>{it.label}</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={99}
+                                    className={valTone}
+                                    value={curVal}
+                                    onChange={(e) => {
+                                      const v = Number(e.target.value) || 1;
+                                      setEditPlayerModal((prev) =>
+                                        prev
+                                          ? { ...prev, attrs: { ...prev.attrs, [it.key]: v } }
+                                          : null
+                                      );
+                                    }}
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="cal-footer-bar">
+                    <div className="cal-legend-row">
+                      <strong>Leyenda:</strong>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#10b981" }} />
+                        LaLiga
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#38bdf8" }} />
+                        Champions (UCL)
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#f59e0b" }} />
+                        Copa
+                      </span>
+                      <span>
+                        <i className="cal-legend-dot" style={{ background: "#a855f7" }} />
+                        Supercopa
+                      </span>
+                    </div>
+                    <div className="cal-legend-row">
+                      <strong>Fechas clave de mercado:</strong>
+                      <span>Verano: 15 Jun – 31 Ago (Deadline 24h)</span>
+                      <span>·</span>
+                      <span>Invierno: 1 Ene – 31 Ene (Deadline 24h)</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {em.tab === "appearance" && (
+                <div className="card form-stack" style={{ background: "rgba(15, 23, 42, 0.55)" }}>
+                  <h4 style={{ margin: 0 }}>Editor de Aspecto Físico en el Juego (Próximamente)</h4>
+                  <p className="muted" style={{ margin: 0, fontSize: "0.86rem", lineHeight: 1.45 }}>
+                    El bridge Lua (<code>edit_player</code>) ya tiene preparados los campos numéricos seguros en
+                    EA FC 25 para modificar <strong>peinado y barba</strong>, <strong>botas y guantes</strong>,{" "}
+                    <strong>mangas, medias y ajuste de camiseta</strong> y <strong>tatuajes</strong>. En una
+                    próxima actualización añadiremos aquí el catálogo visual con vista previa en vivo.
+                  </p>
+                  <div className="editor-appearance-roadmap">
+                    <span className="badge-soft">Peinado y Barba</span>
+                    <span className="badge-soft">Botas y Guantes</span>
+                    <span className="badge-soft">Equipación (Mangas / Medias)</span>
+                    <span className="badge-soft">Tatuajes</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={em.saving}
+                  onClick={() => setEditPlayerModal(null)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={em.saving || em.tab === "appearance"}
+                  onClick={handleSaveEditedPlayer}
+                >
+                  {em.saving ? "Guardando..." : "Guardar cambios en BD y EA FC 25"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {noticeModal && (
         <div className="modal-backdrop" onClick={() => setNoticeModal(null)}>

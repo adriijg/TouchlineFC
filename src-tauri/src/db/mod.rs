@@ -50,7 +50,8 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             reputation INTEGER NOT NULL DEFAULT 50,
             ovr INTEGER NOT NULL DEFAULT 70,
             gender INTEGER NOT NULL DEFAULT 0,
-            stadium_name TEXT NOT NULL DEFAULT ''
+            stadium_name TEXT NOT NULL DEFAULT '',
+            is_national_team INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS players (
@@ -229,7 +230,12 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             expected_return_date TEXT NOT NULL,
             duration_days INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'active',
-            resolved_date TEXT NOT NULL DEFAULT ''
+            resolved_date TEXT NOT NULL DEFAULT '',
+            injury_zone TEXT NOT NULL DEFAULT 'other',
+            fitness_impact INTEGER NOT NULL DEFAULT 5,
+            fitness_restored INTEGER NOT NULL DEFAULT 0,
+            is_infiltrated INTEGER NOT NULL DEFAULT 0,
+            infiltrated_on_date TEXT NOT NULL DEFAULT ''
         );
 
         CREATE INDEX IF NOT EXISTS idx_injuries_player ON player_injuries(ea_player_id, status);
@@ -275,6 +281,162 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_cth_season ON club_transfer_history(season_label, id DESC);
+
+        CREATE TABLE IF NOT EXISTS player_movements (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            in_game_date TEXT NOT NULL DEFAULT '',
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            from_team_id INTEGER,
+            from_team_name TEXT NOT NULL DEFAULT '',
+            to_team_id INTEGER,
+            to_team_name TEXT NOT NULL DEFAULT '',
+            fee INTEGER NOT NULL DEFAULT 0,
+            wage INTEGER NOT NULL DEFAULT 0,
+            contract_years INTEGER NOT NULL DEFAULT 0,
+            loan_months INTEGER NOT NULL DEFAULT 0,
+            buy_option_type TEXT NOT NULL DEFAULT 'none',
+            buy_option_fee INTEGER NOT NULL DEFAULT 0,
+            sell_on_pct INTEGER NOT NULL DEFAULT 0,
+            movement_type TEXT NOT NULL DEFAULT 'transfer',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pm_player ON player_movements(ea_player_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS player_match_minutes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            ea_player_id INTEGER NOT NULL,
+            match_date_int INTEGER NOT NULL,
+            minsplayed INTEGER NOT NULL DEFAULT 0,
+            rating REAL,
+            position_id INTEGER,
+            UNIQUE(season_label, ea_player_id, match_date_int)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pmm_season_player ON player_match_minutes(season_label, ea_player_id);
+
+        CREATE TABLE IF NOT EXISTS played_matches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            match_date_int INTEGER NOT NULL,
+            match_date TEXT NOT NULL,
+            comp_id INTEGER NOT NULL DEFAULT 0,
+            comp_name TEXT NOT NULL DEFAULT '',
+            user_team_name TEXT NOT NULL DEFAULT '',
+            home_team_name TEXT NOT NULL DEFAULT '',
+            away_team_name TEXT NOT NULL DEFAULT '',
+            user_goals INTEGER,
+            opp_goals INTEGER,
+            is_home INTEGER,
+            source TEXT NOT NULL DEFAULT 'snapshot_diff',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(season_label, match_date_int, comp_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_played_matches_season_date ON played_matches(season_label, match_date_int DESC);
+
+        CREATE TABLE IF NOT EXISTS career_fixtures_cache (
+            season_label TEXT NOT NULL,
+            date_int INTEGER NOT NULL,
+            home_team_id INTEGER NOT NULL,
+            away_team_id INTEGER NOT NULL,
+            day INTEGER NOT NULL,
+            month INTEGER NOT NULL,
+            year INTEGER NOT NULL,
+            match_time TEXT,
+            home_name TEXT NOT NULL,
+            away_name TEXT NOT NULL,
+            comp_name TEXT NOT NULL,
+            is_home INTEGER NOT NULL,
+            home_goals INTEGER,
+            away_goals INTEGER,
+            played INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (season_label, date_int, home_team_id, away_team_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS live_standings_cache (
+            season_label TEXT NOT NULL,
+            league_id INTEGER NOT NULL,
+            league_name TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            has_played_data INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (season_label, league_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS played_match_players (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_id INTEGER NOT NULL REFERENCES played_matches(id) ON DELETE CASCADE,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            position_id INTEGER,
+            minutes_played INTEGER NOT NULL DEFAULT 0,
+            goals INTEGER NOT NULL DEFAULT 0,
+            assists INTEGER NOT NULL DEFAULT 0,
+            yellow_cards INTEGER NOT NULL DEFAULT 0,
+            red_cards INTEGER NOT NULL DEFAULT 0,
+            clean_sheets INTEGER NOT NULL DEFAULT 0,
+            saves INTEGER NOT NULL DEFAULT 0,
+            rating REAL,
+            is_motm INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(match_id, ea_player_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pmp_match ON played_match_players(match_id);
+        CREATE INDEX IF NOT EXISTS idx_pmp_player ON played_match_players(ea_player_id);
+
+        CREATE TABLE IF NOT EXISTS match_stat_snapshots (
+            season_label TEXT NOT NULL,
+            ea_player_id INTEGER NOT NULL,
+            comp_id INTEGER NOT NULL DEFAULT 0,
+            apps INTEGER NOT NULL DEFAULT 0,
+            goals INTEGER NOT NULL DEFAULT 0,
+            assists INTEGER NOT NULL DEFAULT 0,
+            yellow_cards INTEGER NOT NULL DEFAULT 0,
+            red_cards INTEGER NOT NULL DEFAULT 0,
+            clean_sheets INTEGER NOT NULL DEFAULT 0,
+            saves INTEGER NOT NULL DEFAULT 0,
+            motm INTEGER NOT NULL DEFAULT 0,
+            avg_sum REAL NOT NULL DEFAULT 0,
+            goals_conceded INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(season_label, ea_player_id, comp_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS pending_transfers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            agreed_date TEXT NOT NULL,
+            effective_date TEXT NOT NULL,
+            effective_date_int INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            transfer_type TEXT NOT NULL,
+            ea_player_id INTEGER NOT NULL,
+            db_player_id INTEGER,
+            player_name TEXT NOT NULL,
+            from_team_id INTEGER,
+            from_team_name TEXT NOT NULL DEFAULT '',
+            to_team_id INTEGER,
+            to_team_name TEXT NOT NULL DEFAULT '',
+            fee INTEGER NOT NULL DEFAULT 0,
+            signing_bonus INTEGER NOT NULL DEFAULT 0,
+            wage INTEGER NOT NULL DEFAULT 0,
+            contract_years INTEGER NOT NULL DEFAULT 3,
+            release_clause INTEGER NOT NULL DEFAULT -1,
+            loan_months INTEGER NOT NULL DEFAULT 0,
+            buy_option_type TEXT NOT NULL DEFAULT 'none',
+            buy_option_fee INTEGER NOT NULL DEFAULT 0,
+            sell_on_pct INTEGER NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            executed_date TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pt_status_player ON pending_transfers(status, ea_player_id);
 
         CREATE TABLE IF NOT EXISTS league_champions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -347,6 +509,136 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     );
     let _ = conn.execute(
         "ALTER TABLE players ADD COLUMN weight INTEGER NOT NULL DEFAULT 70",
+        [],
+    );
+    for col_sql in [
+        "ALTER TABLE player_movements ADD COLUMN wage INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_movements ADD COLUMN contract_years INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_movements ADD COLUMN loan_months INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_movements ADD COLUMN buy_option_type TEXT NOT NULL DEFAULT 'none'",
+        "ALTER TABLE player_movements ADD COLUMN buy_option_fee INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_movements ADD COLUMN sell_on_pct INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_movements ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE player_movements ADD COLUMN stats_attributed INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE teams ADD COLUMN is_national_team INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_injuries ADD COLUMN injury_zone TEXT NOT NULL DEFAULT 'other'",
+        "ALTER TABLE player_injuries ADD COLUMN fitness_impact INTEGER NOT NULL DEFAULT 5",
+        "ALTER TABLE player_injuries ADD COLUMN fitness_restored INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_injuries ADD COLUMN is_infiltrated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_injuries ADD COLUMN infiltrated_on_date TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE player_match_minutes ADD COLUMN rating REAL",
+        "ALTER TABLE player_match_minutes ADD COLUMN position_id INTEGER",
+        "ALTER TABLE players ADD COLUMN common_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE players ADD COLUMN jersey_name TEXT NOT NULL DEFAULT ''",
+    ] {
+        let _ = conn.execute(col_sql, []);
+    }
+
+    // Marcar explícitamente selecciones nacionales en bases existentes y limpiar ofertas inválidas de selecciones
+    let _ = conn.execute(
+        "UPDATE teams
+         SET is_national_team = 1
+         WHERE (ea_team_id BETWEEN 1300 AND 1499)
+            OR (ea_team_id BETWEEN 113000 AND 113999)
+            OR ea_team_id IN (110081, 111111, 111462, 111473, 111527, 115682, 116428, 131124)
+            OR league_id IN (SELECT id FROM leagues WHERE ea_league_id IN (78, 2136))",
+        [],
+    );
+    let _ = conn.execute(
+        "DELETE FROM inbox_messages
+         WHERE category IN ('transfer_offer', 'loan_offer')
+           AND sender_team_id IN (
+               SELECT ea_team_id FROM teams
+               WHERE ea_team_id IS NOT NULL
+                 AND (is_national_team = 1 OR league_id IS NULL)
+           )",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE player_injuries
+         SET injury_zone = CASE
+             WHEN LOWER(injury_name) LIKE '%cruzado%' OR LOWER(injury_name) LIKE '%menisco%' OR LOWER(injury_name) LIKE '%rodilla%' THEN 'knee'
+             WHEN LOWER(injury_name) LIKE '%tobillo%' THEN 'ankle'
+             WHEN LOWER(injury_name) LIKE '%isquio%' THEN 'hamstring'
+             WHEN LOWER(injury_name) LIKE '%aductor%' THEN 'groin'
+             WHEN LOWER(injury_name) LIKE '%gemelo%' THEN 'calf'
+             WHEN LOWER(injury_name) LIKE '%cuádriceps%' OR LOWER(injury_name) LIKE '%cuadriceps%' THEN 'quad'
+             ELSE injury_zone
+         END
+         WHERE injury_zone = 'other'",
+        [],
+    );
+
+    // Limpiar movimientos fantasma inversos ('sync_detected' con fee = 0) que contradicen club_transfer_history
+    let _ = conn.execute(
+        "DELETE FROM player_movements
+         WHERE movement_type = 'sync_detected'
+           AND fee = 0
+           AND EXISTS (
+               SELECT 1 FROM club_transfer_history c
+               WHERE c.season_label = player_movements.season_label
+                 AND c.ea_player_id = player_movements.ea_player_id
+                 AND (
+                     (COALESCE(c.from_team_id, -1) = COALESCE(player_movements.to_team_id, -1)
+                      AND COALESCE(c.to_team_id, -1) = COALESCE(player_movements.from_team_id, -1))
+                     OR
+                     (COALESCE(c.from_team_id, -1) = COALESCE(player_movements.from_team_id, -1)
+                      AND COALESCE(c.to_team_id, -1) = COALESCE(player_movements.to_team_id, -1))
+                 )
+           )",
+        [],
+    );
+
+    // Actualizar movimientos existentes con fee = 0 si club_transfer_history tiene el importe real
+    let _ = conn.execute(
+        "UPDATE player_movements
+         SET fee = COALESCE((
+                 SELECT c.fee FROM club_transfer_history c
+                 WHERE c.season_label = player_movements.season_label
+                   AND c.ea_player_id = player_movements.ea_player_id
+                   AND COALESCE(c.from_team_id, -1) = COALESCE(player_movements.from_team_id, -1)
+                   AND COALESCE(c.to_team_id, -1) = COALESCE(player_movements.to_team_id, -1)
+                   AND c.fee > 0
+                 ORDER BY c.id DESC LIMIT 1
+             ), fee),
+             wage = CASE
+                 WHEN wage = 0 THEN COALESCE((
+                     SELECT c.wage FROM club_transfer_history c
+                     WHERE c.season_label = player_movements.season_label
+                       AND c.ea_player_id = player_movements.ea_player_id
+                       AND COALESCE(c.from_team_id, -1) = COALESCE(player_movements.from_team_id, -1)
+                       AND COALESCE(c.to_team_id, -1) = COALESCE(player_movements.to_team_id, -1)
+                       AND c.wage > 0
+                     ORDER BY c.id DESC LIMIT 1
+                 ), 0)
+                 ELSE wage
+             END
+         WHERE fee = 0",
+        [],
+    );
+
+    // Backfill idempotente desde club_transfer_history -> player_movements (con precio, fecha y notas)
+    let _ = conn.execute(
+        "INSERT INTO player_movements (
+            season_label, in_game_date, ea_player_id, player_name,
+            from_team_id, from_team_name, to_team_id, to_team_name,
+            fee, wage, contract_years, loan_months, buy_option_type, buy_option_fee, sell_on_pct,
+            movement_type, notes
+         )
+         SELECT
+            c.season_label, c.in_game_date, c.ea_player_id, c.player_name,
+            c.from_team_id, c.from_team_name, c.to_team_id, c.to_team_name,
+            c.fee, c.wage, 0, 0, 'none', 0, 0,
+            c.transfer_type, c.notes
+         FROM club_transfer_history c
+         WHERE c.ea_player_id > 0
+           AND NOT EXISTS (
+               SELECT 1 FROM player_movements pm
+               WHERE pm.season_label = c.season_label
+                 AND pm.ea_player_id = c.ea_player_id
+                 AND COALESCE(pm.from_team_id, -1) = COALESCE(c.from_team_id, -1)
+                 AND COALESCE(pm.to_team_id, -1) = COALESCE(c.to_team_id, -1)
+           )",
         [],
     );
 
