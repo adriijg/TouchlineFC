@@ -665,6 +665,42 @@ export interface TalkResult {
   promise_target_minutes: number | null;
 }
 
+export interface ConversationLine {
+  speaker: "player" | "manager" | string;
+  text: string;
+}
+
+export interface ConversationOption {
+  id: string;
+  label: string;
+  tone: string;
+  hint: string;
+}
+
+export interface ConversationResolution {
+  outcome: string;
+  morale_delta: number;
+  reply: string;
+  context_note: string;
+  promise_target_minutes: number | null;
+  stays: boolean | null;
+  stay_score: number | null;
+  new_clause: number | null;
+}
+
+export interface ConversationView {
+  session_id: number;
+  player_name: string;
+  topic: string;
+  turn: number;
+  total_turns: number;
+  mood: string;
+  transcript: ConversationLine[];
+  options: ConversationOption[];
+  blocked_reason: string | null;
+  resolution: ConversationResolution | null;
+}
+
 export interface TalkDeltaRow {
   ea_player_id: number;
   morale_delta: number;

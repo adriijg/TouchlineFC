@@ -21,6 +21,7 @@ import type {
   IncomingLoanReply,
   IncomingTransferReply,
   ClauseStayResult,
+  ConversationView,
   InjurySyncResponse,
   LeagueChampionRow,
   LeagueSummary,
@@ -44,7 +45,6 @@ import type {
   NewsItem,
   SimPlayerStats,
   TalkDeltaRow,
-  TalkResult,
   TeamSummary,
 } from "./types/career";
 import {
@@ -58,6 +58,7 @@ import {
 } from "./utils/media";
 import { TacticalPitch } from "./components/TacticalPitch";
 import { NewsView, NEWS_CATEGORY_LABELS, newsNavTarget } from "./components/NewsView";
+import { PlayerConversation } from "./components/PlayerConversation";
 import {
   effectiveMorale,
   estimateMinutes,
@@ -480,6 +481,10 @@ export function App() {
   const [selectedPlayedMatch, setSelectedPlayedMatch] = useState<PlayedMatchRow | null>(null);
   const [seasonArchive, setSeasonArchive] = useState<SeasonArchiveRow[]>([]);
   const [talkBusy, setTalkBusy] = useState(false);
+  const [conversation, setConversation] = useState<{
+    view: ConversationView;
+    clause: boolean;
+  } | null>(null);
   const [newsItems, setNewsItems] = useState<NewsItem[]>([]);
   const [talkDeltas, setTalkDeltas] = useState<TalkDeltaRow[]>([]);
   const [enginesEnabled, setEnginesEnabled] = useState(false);
@@ -1470,7 +1475,7 @@ export function App() {
       sourceLeagues.find((l) => l.league_id === standingsLeagueId) ??
       sourceLeagues.find((l) => l.league_id === liveState?.user_league_id) ??
       sourceLeagues[0];
-    return found?.league_id ?? liveState?.user_league_id ?? 53;
+    return found?.league_id ?? liveState?.user_league_id ?? 0;
   }, [
     cachedStandings,
     liveState?.standings,
@@ -1480,6 +1485,26 @@ export function App() {
     standingsLeagueId,
     genderMode,
   ]);
+
+  // Liga real del equipo del usuario según la sincronización (standings por
+  // user_league_id); null si aún no consta: la UI usa genéricos neutros.
+  const userLeagueName =
+    selectStandings(cachedStandings, liveState?.standings).find(
+      (st) => st.league_id === liveState?.user_league_id
+    )?.league_name?.trim() || null;
+  // Competiciones reales de la partida para selectores (sin hardcodear ligas).
+  const knownCompetitionNames = Array.from(
+    new Set(
+      [
+        userLeagueName,
+        ...selectStandings(cachedStandings, liveState?.standings).map((st) => st.league_name),
+        ...(liveState?.comp_progress ?? []).map((c) => c.comp_name),
+        ...selectFixtures(cachedFixtures, liveState?.fixtures).map((fx) => fx.comp_name),
+      ]
+        .map((n) => n?.trim())
+        .filter((n): n is string => Boolean(n))
+    )
+  );
 
   async function refreshLeagueChampions(lid: number) {
     if (!overview) return;
@@ -2273,39 +2298,25 @@ export function App() {
     const player = (liveState?.squad ?? []).find((p) => p.playerid === eaPlayerId) ?? null;
     setTalkBusy(true);
     try {
-      const res = await invoke<TalkResult>("talk_to_player", {
+      const view = await invoke<ConversationView>("start_player_conversation", {
         eaPlayerId,
         playerName,
-        talkType,
+        topic: talkType,
         inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`,
         player,
         squad: liveState?.squad ?? [],
+        clause: null,
       });
-      const outcomeLabel =
-        res.outcome === "positive"
-          ? "Reacción positiva"
-          : res.outcome === "negative"
-            ? "Reacción negativa"
-            : res.outcome === "blocked"
-              ? "Charla no disponible"
-              : "Reacción neutra";
-      setNoticeModal({
-        tone: res.outcome === "positive" ? "success" : res.outcome === "neutral" ? "info" : "warning",
-        title: `Charla con ${playerName} · ${outcomeLabel}`,
-        message: res.reply,
-        details: [
-          ...(res.context_note ? [res.context_note] : []),
-          res.outcome === "blocked"
-            ? "No se ha registrado charla ni cambia la moral."
-            : `Moral efectiva Touchline (estimada, no se escribe al juego): ${res.morale_delta >= 0 ? "+" : ""}${res.morale_delta}, con decaimiento en ~14 días. La respuesta queda en el Buzón.`,
-          ...(res.promise_target_minutes
-            ? [`Promesa creada: +${res.promise_target_minutes} minutos en 30 días.`]
-            : []),
-        ],
-      });
-      await refreshInbox();
-      await refreshPromises();
-      await refreshTalkDeltas();
+      if (view.blocked_reason) {
+        setNoticeModal({
+          tone: "warning",
+          title: `Charla no disponible con ${playerName}`,
+          message: view.blocked_reason,
+          details: ["No se ha registrado charla ni cambia la moral."],
+        });
+        return;
+      }
+      setConversation({ view, clause: false });
     } catch (err) {
       setNoticeModal({ tone: "error", title: "No se pudo hablar con el jugador", message: String(err) });
     } finally {
@@ -5660,7 +5671,7 @@ export function App() {
                   className="btn-secondary"
                   onClick={handleAutoAssignJerseys125}
                   disabled={!liveState?.in_cm || orderedSquad.length === 0}
-                  title="Regla LaLiga: 25 fichas (1, 13 y 25 porteros; campo 2-25 sin 1 ni 13)"
+                  title="Dorsales 1–25: 1, 13 y 25 para porteros; campo 2–25 sin 1 ni 13"
                 >
                   Dorsales 1–25
                 </button>
@@ -6776,11 +6787,11 @@ export function App() {
                       <strong>Leyenda:</strong>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#10b981" }} />
-                        LaLiga
+                        {userLeagueName ?? "Liga"}
                       </span>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#38bdf8" }} />
-                        Champions (UCL)
+                        Europa
                       </span>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#f59e0b" }} />
@@ -8013,11 +8024,11 @@ export function App() {
                               const compLow = (fx.comp_name || "").toLowerCase();
                               const compMeta = compLow.includes("champions")
                                 ? { cls: "comp-ucl", label: "UCL" }
-                                : compLow.includes("europa league")
+                                : compLow.includes("europa") || compLow.includes("conference")
                                   ? { cls: "comp-ucl", label: "UEL" }
-                                  : compLow.includes("super")
+                                  : compLow.includes("super") || compLow.includes("community shield")
                                     ? { cls: "comp-super", label: "SUP" }
-                                    : compLow.includes("copa")
+                                    : /copa|cup|pokal|coupe|coppa|taça/.test(compLow)
                                       ? { cls: "comp-cup", label: "COPA" }
                                       : { cls: "comp-liga", label: "LIGA" };
 
@@ -8098,11 +8109,11 @@ export function App() {
                       <strong>Leyenda:</strong>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#10b981" }} />
-                        LaLiga
+                        {userLeagueName ?? "Liga"}
                       </span>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#38bdf8" }} />
-                        Champions (UCL)
+                        Europa
                       </span>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#f59e0b" }} />
@@ -9868,44 +9879,36 @@ export function App() {
                             .sort((x, y) => y - x)
                             .slice(0, 11);
                           try {
-                            const result = await invoke<ClauseStayResult>(
-                              "convince_player_to_stay",
+                            const view = await invoke<ConversationView>(
+                              "start_player_conversation",
                               {
                                 eaPlayerId: m.eaPlayerId,
                                 playerName: m.playerName,
+                                topic: "clause_stay",
                                 inGameDate: cd
                                   ? `${cd.day}/${cd.month}/${cd.year}`
                                   : `1/8/${refYear}`,
-                                seasonLabel: getCurrentSeasonLabel(),
-                                userTeamName:
-                                  liveState?.user_team_name ??
-                                  overview?.career_name ??
-                                  "Mi Club",
-                                buyerTeamId: m.buyerTeamId,
-                                buyerTeamName: m.buyerTeamName,
-                                buyerOvr: m.buyerOvr,
-                                userTeamOvr: topOvrs.length
-                                  ? Math.round(
-                                      topOvrs.reduce((acc, o) => acc + o, 0) / topOvrs.length
-                                    )
-                                  : null,
-                                clauseFee: m.releaseClause,
-                                offerKind: m.clauseKind,
-                                offeredWage: m.clauseWage,
-                                offeredYears: m.clauseYears,
-                                newClause: m.clauseNewClause,
                                 player:
                                   squadNow.find((p) => p.playerid === m.eaPlayerId) ?? null,
                                 squad: squadNow,
+                                clause: {
+                                  buyerTeamId: m.buyerTeamId,
+                                  buyerTeamName: m.buyerTeamName,
+                                  buyerOvr: m.buyerOvr,
+                                  userTeamOvr: topOvrs.length
+                                    ? Math.round(
+                                        topOvrs.reduce((acc, o) => acc + o, 0) / topOvrs.length
+                                      )
+                                    : null,
+                                  clauseFee: m.releaseClause,
+                                  offerKind: m.clauseKind,
+                                  offeredWage: m.clauseWage,
+                                  offeredYears: m.clauseYears,
+                                  newClause: m.clauseNewClause,
+                                },
                               }
                             );
-                            setIncomingTransferModal((prev) =>
-                              prev ? { ...prev, clauseResult: result } : null
-                            );
-                            refreshInbox();
-                            refreshNews();
-                            refreshPromises();
-                            refreshTalkDeltas();
+                            setConversation({ view, clause: true });
                           } catch (err) {
                             setNoticeModal({
                               tone: "warning",
@@ -10762,11 +10765,14 @@ export function App() {
                     }
                   >
                     <option value="Amistoso">Amistoso</option>
-                    <option value="UEFA Super Cup">UEFA Super Cup</option>
-                    <option value="Supercopa de España">Supercopa de España</option>
-                    <option value="Copa de España">Copa del Rey</option>
-                    <option value="LALIGA EA SPORTS">LALIGA EA SPORTS</option>
-                    <option value="UEFA Champions League">UEFA Champions League</option>
+                    {knownCompetitionNames.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                    {knownCompetitionNames.length === 0 && (
+                      <option value="Liga">Liga (sincroniza para ver su nombre)</option>
+                    )}
                   </select>
                 </label>
                 <label>
@@ -10908,15 +10914,15 @@ export function App() {
                     if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return;
                     const dateInt = parts[0] * 10000 + parts[1] * 100 + parts[2];
                     const compLow = addingFixture.compName.toLowerCase();
+                    // IDs EA solo para competiciones UEFA conocidas por nombre;
+                    // la liga del usuario sale de sus datos, sin asumir ninguna.
                     const compId = compLow.includes("super cup")
                       ? 88
-                      : compLow.includes("supercopa")
-                        ? 1225
-                        : compLow.includes("copa")
-                          ? 1224
-                          : compLow.includes("champions")
-                            ? 91
-                            : 1333;
+                      : compLow.includes("champions")
+                        ? 91
+                        : compLow.includes("europa league")
+                          ? 92
+                          : 0;
                     const playerStats: Array<{
                       playerid: number;
                       name: string;
@@ -12093,11 +12099,11 @@ export function App() {
                       <strong>Leyenda:</strong>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#10b981" }} />
-                        LaLiga
+                        {userLeagueName ?? "Liga"}
                       </span>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#38bdf8" }} />
-                        Champions (UCL)
+                        Europa
                       </span>
                       <span>
                         <i className="cal-legend-dot" style={{ background: "#f59e0b" }} />
@@ -12157,6 +12163,46 @@ export function App() {
           </div>
         );
       })()}
+
+      {conversation && (
+        <PlayerConversation
+          initialView={conversation.view}
+          inGameDate={
+            liveState?.career_date
+              ? `${liveState.career_date.day}/${liveState.career_date.month}/${liveState.career_date.year}`
+              : `1/8/${refYear}`
+          }
+          seasonLabel={getCurrentSeasonLabel()}
+          userTeamName={liveState?.user_team_name ?? overview?.career_name ?? "Mi Club"}
+          onClose={() => setConversation(null)}
+          onResolved={(view) => {
+            refreshInbox();
+            refreshNews();
+            refreshPromises();
+            refreshTalkDeltas();
+            const res = view.resolution;
+            if (conversation.clause && res && res.stays !== null) {
+              setIncomingTransferModal((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      clauseResult: {
+                        stays: res.stays ?? false,
+                        outcome: res.outcome,
+                        morale_delta: res.morale_delta,
+                        reply: res.reply,
+                        context_note: res.context_note,
+                        stay_score: res.stay_score ?? 0,
+                        new_clause: res.new_clause ?? prev.clauseNewClause,
+                        message: "",
+                      },
+                    }
+                  : null
+              );
+            }
+          }}
+        />
+      )}
 
       {noticeModal && (
         <div className="modal-backdrop" onClick={() => setNoticeModal(null)}>

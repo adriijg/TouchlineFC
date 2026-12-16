@@ -618,6 +618,9 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         "ALTER TABLE career_fixtures_cache ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE player_talks ADD COLUMN outcome TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE player_talks ADD COLUMN context_note TEXT NOT NULL DEFAULT ''",
+        // Conversaciones con decisiones: estado+transcripción JSON de la
+        // sesión (outcome='in_progress' hasta resolver; sin reroll).
+        "ALTER TABLE player_talks ADD COLUMN transcript_json TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute(col_sql, []);
     }

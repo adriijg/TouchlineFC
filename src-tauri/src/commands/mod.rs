@@ -6755,7 +6755,7 @@ pub fn list_talk_deltas(
     let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     let mut stmt = conn.prepare(
-        "SELECT ea_player_id, morale_delta, talk_type, in_game_date
+        "SELECT ea_player_id, morale_delta, talk_type, in_game_date, outcome
          FROM player_talks ORDER BY id DESC LIMIT 300",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -6764,13 +6764,15 @@ pub fn list_talk_deltas(
             r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
         ))
     })?;
     let mut out = Vec::new();
-    for (pid, delta, ttype, date) in rows.flatten() {
+    for (pid, delta, ttype, date, outcome) in rows.flatten() {
         let days_ago = crate::engine::inbox::days_between_dd_mm_yyyy(&date, &in_game_date)
             .unwrap_or(999);
-        if (0..=90).contains(&days_ago) && delta != 0 {
+        // in_progress (delta 0) también cuenta para el enfriamiento en la UI.
+        if (0..=90).contains(&days_ago) && (delta != 0 || outcome == "in_progress") {
             out.push(TalkDeltaRow {
                 ea_player_id: pid,
                 morale_delta: delta,
@@ -7216,6 +7218,515 @@ pub fn convince_player_to_stay(
         new_clause: outcome.new_clause,
         message: subject,
     })
+}
+
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversationView {
+    pub session_id: i64,
+    pub player_name: String,
+    pub topic: String,
+    pub turn: i64,
+    pub total_turns: i64,
+    pub mood: String,
+    pub transcript: Vec<crate::engine::talks::ConversationLine>,
+    pub options: Vec<crate::engine::talks::ConversationOption>,
+    pub blocked_reason: Option<String>,
+    pub resolution: Option<crate::engine::talks::ConversationResolution>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClauseConversationInput {
+    pub buyer_team_id: i64,
+    pub buyer_team_name: String,
+    pub buyer_ovr: Option<i64>,
+    pub user_team_ovr: Option<i64>,
+    pub clause_fee: i64,
+    pub offer_kind: String,
+    pub offered_wage: i64,
+    pub offered_years: i64,
+    pub new_clause: i64,
+}
+
+fn conversation_view(
+    session_id: i64,
+    player_name: &str,
+    state: &crate::engine::talks::ConversationState,
+) -> ConversationView {
+    ConversationView {
+        session_id,
+        player_name: player_name.to_string(),
+        topic: state.topic.clone(),
+        turn: state.turn,
+        total_turns: crate::engine::talks::CONVERSATION_TURNS,
+        mood: crate::engine::talks::conversation_mood(state).to_string(),
+        transcript: state.transcript.clone(),
+        options: crate::engine::talks::conversation_options(state),
+        blocked_reason: None,
+        resolution: state.resolution.clone(),
+    }
+}
+
+fn blocked_conversation_view(player_name: &str, topic: &str, reason: String) -> ConversationView {
+    ConversationView {
+        session_id: 0,
+        player_name: player_name.to_string(),
+        topic: topic.to_string(),
+        turn: 0,
+        total_turns: crate::engine::talks::CONVERSATION_TURNS,
+        mood: "neutral".to_string(),
+        transcript: Vec::new(),
+        options: Vec::new(),
+        blocked_reason: Some(reason),
+        resolution: None,
+    }
+}
+
+fn build_talk_context(
+    conn: &Connection,
+    ea_player_id: i64,
+    player_name: &str,
+    in_game_date: &str,
+    live: &Option<bridge::LiveSquadPlayer>,
+) -> crate::engine::talks::TalkContext {
+    let (injured_severe, injured_any): (bool, bool) = conn
+        .query_row(
+            "SELECT
+                COALESCE(MAX(CASE WHEN severity = 'severe' THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM player_injuries WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? > 0)),
+        )
+        .unwrap_or((false, false));
+    let has_active_promise: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    let current_year: i64 = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+    match live {
+        Some(p) => crate::engine::talks::context_from_player(
+            p,
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+        ),
+        None => crate::engine::talks::TalkContext {
+            player_name: player_name.to_string(),
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+            ..Default::default()
+        },
+    }
+}
+
+/// Inicia (o reanuda) una conversación con decisiones con un jugador.
+/// La sesión vive en `player_talks` (outcome='in_progress', estado en
+/// `transcript_json`): abandonar y volver reanuda la misma conversación,
+/// sin reroll. Enfriamientos y bloqueos igual que la charla clásica.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn start_player_conversation(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    player_name: String,
+    topic: String,
+    in_game_date: String,
+    player: Option<bridge::LiveSquadPlayer>,
+    squad: Option<Vec<bridge::LiveSquadPlayer>>,
+    clause: Option<ClauseConversationInput>,
+) -> Result<ConversationView, AppError> {
+    if ea_player_id <= 0 {
+        return Err(AppError::Message("Jugador no válido".to_string()));
+    }
+    if !matches!(
+        topic.as_str(),
+        "motivate" | "praise" | "warn" | "promise_minutes" | "discuss_exit" | "clause_stay"
+    ) {
+        return Err(AppError::Message(format!("Tema de conversación no válido: {topic}")));
+    }
+    if topic == "clause_stay" {
+        let c = clause
+            .as_ref()
+            .ok_or_else(|| AppError::Message("Faltan los datos de la cláusula".to_string()))?;
+        if c.clause_fee <= 0 || c.offered_wage <= 0 {
+            return Err(AppError::Message("Oferta de retención no válida".to_string()));
+        }
+        if !matches!(c.offer_kind.as_str(), "renewal" | "promise_renewal") {
+            return Err(AppError::Message(format!("Tipo de oferta no válido: {}", c.offer_kind)));
+        }
+    }
+    let live = player.or_else(|| {
+        squad
+            .as_ref()
+            .and_then(|sq| sq.iter().find(|p| p.playerid == ea_player_id).cloned())
+    });
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    // Historial: enfriamiento, rendimientos decrecientes y sesiones previas.
+    let mut last_any: Option<i64> = None;
+    let mut last_same: Option<i64> = None;
+    let mut prior_30d = 0_i64;
+    let mut sessions: Vec<(i64, String, String, String)> = Vec::new(); // id, talk_type, outcome, transcript_json
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, talk_type, in_game_date, outcome, transcript_json
+         FROM player_talks WHERE ea_player_id = ?1 ORDER BY id DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([ea_player_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            for (id, ttype, date, outcome, transcript_json) in rows.flatten() {
+                if !transcript_json.is_empty() {
+                    sessions.push((id, ttype.clone(), outcome, transcript_json));
+                }
+                if let Some(days) =
+                    crate::engine::inbox::days_between_dd_mm_yyyy(&date, &in_game_date)
+                {
+                    if days < 0 {
+                        continue;
+                    }
+                    if last_any.is_none() {
+                        last_any = Some(days);
+                    }
+                    if ttype == topic && last_same.is_none() {
+                        last_same = Some(days);
+                    }
+                    if days <= 30 {
+                        prior_30d += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reanudar sesión en curso (mismo tema; en cláusula, mismo comprador y
+    // misma cláusula) o devolver la ya resuelta de cláusula si la oferta no
+    // mejora: nada de reroll abandonando la conversación.
+    for (id, ttype, outcome, transcript_json) in &sessions {
+        if *ttype != topic {
+            continue;
+        }
+        let Ok(prev) =
+            serde_json::from_str::<crate::engine::talks::ConversationState>(transcript_json)
+        else {
+            continue;
+        };
+        if topic == "clause_stay" {
+            let c = clause.as_ref().expect("cláusula validada");
+            let same_clause = prev.buyer_team_id == Some(c.buyer_team_id)
+                && prev
+                    .clause_offer
+                    .as_ref()
+                    .map(|o| o.clause_fee == c.clause_fee)
+                    .unwrap_or(false);
+            if !same_clause {
+                continue;
+            }
+            if outcome == "in_progress" {
+                return Ok(conversation_view(*id, &player_name, &prev));
+            }
+            if prev.resolution.as_ref().and_then(|r| r.stays) == Some(true) {
+                return Ok(conversation_view(*id, &player_name, &prev));
+            }
+            // Resuelta y se va: solo se puede reintentar mejorando la oferta.
+            let old = prev.clause_offer.as_ref().expect("oferta previa");
+            let better = c.offered_wage > old.offered_wage
+                || (c.offer_kind == "renewal" && old.kind == "promise_renewal");
+            if !better {
+                return Ok(conversation_view(*id, &player_name, &prev));
+            }
+            break;
+        } else if outcome == "in_progress" {
+            return Ok(conversation_view(*id, &player_name, &prev));
+        }
+    }
+
+    if topic != "clause_stay" {
+        if let Some(reason) = crate::engine::talks::cooldown_block(last_any, last_same) {
+            return Ok(blocked_conversation_view(&player_name, &topic, reason));
+        }
+    }
+
+    let ctx = build_talk_context(conn, ea_player_id, &player_name, &in_game_date, &live);
+    if topic == "promise_minutes" {
+        if ctx.has_active_promise {
+            return Ok(blocked_conversation_view(
+                &player_name,
+                &topic,
+                "Ya tiene una promesa activa; cúmplela antes de prometer otra.".to_string(),
+            ));
+        }
+        if ctx.injured_severe {
+            return Ok(blocked_conversation_view(
+                &player_name,
+                &topic,
+                "Está de baja grave: no puedes prometerle minutos ahora.".to_string(),
+            ));
+        }
+    }
+
+    let (clause_offer, buyer_team_id, seed) = if topic == "clause_stay" {
+        let c = clause.as_ref().expect("cláusula validada");
+        let offer = crate::engine::talks::ClauseStayOffer {
+            kind: c.offer_kind.clone(),
+            offered_wage: c.offered_wage,
+            offered_years: c.offered_years.clamp(1, 6),
+            new_clause: c.new_clause.max(c.clause_fee),
+            clause_fee: c.clause_fee,
+            buyer_name: c.buyer_team_name.clone(),
+            buyer_ovr: c.buyer_ovr,
+            user_team_ovr: c.user_team_ovr,
+        };
+        // Misma semilla anti-reroll que convince_player_to_stay.
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            "clause-stay",
+            (ea_player_id as u64)
+                ^ ((c.buyer_team_id as u64).wrapping_mul(0x9E37_79B9))
+                ^ (c.clause_fee as u64),
+        );
+        (Some(offer), Some(c.buyer_team_id), seed)
+    } else {
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            &in_game_date,
+            (ea_player_id as u64) ^ crate::engine::rng::hash_str(&topic),
+        );
+        (None, None, seed)
+    };
+    let baseline_minutes = live
+        .as_ref()
+        .and_then(|p| p.minutes_played)
+        .unwrap_or_else(|| {
+            crate::engine::valuation::estimate_minutes(
+                live.as_ref().and_then(|p| p.apps).unwrap_or(0),
+            )
+        })
+        .max(0);
+    let baseline_matches = live.as_ref().and_then(|p| p.apps).unwrap_or(0).max(0);
+    let conv = crate::engine::talks::new_conversation(
+        &topic,
+        ctx,
+        prior_30d,
+        seed,
+        clause_offer,
+        buyer_team_id,
+        baseline_minutes,
+        baseline_matches,
+    );
+    conn.execute(
+        "INSERT INTO player_talks (ea_player_id, player_name, talk_type, in_game_date, morale_delta, message, outcome, context_note, transcript_json)
+         VALUES (?1, ?2, ?3, ?4, 0, '', 'in_progress', '', ?5)",
+        rusqlite::params![
+            ea_player_id,
+            player_name,
+            topic,
+            in_game_date,
+            serde_json::to_string(&conv).unwrap_or_default(),
+        ],
+    )?;
+    let session_id = conn.last_insert_rowid();
+    Ok(conversation_view(session_id, &player_name, &conv))
+}
+
+/// Responde a la decisión actual de la conversación. Al resolver (tercera
+/// decisión) aplica consecuencias una sola vez: moral efectiva vía
+/// player_talks, Buzón, promesas y, en cláusula, noticia. Repetir la
+/// llamada sobre una sesión resuelta devuelve el mismo resultado.
+#[tauri::command]
+pub fn reply_player_conversation(
+    state: State<'_, AppState>,
+    session_id: i64,
+    option_id: String,
+    in_game_date: String,
+    season_label: String,
+    user_team_name: String,
+) -> Result<ConversationView, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (ea_player_id, player_name, _talk_type, outcome, transcript_json): (
+        i64,
+        String,
+        String,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT ea_player_id, player_name, talk_type, outcome, transcript_json
+             FROM player_talks WHERE id = ?1",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )
+        .map_err(|_| AppError::Message("Conversación no encontrada".to_string()))?;
+    let conv: crate::engine::talks::ConversationState = serde_json::from_str(&transcript_json)
+        .map_err(|_| AppError::Message("Conversación corrupta o de una versión anterior".to_string()))?;
+    if outcome != "in_progress" || conv.resolution.is_some() {
+        return Ok(conversation_view(session_id, &player_name, &conv));
+    }
+    let conv = crate::engine::talks::conversation_reply(conv, &option_id)
+        .map_err(AppError::Message)?;
+    let transcript_json = serde_json::to_string(&conv).unwrap_or_default();
+    let Some(resolution) = conv.resolution.clone() else {
+        conn.execute(
+            "UPDATE player_talks SET transcript_json = ?1 WHERE id = ?2",
+            rusqlite::params![transcript_json, session_id],
+        )?;
+        return Ok(conversation_view(session_id, &player_name, &conv));
+    };
+
+    // Resolución: consecuencias una sola vez sobre la misma fila.
+    conn.execute(
+        "UPDATE player_talks
+         SET morale_delta = ?1, message = ?2, outcome = ?3, context_note = ?4, transcript_json = ?5
+         WHERE id = ?6 AND outcome = 'in_progress'",
+        rusqlite::params![
+            resolution.morale_delta,
+            resolution.reply,
+            resolution.outcome,
+            resolution.context_note,
+            transcript_json,
+            session_id,
+        ],
+    )?;
+    let is_clause = conv.topic == "clause_stay";
+    let offer = conv.clause_offer.clone();
+    let subject = if is_clause {
+        let o = offer.as_ref().expect("oferta de cláusula");
+        if resolution.stays == Some(true) {
+            if o.kind == "renewal" {
+                format!("{player_name} renueva y se queda pese a la cláusula pagada")
+            } else {
+                format!("{player_name} se queda con promesa de renovación")
+            }
+        } else {
+            format!("{player_name} rechaza quedarse y sale por su cláusula")
+        }
+    } else {
+        match conv.topic.as_str() {
+            "motivate" => format!("Conversación motivadora con {player_name}"),
+            "praise" => format!("Felicitas a {player_name} por su rendimiento"),
+            "warn" => format!("Advertencia a {player_name}"),
+            "promise_minutes" => format!("Promesa de minutos a {player_name}"),
+            _ => format!("Hablas de su futuro con {player_name}"),
+        }
+    };
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6, ?7, ?8, 'unread', ?9)",
+        rusqlite::params![
+            in_game_date,
+            if is_clause { "clause_stay" } else { "player_talk" },
+            player_name,
+            conv.buyer_team_id,
+            ea_player_id,
+            subject,
+            resolution.reply,
+            serde_json::json!({
+                "talk_type": conv.topic,
+                "morale_delta": resolution.morale_delta,
+                "outcome": resolution.outcome,
+                "context_note": resolution.context_note,
+                "rapport": conv.rapport,
+                "choices": conv.choices,
+                "transcript": conv.transcript,
+                "stays": resolution.stays,
+                "stay_score": resolution.stay_score,
+                "offer_kind": offer.as_ref().map(|o| o.kind.clone()),
+                "clause_fee": offer.as_ref().map(|o| o.clause_fee),
+                "buyer_team_name": offer.as_ref().map(|o| o.buyer_name.clone()),
+                "offered_wage": offer.as_ref().map(|o| o.offered_wage),
+                "offered_years": offer.as_ref().map(|o| o.offered_years),
+                "new_clause": resolution.new_clause,
+            })
+            .to_string(),
+            if is_clause && resolution.stays != Some(true) { 1 } else { 0 },
+        ],
+    )?;
+    if let Some(target) = resolution.promise_target_minutes {
+        let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
+        conn.execute(
+            "INSERT INTO player_promises (
+                ea_player_id, player_name, promise_type, baseline_minutes,
+                baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+             ) VALUES (?1, ?2, 'minutes', ?3, ?4, ?5, ?6, ?7, 'active', '')",
+            rusqlite::params![
+                ea_player_id,
+                player_name,
+                conv.baseline_minutes,
+                conv.baseline_matches,
+                target,
+                in_game_date,
+                deadline,
+            ],
+        )?;
+    }
+    if is_clause {
+        let o = offer.as_ref().expect("oferta de cláusula");
+        let stays = resolution.stays == Some(true);
+        if stays && o.kind == "promise_renewal" {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = 'renewal' AND status = 'active'",
+                    [ea_player_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
+                conn.execute(
+                    "INSERT INTO player_promises (
+                        ea_player_id, player_name, promise_type, baseline_minutes,
+                        baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+                     ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
+                    rusqlite::params![ea_player_id, player_name, in_game_date, deadline],
+                )?;
+            }
+        }
+        insert_news_draft(
+            conn,
+            &crate::engine::news::clause_stay_news(
+                &season_label,
+                &in_game_date,
+                ea_player_id,
+                &player_name,
+                &user_team_name,
+                &o.buyer_name,
+                o.clause_fee,
+                stays,
+                stays && o.kind == "renewal",
+                Some(session_id),
+            ),
+        );
+    }
+    Ok(conversation_view(session_id, &player_name, &conv))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

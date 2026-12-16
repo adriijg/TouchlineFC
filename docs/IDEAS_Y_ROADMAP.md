@@ -141,6 +141,10 @@ Sección dedicada al legado completo de tu partida:
 - [x] **Motores calibrados:** lesiones por exposición, presupuesto de ofertas/ventana, precio por contrato, negociación con ruido y cláusula automática, condición continua, otras ligas Poisson y OVR continuo. Tests Monte Carlo con semilla fija.
 - [~] **Pendientes honestos:** aplicar la idea táctica a los sliders de EA FC 25 (sin validar); escribir moral al juego (sin validar, no se hace); clave de fixtures sin competición en la PK (mitigado con poda + manuales); filas antiguas de xG sin procedencia distinguible; calibración fina de motores tras probarlos en partida real.
 
+## Quinta pasada (2026-12-16, rama `muse`, pendiente de probar en EA FC 25)
+
+- [x] **Conversaciones con decisiones:** diálogos por turnos estilo FM para charlas y cláusula pagada; el jugador responde según contexto real y el mánager elige tono en 3 decisiones, con rapport que modula moral efectiva y probabilidad de quedarse. Sesión persistida en `player_talks` (reanudar sin reroll), transcripción en Buzón, promesas/noticias reutilizadas.
+- [x] **Liga sin hardcodear:** nombre de la liga del usuario desde la sincronización en HUB/leyendas/selectores; genérico neutro si no consta.
 ## Cuarta pasada (2026-12-16, rama `muse`, pendiente de probar en EA FC 25)
 
 - [x] **Retener tras cláusula pagada:** hablar con el jugador ofreciéndole renovación inmediata (nueva cláusula incluida) o promesa de renovación registrada (90 días); decide según moral/minutos/rol/transferible/contrato/mejora salarial/edad-ambición/salto al comprador, sin reroll. Buzón + noticia + moral efectiva reutilizando sistemas existentes.

@@ -92,6 +92,8 @@ pub fn run() {
             commands::get_player_match_minutes_history,
             commands::talk_to_player,
             commands::convince_player_to_stay,
+            commands::start_player_conversation,
+            commands::reply_player_conversation,
             commands::list_talk_deltas,
             commands::list_news,
             commands::mark_news_read,
