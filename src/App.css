@@ -2961,3 +2961,116 @@ tr.drag-over-row {
   background: rgba(239, 68, 68, 0.16);
   color: #f87171;
 }
+
+/* Centro de mando estilo Football Manager (rama muse) */
+.fm-command-strip {
+  display: grid;
+  grid-template-columns: minmax(260px, 2fr) repeat(3, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.fm-command-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 104px;
+  padding: 16px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 14px;
+  background: linear-gradient(145deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.96));
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.18);
+}
+.fm-command-card.is-primary {
+  border-color: rgba(74, 222, 128, 0.45);
+  background: linear-gradient(135deg, rgba(20, 83, 45, 0.72), rgba(15, 23, 42, 0.98) 62%);
+}
+.fm-command-card.is-danger { border-color: rgba(248, 113, 113, 0.55); }
+.fm-command-card span {
+  color: #94a3b8;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+.fm-command-card strong { font-size: 1.18rem; line-height: 1.2; }
+.fm-command-card.is-primary strong { font-size: 1.35rem; }
+.fm-command-card small { color: #cbd5e1; line-height: 1.35; }
+.fm-window-banner {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.1);
+  font-size: 0.86rem;
+}
+.fm-window-banner.is-open {
+  border-color: rgba(74, 222, 128, 0.42);
+  background: rgba(74, 222, 128, 0.1);
+}
+.fm-agenda-list, .fm-alert-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.fm-agenda-list li {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.72);
+}
+.fm-agenda-date { color: #4ade80; font-weight: 900; }
+.fm-agenda-list small { color: #94a3b8; }
+.fm-alert-list li {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  border-left: 4px solid #38bdf8;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.72);
+  font-size: 0.86rem;
+}
+.fm-alert-list li.tone-warning { border-left-color: #f59e0b; }
+.fm-alert-list li.tone-danger { border-left-color: #ef4444; }
+.fm-alert-list span { color: #cbd5e1; }
+.fm-confidence-bar {
+  height: 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+}
+.fm-confidence-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #22c55e, #a3e635);
+}
+.fm-objectives-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.fm-objective {
+  padding: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.58);
+}
+.fm-objective.status-en-riesgo { border-color: rgba(248, 113, 113, 0.5); }
+.fm-objective.status-cumplido { border-color: rgba(74, 222, 128, 0.45); }
+.fm-objective-head { display: flex; justify-content: space-between; gap: 10px; color: #94a3b8; font-size: 0.74rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
+.fm-objective h4 { margin: 8px 0 5px; }
+.fm-objective p { min-height: 42px; margin: 0 0 10px; color: #cbd5e1; font-size: 0.86rem; line-height: 1.4; }
+.fm-condition { display: inline-flex; flex-direction: column; min-width: 64px; line-height: 1.05; }
+.fm-condition strong { font-size: 0.86rem; }
+.fm-condition small { color: #94a3b8; font-size: 0.68rem; }
+.fm-condition.tone-good strong { color: #4ade80; }
+.fm-condition.tone-ok strong { color: #a3e635; }
+.fm-condition.tone-warn strong { color: #fbbf24; }
+.fm-condition.tone-bad strong { color: #f87171; }
+@media (max-width: 1100px) {
+  .fm-command-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fm-command-card.is-primary { grid-column: span 2; }
+}
+@media (max-width: 680px) {
+  .fm-command-strip, .fm-objectives-grid { grid-template-columns: 1fr; }
+  .fm-command-card.is-primary { grid-column: auto; }
+  .fm-agenda-list li { grid-template-columns: 44px minmax(0, 1fr); }
+  .fm-agenda-list small { grid-column: 2; }
+}

@@ -1,0 +1,96 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildClubObjectives,
+  buildSquadAlerts,
+  estimatePlayerCondition,
+  getTransferWindowStatus,
+  getUpcomingFixtures,
+} from "./managerInsights.ts";
+import type { LiveFixture, LiveSquadPlayer } from "../types/career.ts";
+
+const fixture = (day: number, month: number, played = false): LiveFixture => ({
+  day,
+  month,
+  year: 2026,
+  home_team_id: 1,
+  away_team_id: 2,
+  home_name: "Local",
+  away_name: "Visitante",
+  comp_name: "Liga",
+  is_home: true,
+  played,
+});
+
+const player = (patch: Partial<LiveSquadPlayer>): LiveSquadPlayer => ({
+  playerid: 10,
+  name: "Jugador",
+  ovr: 80,
+  pot: 85,
+  position_id: 14,
+  jersey: 9,
+  contract_until: 2029,
+  nationality_id: 45,
+  transfer_listed: false,
+  loan_listed: false,
+  ...patch,
+});
+
+test("ordena próximos partidos y descarta jugados/pasados", () => {
+  const result = getUpcomingFixtures(
+    [fixture(20, 8), fixture(10, 8), fixture(12, 8, true), fixture(1, 8)],
+    { day: 5, month: 8, year: 2026 },
+    2
+  );
+  assert.deepEqual(result.map((item) => item.day), [10, 20]);
+});
+
+test("calcula ventanas de mercado", () => {
+  assert.equal(getTransferWindowStatus({ day: 31, month: 1, year: 2026 }).isOpen, true);
+  assert.match(getTransferWindowStatus({ day: 1, month: 2, year: 2026 }).detail, /abre en/);
+  assert.equal(getTransferWindowStatus({ day: 15, month: 6, year: 2026 }).isOpen, true);
+});
+
+test("genera alertas de tarjetas, contrato, moral y promesas", () => {
+  const alerts = buildSquadAlerts({
+    squad: [player({ yellow_cards: 4, contract_until: 2027, morale: { morale: 1 } })],
+    injuries: [],
+    promises: [{
+      id: 1,
+      ea_player_id: 10,
+      player_name: "Jugador",
+      promise_type: "minutes",
+      baseline_minutes: 0,
+      baseline_matches: 0,
+      target_delta_minutes: 180,
+      created_date: "1/8/2026",
+      deadline_date: "10/8/2026",
+      status: "active",
+      resolved_date: "",
+    }],
+    currentDate: { day: 5, month: 8, year: 2026 },
+    referenceYear: 2026,
+  });
+  assert.equal(alerts.length, 4);
+  assert.equal(alerts[0].tone, "danger");
+});
+
+test("estima forma por lesión y carga reciente", () => {
+  assert.equal(estimatePlayerCondition(player({ recent_minutes_14d: 600 })).label, "Muy cargado");
+  assert.equal(estimatePlayerCondition(player({ recent_minutes_14d: 180 })).label, "En forma");
+});
+
+test("construye objetivos de club con estados", () => {
+  const objectives = buildClubObjectives({
+    leaguePosition: 2,
+    leagueTeams: 20,
+    boardMood: 80,
+    fansMood: 70,
+    squadMood: 40,
+    weeklyWages: 1_000_000,
+    transferBudget: 20_000_000,
+  });
+  assert.equal(objectives.length, 4);
+  assert.equal(objectives[0].status, "cumplido");
+  assert.equal(objectives[3].status, "en riesgo");
+});

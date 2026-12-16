@@ -3,6 +3,11 @@
 Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores de **Touchline FC** se documentan en este archivo siguiendo el formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
 ## [Unreleased]
+### Añadido
+- **Centro de mando estilo Football Manager en Inicio · HUB (`src/App.tsx`, `src/App.css`, `src/utils/managerInsights.ts`):** tarjetas de próximo partido, posición, presupuesto/mercado y alertas; agenda con los próximos 5 partidos; estado y cuenta atrás de la ventana de fichajes; panel de problemas con apercibidos, contratos por expirar, descontentos, lesiones y promesas por vencer.
+- **Objetivos y confianza del Club (`src/App.tsx`, `src/App.css`, `src/utils/managerInsights.ts`):** barras de confianza de Directiva, Afición y Vestuario y objetivos calculados desde clasificación, economía, promesas y moral sincronizadas. Son una capa de Touchline FC y no sustituyen a los objetivos internos de EA FC 25.
+- **Forma y Moral en Plantilla (`src/App.tsx`, `src/App.css`):** columnas ordenables separadas; la forma se estima con el parte médico activo y la carga de minutos de los últimos 14 días.
+- **Tests de lógica de mánager (`src/utils/managerInsights.test.ts`, `package.json`):** `npm test` cubre agenda, ventanas de mercado, alertas, forma estimada y objetivos.
 
 ## [0.5.0] - 2026-12-16
 ### Añadido

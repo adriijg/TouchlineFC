@@ -49,6 +49,13 @@ import {
   getPosLine,
   posIdToLabel,
 } from "./utils/media";
+import {
+  buildClubObjectives,
+  buildSquadAlerts,
+  estimatePlayerCondition,
+  getTransferWindowStatus,
+  getUpcomingFixtures,
+} from "./utils/managerInsights";
 
 type SquadSortKey =
   | "name"
@@ -64,6 +71,8 @@ type SquadSortKey =
   | "cards"
   | "wage"
   | "contract"
+  | "condition"
+  | "morale"
   | "status";
 
 const B_TEAM_EA_ID = 112_264;
@@ -1976,6 +1985,17 @@ export function App() {
         case "contract":
           cmp = (pa.contract_until ?? 9999) - (pb.contract_until ?? 9999);
           break;
+        case "condition":
+          cmp =
+            estimatePlayerCondition(pa, activeInjuriesMap.get(pa.playerid)).score -
+            estimatePlayerCondition(pb, activeInjuriesMap.get(pb.playerid)).score;
+          break;
+        case "morale": {
+          const ma = pa.morale?.morale == null ? 72 : pa.morale.morale <= 5 ? pa.morale.morale * 20 : pa.morale.morale;
+          const mb = pb.morale?.morale == null ? 72 : pb.morale.morale <= 5 ? pb.morale.morale * 20 : pb.morale.morale;
+          cmp = ma - mb;
+          break;
+        }
         case "status": {
           const sa = (pa.transfer_listed ? 2 : 0) + (pa.loan_listed ? 1 : 0);
           const sb = (pb.transfer_listed ? 2 : 0) + (pb.loan_listed ? 1 : 0);
@@ -1986,7 +2006,7 @@ export function App() {
       if (cmp !== 0) return cmp * mult;
       return a.squadIdx - b.squadIdx;
     });
-  }, [orderedSquad, squadSort]);
+  }, [orderedSquad, squadSort, activeInjuriesMap]);
 
   function handleDropPlayer(targetPid: number) {
     if (dragPlayerId === null || dragPlayerId === targetPid) {
@@ -3952,6 +3972,19 @@ export function App() {
               const userStandingRow = userLeague?.teams.find(
                 (t) => t.team_id === liveState?.user_team_id
               );
+              const upcomingFixtures = getUpcomingFixtures(
+                cachedFixtures.length > 0 ? cachedFixtures : (liveState?.fixtures ?? []),
+                liveState?.career_date,
+                5
+              );
+              const transferWindow = getTransferWindowStatus(liveState?.career_date);
+              const managerAlerts = buildSquadAlerts({
+                squad,
+                injuries: playerInjuries,
+                promises: playerPromises,
+                currentDate: liveState?.career_date,
+                referenceYear: refYear,
+              });
               const unreadOffers = inboxMessages.filter(
                 (m) =>
                   (m.status === "unread" || m.status === "read") &&
@@ -3962,6 +3995,29 @@ export function App() {
               );
 
               return (
+                <>
+                <div className="fm-command-strip" aria-label="Centro de mando">
+                  <div className="fm-command-card is-primary">
+                    <span>Próximo partido</span>
+                    <strong>{upcomingFixtures[0] ? `${upcomingFixtures[0].home_name} vs ${upcomingFixtures[0].away_name}` : "Sin partido sincronizado"}</strong>
+                    <small>{upcomingFixtures[0] ? `${upcomingFixtures[0].comp_name} · ${upcomingFixtures[0].day}/${upcomingFixtures[0].month}/${upcomingFixtures[0].year}${upcomingFixtures[0].match_time ? ` · ${upcomingFixtures[0].match_time}` : ""} · ${upcomingFixtures[0].is_home ? "Casa" : "Fuera"}` : "Sincroniza el calendario en EA FC 25."}</small>
+                  </div>
+                  <div className="fm-command-card">
+                    <span>Posición en liga</span>
+                    <strong>{userStandingRow ? `#${userStandingRow.pos}` : "—"}</strong>
+                    <small>{userStandingRow ? `${userStandingRow.pts} pts · ${userStandingRow.played} PJ` : "Sin clasificación sincronizada"}</small>
+                  </div>
+                  <div className="fm-command-card">
+                    <span>Presupuesto</span>
+                    <strong>{liveState?.transfer_budget != null ? formatMoney(liveState.transfer_budget) : "—"}</strong>
+                    <small>{transferWindow.label}</small>
+                  </div>
+                  <div className={`fm-command-card${managerAlerts.some((a) => a.tone === "danger") ? " is-danger" : ""}`}>
+                    <span>Alertas del mánager</span>
+                    <strong>{managerAlerts.length}</strong>
+                    <small>{managerAlerts[0]?.title ?? "Plantilla sin problemas urgentes"}</small>
+                  </div>
+                </div>
                 <div className="profile-mid-grid" style={{ marginTop: 14 }}>
                   <div className="card form-stack">
                     <div className="squad-toolbar">
@@ -4110,6 +4166,48 @@ export function App() {
                     )}
                   </div>
                 </div>
+                <div className="profile-mid-grid" style={{ marginTop: 14 }}>
+                  <div className="card form-stack">
+                    <div className="squad-toolbar">
+                      <h3 className="profile-section-title" style={{ margin: 0 }}>Agenda inmediata</h3>
+                      <button type="button" className="btn-secondary" onClick={() => setActiveTab("calendar")}>Ver calendario</button>
+                    </div>
+                    <div className={`fm-window-banner${transferWindow.isOpen ? " is-open" : ""}`}>
+                      <strong>{transferWindow.label}</strong><span>{transferWindow.detail}</span>
+                    </div>
+                    {upcomingFixtures.length === 0 ? (
+                      <p className="muted" style={{ margin: 0 }}>No hay próximos partidos sincronizados.</p>
+                    ) : (
+                      <ul className="fm-agenda-list">
+                        {upcomingFixtures.map((fixture, idx) => (
+                          <li key={`${fixture.year}-${fixture.month}-${fixture.day}-${fixture.home_team_id}-${fixture.away_team_id}-${idx}`}>
+                            <span className="fm-agenda-date">{fixture.day}/{fixture.month}</span>
+                            <span className="ellipsis"><strong>{fixture.home_name}</strong> vs <strong>{fixture.away_name}</strong></span>
+                            <small>{fixture.comp_name} · {fixture.is_home ? "Casa" : "Fuera"}</small>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  <div className="card form-stack">
+                    <div className="squad-toolbar">
+                      <h3 className="profile-section-title" style={{ margin: 0 }}>Problemas y decisiones</h3>
+                      <button type="button" className="btn-secondary" onClick={() => setActiveTab("squad")}>Gestionar</button>
+                    </div>
+                    {managerAlerts.length === 0 ? (
+                      <p className="muted" style={{ margin: 0 }}>Sin apercibidos, contratos críticos, promesas por vencer ni descontentos.</p>
+                    ) : (
+                      <ul className="fm-alert-list">
+                        {managerAlerts.slice(0, 6).map((alert) => (
+                          <li key={alert.id} className={`tone-${alert.tone}`}>
+                            <strong>{alert.title}</strong><span>{alert.detail}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+                </>
               );
             })()}
           </section>
@@ -4149,6 +4247,15 @@ export function App() {
             20,
             Math.min(99, Math.round((squadMood * 0.45 + boardMood * 0.55)))
           );
+          const clubObjectives = buildClubObjectives({
+            leaguePosition: userStanding?.pos,
+            leagueTeams: userLeague?.teams.length,
+            boardMood,
+            fansMood,
+            squadMood,
+            weeklyWages,
+            transferBudget: liveState?.transfer_budget,
+          });
           const moodLabel = (v: number) =>
             v >= 78 ? "Muy alta" : v >= 60 ? "Favorable" : v >= 45 ? "Inquieta" : "Crítica";
 
@@ -4220,6 +4327,7 @@ export function App() {
                   <div className="morale-card">
                     <span className="morale-label">Confianza Directiva</span>
                     <strong>{boardMood}% · {moodLabel(boardMood)}</strong>
+                    <div className="fm-confidence-bar"><span style={{ width: `${boardMood}%` }} /></div>
                     <small className="muted">
                       {userStanding
                         ? `Clasificación actual: #${userStanding.pos} en ${userLeague?.league_name}`
@@ -4229,6 +4337,7 @@ export function App() {
                   <div className="morale-card">
                     <span className="morale-label">Ánimo Afición</span>
                     <strong>{fansMood}% · {moodLabel(fansMood)}</strong>
+                    <div className="fm-confidence-bar"><span style={{ width: `${fansMood}%` }} /></div>
                     <small className="muted">
                       Influye en la moral colectiva y empuje del equipo en casa.
                     </small>
@@ -4236,11 +4345,27 @@ export function App() {
                   <div className="morale-card">
                     <span className="morale-label">Ánimo Plantilla</span>
                     <strong>{squadMood}% · {moodLabel(squadMood)}</strong>
+                    <div className="fm-confidence-bar"><span style={{ width: `${squadMood}%` }} /></div>
                     <small className="muted">
                       Promesas cumplidas: {keptCount} · Rotas: {brokenCount}
                     </small>
                   </div>
                 </div>
+              </div>
+
+              <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>Objetivos del club</h3>
+                <div className="fm-objectives-grid">
+                  {clubObjectives.map((objective) => (
+                    <article key={`${objective.area}-${objective.title}`} className={`fm-objective status-${objective.status.replace(" ", "-")}`}>
+                      <div className="fm-objective-head"><span>{objective.area}</span><strong>{objective.status}</strong></div>
+                      <h4>{objective.title}</h4>
+                      <p>{objective.detail}</p>
+                      <div className="fm-confidence-bar"><span style={{ width: `${objective.progress}%` }} /></div>
+                    </article>
+                  ))}
+                </div>
+                <small className="muted">Objetivos calculados con clasificación, economía, promesas y moral sincronizadas; no sustituyen a los objetivos internos de EA FC 25.</small>
               </div>
 
               <div className="card form-stack">
@@ -5227,7 +5352,9 @@ export function App() {
                         { key: "cards", label: "TA/TR" },
                         { key: "wage", label: "Salario" },
                         { key: "contract", label: "Fin" },
-                        { key: "status", label: "Ánimo / Estado" },
+                        { key: "condition", label: "Forma" },
+                        { key: "morale", label: "Moral" },
+                        { key: "status", label: "Estado" },
                       ] as { key: SquadSortKey; label: string }[]
                     ).map((col) => {
                       const isActive = squadSort?.key === col.key;
@@ -5388,6 +5515,22 @@ export function App() {
                         </td>
                         <td className="num muted">{p.contract_until ?? "—"}</td>
                         <td>
+                          {(() => {
+                            const condition = estimatePlayerCondition(p, activeInjuriesMap.get(p.playerid));
+                            return (
+                              <span className={`fm-condition tone-${condition.tone}`} title={condition.detail}>
+                                <strong>{condition.score}%</strong><small>{condition.label}</small>
+                              </span>
+                            );
+                          })()}
+                        </td>
+                        <td>
+                          {(() => {
+                            const moraleInfo = normalizeMoraleValue(p.morale?.morale, 72);
+                            return <span className={`morale-pill ${moraleInfo.tone}`}>{moraleInfo.label}</span>;
+                          })()}
+                        </td>
+                        <td>
                           <div className="status-pills">
                             {(() => {
                               const inj = activeInjuriesMap.get(p.playerid);
@@ -5454,7 +5597,7 @@ export function App() {
                   })}
                   {orderedSquad.length === 0 && (
                     <tr>
-                      <td colSpan={16} className="muted">
+                      <td colSpan={18} className="muted">
                         Carga tu Modo Carrera en EA FC 25 y pulsa "Sincronizar FC 25".
                       </td>
                     </tr>

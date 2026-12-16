@@ -29,13 +29,13 @@ La aplicación evolucionará hacia una navegación por bloques inspirada directa
 
 ### 🏠 Módulo A — Inicio / HUB Principal *(P1 · Reemplaza la vista simple actual de `Mi Club`)*
 Primera pantalla al abrir el Modo Carrera, pensada como centro de mando rápido del mánager:
-- [ ] **Tarjetas resumen del club:** próximo partido (rival, competición, fecha y localía), posición actual en liga y presupuesto disponible.
-- [ ] **Calendario compacto en portada:** próximos 3–5 encuentros y cuenta atrás hacia cierres de ventana de mercado.
-- [ ] **Buzón rápido:** últimas conversaciones con jugadores/representantes y **ofertas entrantes** de traspaso o cesión pendientes de respuesta.
+- [x] **Tarjetas resumen del club:** próximo partido (rival, competición, fecha y localía), posición actual en liga y presupuesto disponible.
+- [x] **Calendario compacto en portada:** próximos 3–5 encuentros y cuenta atrás hacia cierres de ventana de mercado.
+- [x] **Buzón rápido:** últimas conversaciones con jugadores/representantes y **ofertas entrantes** de traspaso o cesión pendientes de respuesta.
 - [ ] **Panel de alertas y problemas de plantilla:**
-  - [ ] **Apercibidos de sanción:** recuento de tarjetas amarillas acumuladas y aviso cuando a un futbolista le quede 1 tarjeta para cumplir ciclo.
+  - [x] **Apercibidos de sanción:** recuento de tarjetas amarillas acumuladas y aviso cuando a un futbolista le quede 1 tarjeta para cumplir ciclo.
   - [x] **Enfermería activa:** bajas médicas actuales con días restantes y fecha prevista de alta.
-  - [ ] **Alertas de contrato y vestuario:** jugadores en último año de contrato, promesas activas a punto de vencer y futbolistas descontentos.
+  - [x] **Alertas de contrato y vestuario:** jugadores en último año de contrato, promesas activas a punto de vencer y futbolistas descontentos.
 
 ---
 
@@ -45,15 +45,15 @@ Apartado propio para consultar la realidad institucional del club que diriges:
   - Resumen de las últimas temporadas del club, presupuesto de traspasos y masa salarial.
   - Estadio donde juega (nombre, capacidad), palmarés/trofeos ganados y competiciones que disputa esta temporada.
 - [ ] **Triángulo de confianza (Directiva · Afición · Plantilla):**
-  - [ ] **Ánimo de la Directiva + Objetivos mínimos:** metas obligatorias de liga, copa/Europa y economía. Si la confianza de la directiva cae demasiado, **tu puesto corre peligro** (aviso de cese).
-  - [ ] **Ánimo de la Afición + Objetivos de la grada:** metas secundarias (juego ofensivo, canteranos, resultados ante rivales históricos). Tienen menor peso directo sobre el despido, pero **si la afición está descontenta los jugadores rinden peor** (penalización en moral/gameplay).
-  - [ ] **Ánimo de la Plantilla:** cohesión general del vestuario. Si el vestuario se rompe, **los jugadores rinden por debajo de su nivel y la directiva cuestiona tu continuidad**.
+  - [~] **Ánimo de la Directiva + Objetivos mínimos:** metas obligatorias de liga, copa/Europa y economía. Si la confianza de la directiva cae demasiado, **tu puesto corre peligro** (aviso de cese).
+  - [~] **Ánimo de la Afición + Objetivos de la grada:** metas secundarias (juego ofensivo, canteranos, resultados ante rivales históricos). Tienen menor peso directo sobre el despido, pero **si la afición está descontenta los jugadores rinden peor** (penalización en moral/gameplay).
+  - [~] **Ánimo de la Plantilla:** cohesión general del vestuario. Si el vestuario se rompe, **los jugadores rinden por debajo de su nivel y la directiva cuestiona tu continuidad**.
 
 ---
 
 ### 👥 Módulo C — Plantilla y Táctica *(P1 · Ampliación de la vista actual)*
 - [x] **Listado completo con estadísticas:** `PJ`, `MIN`, `G`, `A`, `xG`, `Nota media`, `TA/TR`, salario, fin de contrato y badges (`TRANSF.`, `CEDIBLE`, `ACORDADO`, lesión `+Xd`).
-- [ ] **Columnas de estado FM en tabla:** mostrar visiblemente en la tabla el **estado de forma** (fitness/sharpness) y la **motivación / moral** de cada futbolista.
+- [x] **Columnas de estado FM en tabla:** columnas ordenables **Forma** (estimada desde parte médico y minutos de los últimos 14 días) y **Moral** en Plantilla.
 - [ ] **Pizarra táctica e idea de juego:**
   - [~] Selección de formación y reordenación drag-and-drop del XI y suplentes.
   - [ ] Poder probar distintos **sistemas/formaciones** sobre un campo táctico visual (4-3-3, 4-2-3-1, 3-5-2, etc.) y ajustar la **idea de juego / mentalidad** (presión, línea defensiva, estilo de pase) aplicando cambios al puente de EA FC 25 cuando sea compatible.
