@@ -517,6 +517,37 @@ local function collect_user_squad(user_team_id, cdate)
                 local ok_pos, pos = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "preferredposition1")) end)
                 local ok_con, con = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "contractvaliduntil")) end)
                 local ok_nat, nat = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "nationality")) end)
+                local pf = players_tbl.fields or {}
+                local game_inj = false
+                local game_inj_type = nil
+                local game_rec_days = nil
+                if pf.isinjured then
+                    local ok_i, iv = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "isinjured")) end)
+                    if ok_i and iv and iv > 0 then game_inj = true end
+                end
+                if pf.injurytype then
+                    local ok_it, itv = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "injurytype")) end)
+                    if ok_it and itv and itv > 0 then game_inj_type = itv end
+                end
+                if pf.recoverytime then
+                    local ok_rt, rtv = pcall(function() return tonumber(players_tbl:GetRecordFieldValue(r, "recoverytime")) end)
+                    if ok_rt and rtv and rtv > 0 then
+                        game_inj = true
+                        if rtv >= 20000101 and cdate and cdate.year and cdate.month and cdate.day then
+                            local ry = math.floor(rtv / 10000)
+                            local rm = math.floor((rtv % 10000) / 100)
+                            local rd = rtv % 100
+                            local t_ret = os.time({ year = ry, month = rm, day = rd, hour = 12 })
+                            local t_cur = os.time({ year = cdate.year, month = cdate.month, day = cdate.day, hour = 12 })
+                            if t_ret and t_cur then
+                                local diff = math.floor((t_ret - t_cur) / 86400 + 0.5)
+                                if diff > 0 then game_rec_days = diff end
+                            end
+                        elseif rtv <= 400 then
+                            game_rec_days = rtv
+                        end
+                    end
+                end
                 local tl, ll = false, false
                 if IsPlayerTransferListed then
                     local ok_tl, v_tl = pcall(IsPlayerTransferListed, pid, user_team_id)
@@ -574,6 +605,9 @@ local function collect_user_squad(user_team_id, cdate)
                     xg = (st and st.has_xg) and st.xg or nil,
                     comp_stats = comp_stats_by_pid[pid] or {},
                     morale = morales[pid] or nil,
+                    game_injured = game_inj,
+                    game_injury_type = game_inj_type,
+                    game_recovery_days = game_rec_days,
                 })
             end
             r = players_tbl:GetNextValidRecord()

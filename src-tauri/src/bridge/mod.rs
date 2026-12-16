@@ -221,6 +221,12 @@ pub struct LiveSquadPlayer {
     pub morale: Option<LivePlayerMorale>,
     #[serde(default)]
     pub comp_stats: Vec<LiveCompStat>,
+    #[serde(default)]
+    pub game_injured: bool,
+    #[serde(default)]
+    pub game_injury_type: Option<i64>,
+    #[serde(default)]
+    pub game_recovery_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

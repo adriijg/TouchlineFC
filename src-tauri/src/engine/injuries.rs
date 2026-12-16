@@ -531,6 +531,9 @@ mod tests {
             squad_role: Some(1),
             morale: None::<LivePlayerMorale>,
             comp_stats: vec![],
+            game_injured: false,
+            game_injury_type: None,
+            game_recovery_days: None,
         }
     }
 

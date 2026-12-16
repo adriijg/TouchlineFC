@@ -1887,6 +1887,85 @@ pub fn evaluate_or_simulate_injuries(
         }
     }
 
+    // 1.5) Detectar lesiones ocurridas directamente dentro del motor de EA FC 25 (partido o entrenamiento)
+    for p in &squad {
+        if !p.game_injured || active_pids.contains(&p.playerid) {
+            continue;
+        }
+        let duration_days = p.game_recovery_days.unwrap_or(14).clamp(2, 365);
+        let expected_return_date =
+            crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, duration_days);
+        let (severity, sev_label, fitness_impact) = if duration_days <= 5 {
+            ("mild", "Leve", 42_i64)
+        } else if duration_days <= 25 {
+            ("moderate", "Moderada", 20_i64)
+        } else {
+            ("severe", "Grave", 5_i64)
+        };
+        let pname = p
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
+        let inj_name = match p.game_injury_type {
+            Some(t) if t > 0 => format!("Lesión en partido/entrenamiento (EA FC 25 · tipo #{t})"),
+            _ => "Lesión en partido/entrenamiento (EA FC 25)".to_string(),
+        };
+        conn.execute(
+            "INSERT INTO player_injuries (
+                ea_player_id, player_name, injury_name, severity, cause,
+                start_date, expected_return_date, duration_days, status, resolved_date,
+                injury_zone, fitness_impact, fitness_restored, is_infiltrated, infiltrated_on_date
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', '', 'other', ?9, 0, 0, '')",
+            rusqlite::params![
+                p.playerid,
+                pname,
+                inj_name,
+                severity,
+                "Motor EA FC 25 (partido / entrenamiento)",
+                in_game_date,
+                expected_return_date,
+                duration_days,
+                fitness_impact,
+            ],
+        )?;
+        let inserted_injury_id = conn.last_insert_rowid();
+        active_pids.push(p.playerid);
+        newly_injured_ids.push(p.playerid);
+
+        let subject = format!(
+            "Parte médico (EA FC 25 · {sev_label}): {pname} ({duration_days} días)"
+        );
+        let body = format!(
+            "{pname} ha sufrido una lesión en EA FC 25 durante un partido o entrenamiento. Tiempo estimado de baja según el juego: {duration_days} días (alta prevista el {expected_return_date})."
+        );
+        let payload_json = serde_json::json!({
+            "injury_id": inserted_injury_id,
+            "severity": severity,
+            "duration_days": duration_days,
+            "expected_return_date": expected_return_date,
+            "allows_infiltration": severity != "severe",
+            "fitness_impact": fitness_impact,
+            "source": "eafc25",
+        })
+        .to_string();
+        let req_action: i64 = if severity != "severe" { 1 } else { 0 };
+        let _ = conn.execute(
+            "INSERT INTO inbox_messages (
+                in_game_date, category, sender_name, sender_team_id,
+                ea_player_id, player_name, subject, body, payload_json, status, requires_action
+             ) VALUES (?1, 'injury_report', 'Servicios Médicos', NULL, ?2, ?3, ?4, ?5, ?6, 'unread', ?7)",
+            rusqlite::params![
+                in_game_date,
+                p.playerid,
+                pname,
+                subject,
+                body,
+                payload_json,
+                req_action,
+            ],
+        );
+    }
+
     // 2) Simular nuevas lesiones si toca por día/partido o petición manual
     if roll_new && !squad.is_empty() {
         let fatigue_mult: f64 = conn

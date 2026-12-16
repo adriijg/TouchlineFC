@@ -586,6 +586,7 @@ export interface PlayedMatchPlayerRow {
   saves: number;
   rating: number | null;
   is_motm: boolean;
+  is_starter?: boolean;
 }
 
 export interface PlayedMatchRow {
@@ -602,6 +603,22 @@ export interface PlayedMatchRow {
   opp_goals: number | null;
   is_home: boolean | null;
   source: string;
+  home_possession?: number | null;
+  away_possession?: number | null;
+  home_shots?: number | null;
+  away_shots?: number | null;
+  home_shots_on_target?: number | null;
+  away_shots_on_target?: number | null;
+  home_fouls?: number | null;
+  away_fouls?: number | null;
+  home_corners?: number | null;
+  away_corners?: number | null;
+  home_yellow_cards?: number | null;
+  away_yellow_cards?: number | null;
+  home_red_cards?: number | null;
+  away_red_cards?: number | null;
+  home_xg?: number | null;
+  away_xg?: number | null;
   players: PlayedMatchPlayerRow[];
 }
 
