@@ -56,7 +56,7 @@ Apartado propio para consultar la realidad institucional del club que diriges:
 - [x] **Columnas de estado FM en tabla:** columnas ordenables **Forma** (estimada desde parte médico y minutos de los últimos 14 días) y **Moral** en Plantilla.
 - [ ] **Pizarra táctica e idea de juego:**
   - [~] Selección de formación y reordenación drag-and-drop del XI y suplentes.
-  - [ ] Poder probar distintos **sistemas/formaciones** sobre un campo táctico visual (4-3-3, 4-2-3-1, 3-5-2, etc.) y ajustar la **idea de juego / mentalidad** (presión, línea defensiva, estilo de pase) aplicando cambios al puente de EA FC 25 cuando sea compatible.
+  - [~] Poder probar distintos **sistemas/formaciones** sobre un campo táctico visual (4-3-3, 4-2-3-1, 3-5-2, etc.) y ajustar la **idea de juego / mentalidad** (presión, línea defensiva, estilo de pase) aplicando cambios al puente de EA FC 25 cuando sea compatible.
 
 ---
 

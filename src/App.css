@@ -3074,3 +3074,74 @@ tr.drag-over-row {
   .fm-agenda-list li { grid-template-columns: 44px minmax(0, 1fr); }
   .fm-agenda-list small { grid-column: 2; }
 }
+
+/* Pizarra táctica estilo Football Manager */
+.fm-tactics { margin-bottom: 12px; }
+.fm-tactics-layout { display: grid; grid-template-columns: minmax(420px, 1.55fr) minmax(260px, 0.75fr); gap: 16px; margin-top: 14px; }
+.fm-pitch {
+  position: relative;
+  min-height: 620px;
+  overflow: hidden;
+  border: 1px solid rgba(74, 222, 128, 0.45);
+  border-radius: 16px;
+  background:
+    repeating-linear-gradient(0deg, rgba(255,255,255,0.035) 0 64px, transparent 64px 128px),
+    linear-gradient(180deg, #166534, #14532d 52%, #166534);
+  box-shadow: inset 0 0 70px rgba(0,0,0,0.28);
+}
+.fm-pitch-halfway { position: absolute; left: 4%; right: 4%; top: 50%; border-top: 2px solid rgba(255,255,255,0.55); }
+.fm-pitch-circle { position: absolute; left: 50%; top: 50%; width: 150px; height: 150px; border: 2px solid rgba(255,255,255,0.55); border-radius: 50%; transform: translate(-50%, -50%); }
+.fm-pitch-box { position: absolute; left: 24%; width: 52%; height: 13%; border: 2px solid rgba(255,255,255,0.55); }
+.fm-pitch-box-top { top: 0; border-top: 0; }
+.fm-pitch-box-bottom { bottom: 0; border-bottom: 0; }
+.fm-pitch-player {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 104px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  transform: translate(-50%, -50%);
+  filter: drop-shadow(0 5px 8px rgba(0,0,0,0.45));
+}
+.fm-pitch-player:hover .fm-pitch-avatar { border-color: #facc15; transform: scale(1.06); }
+.fm-pitch-avatar {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  overflow: hidden;
+  border: 3px solid rgba(255,255,255,0.9);
+  border-radius: 50%;
+  background: #0f172a;
+  font-weight: 900;
+  transition: transform 120ms ease, border-color 120ms ease;
+}
+.fm-pitch-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.fm-pitch-name {
+  max-width: 104px;
+  margin-top: 4px;
+  padding: 2px 6px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: rgba(2, 6, 23, 0.78);
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-pitch-player small { padding: 1px 5px; border-radius: 4px; background: rgba(250, 204, 21, 0.92); color: #111827; font-size: 0.66rem; font-weight: 900; }
+.fm-pitch-empty { position: absolute; inset: 45% 12% auto; text-align: center; color: #dcfce7; }
+.fm-tactics-side { display: flex; flex-direction: column; gap: 10px; }
+.fm-tactics-side h4 { margin: 2px 0 0; }
+.fm-tactic-control { display: grid; gap: 5px; color: #cbd5e1; font-size: 0.82rem; font-weight: 700; }
+.fm-tactic-control select { width: 100%; }
+.fm-tactics-note { margin: 2px 0; font-size: 0.8rem; line-height: 1.4; }
+.fm-bench-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.fm-bench-list button { display: flex; justify-content: space-between; width: 100%; padding: 8px 10px; border: 1px solid rgba(148,163,184,0.2); border-radius: 8px; background: rgba(30,41,59,0.72); color: inherit; text-align: left; }
+@media (max-width: 1050px) { .fm-tactics-layout { grid-template-columns: 1fr; } .fm-pitch { min-height: 560px; } }
+@media (max-width: 620px) { .fm-pitch { min-height: 500px; } .fm-pitch-player { width: 76px; } .fm-pitch-avatar { width: 42px; height: 42px; } .fm-pitch-name { max-width: 76px; font-size: 0.64rem; } }

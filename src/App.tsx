@@ -49,6 +49,7 @@ import {
   getPosLine,
   posIdToLabel,
 } from "./utils/media";
+import { TacticalPitch } from "./components/TacticalPitch";
 import {
   buildClubObjectives,
   buildSquadAlerts,
@@ -5198,6 +5199,15 @@ export function App() {
                 </button>
               </div>
             </header>
+
+            <TacticalPitch
+              formation={formation}
+              slots={FORMATIONS[formation] ?? FORMATIONS["4-3-3"]}
+              players={orderedSquad}
+              assets={assets}
+              storageKey={`${teamStorageKey ?? "touchline"}_tactical_idea`}
+              onPlayerClick={openSquadPlayerProfile}
+            />
 
             {showInfirmary && (
               <div className="card" style={{ marginBottom: 12 }}>
