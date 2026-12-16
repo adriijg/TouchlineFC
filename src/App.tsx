@@ -40,7 +40,9 @@ import type {
   PerformanceOvrResult,
   RushRecoveryResponse,
   SeasonArchiveRow,
+  NewsItem,
   SimPlayerStats,
+  TalkDeltaRow,
   TalkResult,
   TeamSummary,
 } from "./types/career";
@@ -54,6 +56,20 @@ import {
   posIdToLabel,
 } from "./utils/media";
 import { TacticalPitch } from "./components/TacticalPitch";
+import { NewsView, NEWS_CATEGORY_LABELS, newsNavTarget } from "./components/NewsView";
+import {
+  effectiveMorale,
+  estimateMinutes,
+  estimateSalary,
+  estimateValue,
+  estimateXg,
+  getNextTransferWindow as nextTransferWindow,
+  moraleBadge,
+  normalizeMorale,
+  seasonLabelFromDate,
+  selectFixtures,
+  selectStandings,
+} from "./data/selectors";
 import {
   assignJerseys1To25,
   buildCareerRecords,
@@ -175,16 +191,8 @@ function MoraleFace({ tone }: { tone: MoraleBadge["tone"] }) {
 }
 
 function normalizeMoraleValue(raw: number | null | undefined, fallbackScore: number): MoraleBadge {
-  const score =
-    raw === null || raw === undefined
-      ? fallbackScore
-      : raw <= 5
-        ? raw * 20
-        : raw;
-  if (score >= 80) return { label: "Muy feliz", tone: "happy" };
-  if (score >= 60) return { label: "Contento", tone: "ok" };
-  if (score >= 40) return { label: "Neutral", tone: "warn" };
-  return { label: "Descontento", tone: "unhappy" };
+  // Fuente única: src/data/selectors.ts (normalizeMorale + moraleBadge).
+  return moraleBadge(normalizeMorale(raw) ?? fallbackScore);
 }
 
 function getLiveMinutes(p: LiveSquadPlayer): number {
@@ -199,8 +207,7 @@ function getLiveMinutes(p: LiveSquadPlayer): number {
   }
   const apps = p.apps ?? 0;
   if (apps <= 0) return 0;
-  const perApp = p.position_id === 0 ? 90 : (p.squad_role && p.squad_role <= 2 ? 86 : 76);
-  return apps * perApp;
+  return estimateMinutes(apps);
 }
 
 function getLiveXg(p: LiveSquadPlayer): string {
@@ -211,7 +218,8 @@ function getLiveXg(p: LiveSquadPlayer): string {
   if (apps === 0) return "0.00";
   const goals = p.goals ?? 0;
   const assists = p.assists ?? 0;
-  return (goals * 0.85 + assists * 0.22 + apps * 0.1).toFixed(2);
+  // xG estimado solo para mostrar (≈), misma fórmula que Rust.
+  return estimateXg(goals, assists, apps).toFixed(2);
 }
 
 function livePlayerToFallbackRow(
@@ -220,12 +228,8 @@ function livePlayerToFallbackRow(
   userTeamName: string | null | undefined
 ): PlayerRow {
   const ovr = p.ovr ?? 65;
-  const wage =
-    p.wage && p.wage > 0
-      ? p.wage
-      : Math.max(1500, Math.round((1200 * Math.pow(1.188, Math.max(0, ovr - 55))) / 500) * 500);
-  const marketVal =
-    Math.round((260_000 * Math.pow(1.195, Math.max(0, ovr - 55))) / 50_000) * 50_000;
+  const wage = p.wage && p.wage > 0 ? p.wage : estimateSalary(ovr);
+  const marketVal = estimateValue(ovr, p.pot ?? ovr, p.age);
   return {
     id: 0,
     ea_player_id: p.playerid,
@@ -237,7 +241,7 @@ function livePlayerToFallbackRow(
     nationality_id: p.nationality_id ?? null,
     nationality: "",
     birth_date: "",
-    age: null,
+    age: p.age ?? null,
     ovr,
     pot: p.pot ?? ovr,
     skill_moves: 3,
@@ -256,6 +260,7 @@ function livePlayerToFallbackRow(
 type HubTab =
   | "club"
   | "inbox"
+  | "news"
   | "squad"
   | "market"
   | "club_info"
@@ -474,6 +479,8 @@ export function App() {
   const [selectedPlayedMatch, setSelectedPlayedMatch] = useState<PlayedMatchRow | null>(null);
   const [seasonArchive, setSeasonArchive] = useState<SeasonArchiveRow[]>([]);
   const [talkBusy, setTalkBusy] = useState(false);
+  const [newsItems, setNewsItems] = useState<NewsItem[]>([]);
+  const [talkDeltas, setTalkDeltas] = useState<TalkDeltaRow[]>([]);
   const [enginesEnabled, setEnginesEnabled] = useState(false);
   const [simStats, setSimStats] = useState<SimPlayerStats[]>([]);
   const [perfOvr, setPerfOvr] = useState<PerformanceOvrResult[]>([]);
@@ -540,7 +547,7 @@ export function App() {
     saving: boolean;
   } | null>(null);
   const careerOpenRef = useRef<boolean>(false);
-  const matchSyncSeasonRef = useRef<string>("2025/26");
+  const matchSyncSeasonRef = useRef<string>("");
   const [pendingTransfers, setPendingTransfers] = useState<PendingTransferRow[]>([]);
   const pendingTransferByPid = useMemo(() => {
     const map = new Map<number, PendingTransferRow>();
@@ -717,67 +724,14 @@ export function App() {
   }
 
   function getCurrentSeasonLabel(): string {
-    const cd = liveState?.career_date;
-    if (!cd) return `${refYear}/${String((refYear + 1) % 100).padStart(2, "0")}`;
-    const startY = cd.month >= 7 ? cd.year : cd.year - 1;
-    return `${startY}/${String((startY + 1) % 100).padStart(2, "0")}`;
-  }
-
-  function isTransferWindowOpen(month: number, day = 15): boolean {
-    return month === 1 || (month === 6 && day >= 15) || month === 7 || month === 8;
+    // Fuente única: seasonLabelFromDate (selectors.ts).
+    return seasonLabelFromDate(liveState?.career_date, refYear);
   }
 
   function getNextTransferWindow(
     cd?: { day: number; month: number; year: number } | null
-  ): {
-    open: boolean;
-    hasDate: boolean;
-    label: string;
-    effectiveDate: string;
-    effectiveDateInt: number;
-    agreedDate: string;
-  } {
-    if (!cd) {
-      return {
-        open: false,
-        hasDate: false,
-        label: "Sincroniza FC 25",
-        effectiveDate: "próxima ventana",
-        effectiveDateInt: 0,
-        agreedDate: "",
-      };
-    }
-    const { day, month, year } = cd;
-    const agreedDate = `${day}/${month}/${year}`;
-    if (isTransferWindowOpen(month, day)) {
-      const label = month === 1 ? `Enero ${year}` : `Verano ${year}`;
-      return {
-        open: true,
-        hasDate: true,
-        label,
-        effectiveDate: agreedDate,
-        effectiveDateInt: year * 10000 + month * 100 + day,
-        agreedDate,
-      };
-    }
-    if ((month >= 2 && month <= 5) || (month === 6 && day < 15)) {
-      return {
-        open: false,
-        hasDate: true,
-        label: `Verano (15/6/${year})`,
-        effectiveDate: `15/6/${year}`,
-        effectiveDateInt: year * 10000 + 615,
-        agreedDate,
-      };
-    }
-    return {
-      open: false,
-      hasDate: true,
-      label: `Enero (1/1/${year + 1})`,
-      effectiveDate: `1/1/${year + 1}`,
-      effectiveDateInt: (year + 1) * 10000 + 101,
-      agreedDate,
-    };
+  ) {
+    return nextTransferWindow(cd);
   }
 
   async function refreshPendingTransfers() {
@@ -952,11 +906,45 @@ export function App() {
     }
   }
 
+  async function refreshNews() {
+    if (!overview) return;
+    try {
+      const cd = liveState?.career_date;
+      const items = await invoke<NewsItem[]>("generate_news_backfill", {
+        seasonLabel: getCurrentSeasonLabel(),
+        inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
+        userTeamName: liveState?.user_team_name ?? overview.career_name ?? "Mi Club",
+      });
+      setNewsItems(items);
+    } catch {
+      try {
+        setNewsItems(await invoke<NewsItem[]>("list_news", { seasonLabel: null, limit: 120 }));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function refreshTalkDeltas() {
+    if (!overview) return;
+    try {
+      const cd = liveState?.career_date;
+      const rows = await invoke<TalkDeltaRow[]>("list_talk_deltas", {
+        inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
+      });
+      setTalkDeltas(rows);
+    } catch {
+      // ignore
+    }
+  }
+
   useEffect(() => {
     careerOpenRef.current = Boolean(overview);
     matchSyncSeasonRef.current = getCurrentSeasonLabel();
     if (overview) {
       refreshInbox();
+      refreshNews();
+      refreshTalkDeltas();
       refreshPromises();
       refreshInjuries();
       refreshTransferHistory();
@@ -1005,6 +993,10 @@ export function App() {
       setFormation("4-3-3");
       setSimStats([]);
       setPerfOvr([]);
+      setNewsItems([]);
+      setTalkDeltas([]);
+      setPriorClubStatsMap(new Map());
+      setMedicalProfilesMap(new Map());
       lastTeamIdRef.current = null;
     }
   }, [overview, liveState?.career_date?.year, liveState?.career_date?.month]);
@@ -1156,6 +1148,8 @@ export function App() {
       }
       if (!cancelled) {
         setMarketRefreshTick((t) => t + 1);
+        refreshNews();
+        refreshTalkDeltas();
       }
     };
 
@@ -1427,6 +1421,10 @@ export function App() {
     () => inboxMessages.filter((m) => m.status === "unread").length,
     [inboxMessages]
   );
+  const unreadImportantNews = useMemo(
+    () => newsItems.filter((n) => n.importance >= 2 && !n.is_read).length,
+    [newsItems]
+  );
 
   useEffect(() => {
     if (overview && activeTab === "leagues" && leaguesViewMode === "history") {
@@ -1435,7 +1433,7 @@ export function App() {
   }, [overview, activeTab, leaguesViewMode]);
 
   const activeStandingLeagueId = useMemo(() => {
-    const baseSt = cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? []);
+    const baseSt = selectStandings(cachedStandings, liveState?.standings);
     const liveLeagues = baseSt.filter(
       (l) => (l.is_women ? 1 : 0) === genderMode
     );
@@ -1477,7 +1475,7 @@ export function App() {
   }, [overview, activeTab, activeStandingLeagueId]);
 
   async function handleSaveStandingsSnapshot() {
-    const st = cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? []);
+    const st = selectStandings(cachedStandings, liveState?.standings);
     if (st.length === 0) return;
     const cd = liveState?.career_date;
     const y = cd ? (cd.month >= 7 ? cd.year : cd.year - 1) : refYear;
@@ -1573,8 +1571,14 @@ export function App() {
 
     const unlistenMatch = listen<Record<string, unknown>>("bridge:match_result", (ev) => {
       if (!careerOpenRef.current) return;
+      const payloadDate = ev.payload.career_date as
+        | { day: number; month: number; year: number }
+        | undefined;
+      const seasonLabel =
+        matchSyncSeasonRef.current ||
+        seasonLabelFromDate(payloadDate, new Date().getFullYear());
       invoke<PlayedMatchRow[]>("record_match_result_payload", {
-        seasonLabel: matchSyncSeasonRef.current,
+        seasonLabel,
         payload: ev.payload,
       })
         .then((rows) => {
@@ -1634,6 +1638,41 @@ export function App() {
     };
   }, []);
 
+  // Reset de todo el estado ligado a la BD abierta: sin esto, el liveState y
+  // las cachés de la carrera anterior contaminan la nueva al abrir otra BD.
+  function resetCareerScopedState() {
+    setLiveState(null);
+    setCachedFixtures([]);
+    setCachedStandings([]);
+    setPriorClubStatsMap(new Map());
+    setInboxMessages([]);
+    setSelectedInboxId(null);
+    setPlayerPromises([]);
+    setPlayerInjuries([]);
+    setMedicalProfilesMap(new Map());
+    setPlayedMatches([]);
+    setSelectedPlayedMatch(null);
+    setTransferHistory([]);
+    setPendingTransfers([]);
+    setSeasonArchive([]);
+    setNewsItems([]);
+    setTalkDeltas([]);
+    setDetailPlayer(null);
+    setSquadOrder([]);
+    setFormation("4-3-3");
+    setSimStats([]);
+    setPerfOvr([]);
+    setHistorySeasons([]);
+    setSelectedHistorySeason("");
+    setHistoryStandings([]);
+    setLeagueChampions([]);
+    setCalInitialized(false);
+    setActiveTab("club");
+    lastTeamIdRef.current = null;
+    lastInboxCareerDateRef.current = null;
+    matchSyncSeasonRef.current = "";
+  }
+
   async function loadCareerData(gender: 0 | 1 = genderMode) {
     const [ov, lg, tm, nats, pl, rl] = await Promise.all([
       invoke<CareerOverview>("get_career_overview"),
@@ -1644,6 +1683,14 @@ export function App() {
       invoke<CareerRules>("get_career_rules"),
     ]);
     setOverview(ov);
+    // Tras el reset al abrir/crear, recuperar el estado vivo actual del
+    // bridge (si el juego ya había sincronizado) para no quedar sin plantilla.
+    invoke<BridgeStatus>("get_bridge_status")
+      .then((st) => {
+        setBridgeStatus(st);
+        if (st.last_state) setLiveState(st.last_state);
+      })
+      .catch(() => {});
     setLeagues(lg);
     setTeams(tm);
     setNationalities(nats);
@@ -1655,6 +1702,7 @@ export function App() {
     e.preventDefault();
     setBusy(true);
     setError(null);
+    resetCareerScopedState();
     try {
       await invoke<ImportSummary>("create_career", {
         careerName: newCareerName,
@@ -1671,6 +1719,7 @@ export function App() {
   async function handleOpenCareer(dbPath: string) {
     setBusy(true);
     setError(null);
+    resetCareerScopedState();
     try {
       await invoke<CareerOverview>("open_career", { dbPath });
       await loadCareerData();
@@ -2030,8 +2079,8 @@ export function App() {
             estimatePlayerCondition(pb, activeInjuriesMap.get(pb.playerid)).score;
           break;
         case "morale": {
-          const ma = pa.morale?.morale == null ? 72 : pa.morale.morale <= 5 ? pa.morale.morale * 20 : pa.morale.morale;
-          const mb = pb.morale?.morale == null ? 72 : pb.morale.morale <= 5 ? pb.morale.morale * 20 : pb.morale.morale;
+          const ma = effectiveMorale(pa, talkDeltas).score ?? 72;
+          const mb = effectiveMorale(pb, talkDeltas).score ?? 72;
           cmp = ma - mb;
           break;
         }
@@ -2045,7 +2094,7 @@ export function App() {
       if (cmp !== 0) return cmp * mult;
       return a.squadIdx - b.squadIdx;
     });
-  }, [orderedSquad, squadSort, activeInjuriesMap, priorClubStatsMap]);
+  }, [orderedSquad, squadSort, activeInjuriesMap, priorClubStatsMap, talkDeltas]);
 
   function handleDropPlayer(targetPid: number) {
     if (dragPlayerId === null || dragPlayerId === targetPid) {
@@ -2196,6 +2245,7 @@ export function App() {
 
   async function handleTalkToPlayer(eaPlayerId: number, playerName: string, talkType: string) {
     const cd = liveState?.career_date;
+    const player = (liveState?.squad ?? []).find((p) => p.playerid === eaPlayerId) ?? null;
     setTalkBusy(true);
     try {
       const res = await invoke<TalkResult>("talk_to_player", {
@@ -2203,24 +2253,54 @@ export function App() {
         playerName,
         talkType,
         inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`,
+        player,
         squad: liveState?.squad ?? [],
       });
+      const outcomeLabel =
+        res.outcome === "positive"
+          ? "Reacción positiva"
+          : res.outcome === "negative"
+            ? "Reacción negativa"
+            : res.outcome === "blocked"
+              ? "Charla no disponible"
+              : "Reacción neutra";
       setNoticeModal({
-        tone: res.morale_delta >= 0 ? "success" : "warning",
-        title: `Charla con ${playerName}`,
+        tone: res.outcome === "positive" ? "success" : res.outcome === "neutral" ? "info" : "warning",
+        title: `Charla con ${playerName} · ${outcomeLabel}`,
         message: res.reply,
         details: [
-          res.message,
-          `Impacto moral estimado: ${res.morale_delta >= 0 ? "+" : ""}${res.morale_delta}. La respuesta queda en el Buzón.`,
+          ...(res.context_note ? [res.context_note] : []),
+          res.outcome === "blocked"
+            ? "No se ha registrado charla ni cambia la moral."
+            : `Moral efectiva Touchline (estimada, no se escribe al juego): ${res.morale_delta >= 0 ? "+" : ""}${res.morale_delta}, con decaimiento en ~14 días. La respuesta queda en el Buzón.`,
+          ...(res.promise_target_minutes
+            ? [`Promesa creada: +${res.promise_target_minutes} minutos en 30 días.`]
+            : []),
         ],
       });
       await refreshInbox();
       await refreshPromises();
+      await refreshTalkDeltas();
     } catch (err) {
       setNoticeModal({ tone: "error", title: "No se pudo hablar con el jugador", message: String(err) });
     } finally {
       setTalkBusy(false);
     }
+  }
+
+  // Enfriamiento de charlas según deltas recientes (7 días cualquier charla,
+  // 14 mismo tipo): para deshabilitar botones con motivo.
+  function talkCooldownReason(eaPlayerId: number, talkType: string): string | null {
+    const mine = talkDeltas.filter((t) => t.ea_player_id === eaPlayerId);
+    const same = mine.filter((t) => t.talk_type === talkType).sort((a, b) => a.days_ago - b.days_ago)[0];
+    if (same && same.days_ago < 14) {
+      return `Mismo tipo de charla hace ${same.days_ago} día(s): espera ${14 - same.days_ago} más.`;
+    }
+    const any = [...mine].sort((a, b) => a.days_ago - b.days_ago)[0];
+    if (any && any.days_ago < 7) {
+      return `Ya hablaste con él hace ${any.days_ago} día(s): espera ${7 - any.days_ago} más.`;
+    }
+    return null;
   }
 
   async function startTransferNegotiation(p: PlayerRow) {
@@ -2616,6 +2696,13 @@ export function App() {
                 title: "Buzón de Mensajes",
               },
               {
+                id: "news",
+                short: "NT",
+                label: "Noticias",
+                badge: unreadImportantNews > 0 ? unreadImportantNews : null,
+                title: "Noticias del Club",
+              },
+              {
                 id: "squad",
                 short: "PL",
                 label: "Plantilla",
@@ -2742,6 +2829,7 @@ export function App() {
                   className="bridge-mini-btn"
                   title="Cambiar de partida"
                   onClick={() => {
+                    resetCareerScopedState();
                     setOverview(null);
                     refreshLauncher();
                   }}
@@ -2874,17 +2962,53 @@ export function App() {
                           ["warn", "Advertir"],
                           ["promise_minutes", "Prometer minutos"],
                           ["discuss_exit", "Hablar de su salida"],
-                        ] as const).map(([kind, label]) => (
-                          <button
-                            key={kind}
-                            type="button"
-                            className="btn-secondary"
-                            disabled={talkBusy}
-                            onClick={() => handleTalkToPlayer(liveDetail.playerid, liveDetail.name ?? detailPlayer.full_name, kind)}
-                          >
-                            {label}
-                          </button>
-                        ))}
+                        ] as const).map(([kind, label]) => {
+                          const cooldown = talkCooldownReason(liveDetail.playerid, kind);
+                          const hasPromise = playerPromises.some(
+                            (pr) => pr.ea_player_id === liveDetail.playerid && pr.status === "active"
+                          );
+                          const severeInjury = playerInjuries.some(
+                            (inj) =>
+                              inj.ea_player_id === liveDetail.playerid &&
+                              inj.status === "active" &&
+                              inj.severity === "severe"
+                          );
+                          const blockedReason =
+                            cooldown ??
+                            (kind === "promise_minutes" && hasPromise
+                              ? "Ya tiene una promesa activa."
+                              : kind === "promise_minutes" && severeInjury
+                                ? "Lesión grave: no prometas minutos ahora."
+                                : null);
+                          const eff = effectiveMorale(liveDetail, talkDeltas);
+                          const contextHint =
+                            kind === "praise"
+                              ? liveDetail.avg_rating
+                                ? `nota ${formatMatchRating(liveDetail.avg_rating)}`
+                                : "sin nota aún"
+                              : kind === "promise_minutes"
+                                ? `${liveDetail.recent_minutes_14d ?? 0}' últimos 14 días`
+                                : kind === "discuss_exit"
+                                  ? liveDetail.transfer_listed
+                                    ? "transferible"
+                                    : "no transferible"
+                                  : eff.score !== null
+                                    ? `moral ≈${Math.round(eff.score)}`
+                                    : "moral sin dato";
+                          return (
+                            <button
+                              key={kind}
+                              type="button"
+                              className="btn-secondary talk-btn"
+                              disabled={talkBusy || blockedReason !== null}
+                              title={blockedReason ?? `${label} · ${contextHint}`}
+                              onClick={() => handleTalkToPlayer(liveDetail.playerid, liveDetail.name ?? detailPlayer.full_name, kind)}
+                            >
+                              {label}
+                              <small>{blockedReason ? "en enfriamiento" : contextHint}</small>
+                            </button>
+                          );
+                        })}
                         <button
                           type="button"
                           className="btn-secondary"
@@ -3171,10 +3295,14 @@ export function App() {
                           ? "Importante"
                           : "Rotación";
 
-                  const overallStatus = normalizeMoraleValue(
-                    m?.morale,
-                    Math.round((contractFallback + playtimeFallback + perfFallback) / 3)
-                  );
+                  const effMorale = effectiveMorale(liveDetail, talkDeltas);
+                  const overallStatus =
+                    effMorale.score !== null
+                      ? moraleBadge(effMorale.score)
+                      : normalizeMoraleValue(
+                          m?.morale,
+                          Math.round((contractFallback + playtimeFallback + perfFallback) / 3)
+                        );
                   const contractStatus = normalizeMoraleValue(m?.contract, contractFallback);
                   const playtimeStatus = normalizeMoraleValue(m?.playtime, playtimeFallback);
                   const teamStatus = normalizeMoraleValue(m?.team_perf, 70);
@@ -3441,10 +3569,7 @@ export function App() {
                                     const linked = playedMatches.find(
                                       (pm) => pm.match_date_int === rec.match_date_int
                                     );
-                                    const calList =
-                                      cachedFixtures.length > 0
-                                        ? cachedFixtures
-                                        : (liveState?.fixtures ?? []);
+                                    const calList = selectFixtures(cachedFixtures, liveState?.fixtures);
                                     const calFx = calList.find(
                                       (fx) =>
                                         fx.year * 10000 + fx.month * 100 + fx.day ===
@@ -3553,7 +3678,14 @@ export function App() {
                               <span className="morale-label">Moral general</span>
                               <span className={`morale-pill tone-${overallStatus.tone}`}>
                                 {overallStatus.label}
+                                {effMorale.score !== null ? ` ≈${Math.round(effMorale.score)}` : ""}
                               </span>
+                              {Math.abs(effMorale.talkBonus) >= 0.5 && (
+                                <small className="muted">
+                                  Incluye {effMorale.talkBonus >= 0 ? "+" : ""}
+                                  {effMorale.talkBonus.toFixed(1)} de charlas (estimado Touchline)
+                                </small>
+                              )}
                             </div>
                           </div>
                           <div className="morale-card">
@@ -4033,20 +4165,26 @@ export function App() {
                 (p) => p.contract_until && p.contract_until <= refYear + 1
               );
               const cardWarnings = squad.filter((p) => (p.yellow_cards ?? 0) >= 4);
-              const userLeague = (cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? [])).find(
+              const userLeague = (selectStandings(cachedStandings, liveState?.standings)).find(
                 (s) => s.league_id === liveState?.user_league_id
               );
               const userStandingRow = userLeague?.teams.find(
                 (t) => t.team_id === liveState?.user_team_id
               );
               const upcomingFixtures = getUpcomingFixtures(
-                cachedFixtures.length > 0 ? cachedFixtures : (liveState?.fixtures ?? []),
+                selectFixtures(cachedFixtures, liveState?.fixtures),
                 liveState?.career_date,
                 5
               );
               const transferWindow = getTransferWindowStatus(liveState?.career_date);
               const managerAlerts = buildSquadAlerts({
-                squad,
+                // Moral efectiva Touchline para que las alertas reflejen charlas.
+                squad: squad.map((p) => {
+                  const eff = effectiveMorale(p, talkDeltas);
+                  return eff.score === null
+                    ? p
+                    : { ...p, morale: { ...(p.morale ?? {}), morale: eff.score } };
+                }),
                 injuries: playerInjuries,
                 promises: playerPromises,
                 currentDate: liveState?.career_date,
@@ -4268,11 +4406,45 @@ export function App() {
                         {managerAlerts.slice(0, 6).map((alert) => (
                           <li key={alert.id} className={`tone-${alert.tone}`}>
                             <strong>{alert.title}</strong><span>{alert.detail}</span>
+                            {alert.playerId != null && squad.some((p) => p.playerid === alert.playerId) && (
+                              <button
+                                type="button"
+                                className="btn-link alert-talk-btn"
+                                disabled={talkBusy}
+                                onClick={() => {
+                                  const pl = squad.find((p) => p.playerid === alert.playerId);
+                                  if (pl) handleTalkToPlayer(pl.playerid, pl.name ?? alert.title, "motivate");
+                                }}
+                              >
+                                Hablar con él
+                              </button>
+                            )}
                           </li>
                         ))}
                       </ul>
                     )}
                   </div>
+                </div>
+                <div className="card form-stack hub-news-card" style={{ marginTop: 14 }}>
+                  <div className="squad-toolbar">
+                    <h3 className="profile-section-title" style={{ margin: 0 }}>Últimas noticias</h3>
+                    <button type="button" className="btn-secondary" onClick={() => setActiveTab("news")}>Ver Noticias</button>
+                  </div>
+                  {newsItems.length === 0 ? (
+                    <p className="muted" style={{ margin: 0 }}>Sin noticias todavía: se generan desde resultados, fichajes, lesiones e hitos al sincronizar.</p>
+                  ) : (
+                    <ul className="hub-news-list">
+                      {newsItems.slice(0, 3).map((n) => (
+                        <li key={n.id}>
+                          <button type="button" className="hub-news-row" onClick={() => setActiveTab("news")}>
+                            <span className={`inbox-cat-pill cat-news-${n.category}`}>{NEWS_CATEGORY_LABELS[n.category] ?? n.category}</span>
+                            <span className="ellipsis">{n.headline}</span>
+                            <small className="muted">{n.in_game_date}</small>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
                 </>
               );
@@ -4283,7 +4455,7 @@ export function App() {
         {activeTab === "club_info" && (() => {
           const squad = liveState?.squad ?? [];
           const weeklyWages = squad.reduce((acc, p) => acc + (p.wage ?? 0), 0);
-          const userLeague = (cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? [])).find(
+          const userLeague = (selectStandings(cachedStandings, liveState?.standings)).find(
             (s) => s.league_id === liveState?.user_league_id
           );
           const userStanding = userLeague?.teams.find(
@@ -4291,10 +4463,10 @@ export function App() {
           );
           const brokenCount = playerPromises.filter((pr) => pr.status === "broken").length;
           const keptCount = playerPromises.filter((pr) => pr.status === "kept").length;
+          // Ánimo con moral efectiva Touchline (viva + charlas, estimada).
           const moraleScores = squad
-            .map((p) => p.morale?.morale)
-            .filter((v): v is number => typeof v === "number")
-            .map((v) => (v <= 5 ? v * 20 : v));
+            .map((p) => effectiveMorale(p, talkDeltas).score)
+            .filter((v): v is number => typeof v === "number");
           const avgMorale =
             moraleScores.length > 0
               ? Math.round(moraleScores.reduce((a, b) => a + b, 0) / moraleScores.length)
@@ -4681,7 +4853,7 @@ export function App() {
                 <p className="muted" style={{ margin: 0 }}>Archiva la temporada actual con la clasificación sincronizada; al cambiar de temporada vuelve a archivar para cerrar el histórico. Pendiente de probar en el juego.</p>
                 <div className="squad-toolbar-group">
                   <button type="button" onClick={async () => {
-                    const lg = (cachedStandings.length ? cachedStandings : liveState?.standings ?? []).find((x) => x.league_id === liveState?.user_league_id);
+                    const lg = selectStandings(cachedStandings, liveState?.standings).find((x) => x.league_id === liveState?.user_league_id);
                     const st = lg?.teams.find((t) => t.team_id === liveState?.user_team_id);
                     try {
                       const rows = await invoke<SeasonArchiveRow[]>("archive_season", { row: {
@@ -4707,13 +4879,63 @@ export function App() {
                 {enginesEnabled && <>
                   <div className="squad-toolbar-group">
                     <button type="button" className="btn-secondary" onClick={async () => {
-                      try { setPerfOvr(await invoke<PerformanceOvrResult[]>("preview_performance_ovr", { squad: liveState?.squad ?? [] })); }
+                      try {
+                        // Datos reales de la plantilla (antes se enviaba {squad}
+                        // y Rust espera {players}: estaba roto).
+                        const perfPlayers = (liveState?.squad ?? []).map((pl) => ({
+                          ea_player_id: pl.playerid,
+                          name: pl.name ?? `Jugador #${pl.playerid}`,
+                          ovr: pl.ovr ?? 65,
+                          pot: pl.pot ?? pl.ovr ?? 65,
+                          age: pl.age ?? 25,
+                          apps: pl.apps ?? 0,
+                          minutes: getLiveMinutes(pl),
+                          avg_rating: pl.avg_rating ?? 0,
+                          goals: pl.goals ?? 0,
+                          assists: pl.assists ?? 0,
+                          clean_sheets: pl.clean_sheets ?? 0,
+                          is_goalkeeper_or_defender: ["POR", "DFC", "LD", "LI", "CAD", "CAI"].includes(posIdToLabel(pl.position_id)),
+                        }));
+                        setPerfOvr(await invoke<PerformanceOvrResult[]>("preview_performance_ovr", { players: perfPlayers }));
+                      }
                       catch (err) { setNoticeModal({ tone: "error", title: "Motor OVR", message: String(err) }); }
                     }}>OVR por rendimiento (plantilla)</button>
                     <button type="button" className="btn-secondary" onClick={async () => {
                       try {
-                        const entries = (liveState?.all_player_stats ?? []).map((e) => ({ ea_player_id: e.ea_player_id, name: e.player_name, team_name: e.team_name, position: "MC", ovr: 75, age: 25 }));
-                        setSimStats(await invoke<SimPlayerStats[]>("simulate_other_league_stats", { entries, seed: 2026 }));
+                        // Jugadores reales de la BD (posición/OVR/edad/equipo),
+                        // jornadas desde la clasificación y semilla estable.
+                        const teamOvr = new Map<string, { sum: number; n: number }>();
+                        for (const pl of players) {
+                          const key = pl.team_name ?? "";
+                          const cur = teamOvr.get(key) ?? { sum: 0, n: 0 };
+                          cur.sum += pl.ovr;
+                          cur.n += 1;
+                          teamOvr.set(key, cur);
+                        }
+                        const simPlayers = players
+                          .filter((pl) => pl.ea_player_id && pl.team_name && pl.team_name !== (liveState?.user_team_name ?? ""))
+                          .slice(0, 300)
+                          .map((pl) => {
+                            const t = teamOvr.get(pl.team_name ?? "");
+                            return {
+                              ea_player_id: pl.ea_player_id as number,
+                              name: pl.full_name,
+                              team_name: pl.team_name as string,
+                              position: (pl.position || "MC").toUpperCase(),
+                              ovr: pl.ovr,
+                              age: pl.age ?? 25,
+                              team_ovr: t ? Math.round(t.sum / Math.max(1, t.n)) : null,
+                            };
+                          });
+                        const standings = selectStandings(cachedStandings, liveState?.standings);
+                        const matchdays = Math.max(
+                          1,
+                          ...standings.flatMap((lg) => lg.teams.map((t) => t.played)),
+                          playedMatches.length
+                        );
+                        const cd = liveState?.career_date;
+                        const seed = cd ? cd.year * 10000 + cd.month * 100 + cd.day : refYear;
+                        setSimStats(await invoke<SimPlayerStats[]>("simulate_other_league_stats", { players: simPlayers, matchdays, seed }));
                       } catch (err) { setNoticeModal({ tone: "error", title: "Simulación otras ligas", message: String(err) }); }
                     }}>Simular stats otras ligas</button>
                   </div>
@@ -5247,6 +5469,45 @@ export function App() {
                             </>
                           )}
 
+                        {linkedSquadPlayer &&
+                          (activeMsg.category === "unhappy_player" ||
+                            activeMsg.category === "broken_promise") && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={talkBusy || talkCooldownReason(linkedSquadPlayer.playerid, "motivate") !== null}
+                                title={talkCooldownReason(linkedSquadPlayer.playerid, "motivate") ?? "Charla motivadora con contexto real"}
+                                onClick={() =>
+                                  handleTalkToPlayer(
+                                    linkedSquadPlayer.playerid,
+                                    linkedSquadPlayer.name ?? activeMsg.player_name ?? "Jugador",
+                                    "motivate"
+                                  )
+                                }
+                              >
+                                Hablar con él (motivar)
+                              </button>
+                              {activeMsg.category === "unhappy_player" && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  disabled={talkBusy || talkCooldownReason(linkedSquadPlayer.playerid, "promise_minutes") !== null}
+                                  title={talkCooldownReason(linkedSquadPlayer.playerid, "promise_minutes") ?? "Promesa escalada por rol"}
+                                  onClick={() =>
+                                    handleTalkToPlayer(
+                                      linkedSquadPlayer.playerid,
+                                      linkedSquadPlayer.name ?? activeMsg.player_name ?? "Jugador",
+                                      "promise_minutes"
+                                    )
+                                  }
+                                >
+                                  Prometer minutos (charla)
+                                </button>
+                              )}
+                            </>
+                          )}
+
                         {linkedSquadPlayer && (
                           <button
                             type="button"
@@ -5283,6 +5544,51 @@ export function App() {
             </section>
           );
         })()}
+
+        {activeTab === "news" && (
+          <section className="panel-scroll">
+            <header className="squad-header">
+              <div>
+                <h2>Noticias</h2>
+                <p className="muted">
+                  Generadas desde hechos reales de tu partida: resultados, fichajes,
+                  lesiones, sanciones, promesas e hitos. Sin declaraciones inventadas.
+                </p>
+              </div>
+            </header>
+            <NewsView
+              items={newsItems}
+              onSelect={(item) => {
+                if (!item.is_read) {
+                  setNewsItems((prev) =>
+                    prev.map((n) => (n.id === item.id ? { ...n, is_read: true } : n))
+                  );
+                  invoke("mark_news_read", { ids: [item.id], all: false }).catch(() => {});
+                }
+              }}
+              onMarkAllRead={() => {
+                setNewsItems((prev) => prev.map((n) => ({ ...n, is_read: true })));
+                invoke("mark_news_read", { ids: null, all: true }).catch(() => {});
+              }}
+              onNavigate={(item) => {
+                const nav = newsNavTarget(item);
+                if (nav === "calendar") setActiveTab("calendar");
+                else if (nav === "market") setActiveTab("market");
+                else if (nav === "leagues") setActiveTab("leagues");
+                else if (item.ea_player_id) {
+                  const pl = (liveState?.squad ?? []).find((p) => p.playerid === item.ea_player_id);
+                  if (pl) {
+                    setDetailPlayer(
+                      livePlayerToFallbackRow(pl, liveState?.user_team_id, liveState?.user_team_name)
+                    );
+                  } else {
+                    setActiveTab("squad");
+                  }
+                }
+              }}
+            />
+          </section>
+        )}
 
         {activeTab === "squad" && (
           <>
@@ -5358,15 +5664,19 @@ export function App() {
               </div>
             </header>
 
-            <TacticalPitch
-              formation={formation}
-              slots={FORMATIONS[formation] ?? FORMATIONS["4-3-3"]}
-              players={orderedSquad}
-              assets={assets}
-              storageKey={`${teamStorageKey ?? "touchline"}_tactical_idea`}
-              onPlayerClick={openSquadPlayerProfile}
-            />
-
+            {/* Pizarra + stats en el mismo encuadre (>=1200px dos columnas) */}
+            <div className="squad-layout">
+              <div className="squad-pitch-column">
+                <TacticalPitch
+                  formation={formation}
+                  slots={FORMATIONS[formation] ?? FORMATIONS["4-3-3"]}
+                  players={orderedSquad}
+                  assets={assets}
+                  storageKey={`${teamStorageKey ?? "touchline"}_tactical_idea`}
+                  onPlayerClick={openSquadPlayerProfile}
+                />
+              </div>
+              <div className="squad-stats-column">
             {showInfirmary && (
               <div className="card" style={{ marginBottom: 12 }}>
                 <div className="squad-toolbar" style={{ marginBottom: 8 }}>
@@ -5694,8 +6004,22 @@ export function App() {
                         </td>
                         <td>
                           {(() => {
-                            const moraleInfo = normalizeMoraleValue(p.morale?.morale, 72);
-                            return <span className={`morale-pill ${moraleInfo.tone}`}>{moraleInfo.label}</span>;
+                            const eff = effectiveMorale(p, talkDeltas);
+                            const moraleInfo =
+                              eff.score !== null ? moraleBadge(eff.score) : normalizeMoraleValue(p.morale?.morale, 72);
+                            return (
+                              <span
+                                className={`morale-pill ${moraleInfo.tone}`}
+                                title={
+                                  Math.abs(eff.talkBonus) >= 0.5
+                                    ? `Moral efectiva Touchline ≈${Math.round(eff.score ?? 0)} (charlas ${eff.talkBonus >= 0 ? "+" : ""}${eff.talkBonus.toFixed(1)}, estimada)`
+                                    : "Moral viva EA"
+                                }
+                              >
+                                {moraleInfo.label}
+                                {eff.score !== null ? ` ≈${Math.round(eff.score)}` : ""}
+                              </span>
+                            );
                           })()}
                         </td>
                         <td>
@@ -5703,7 +6027,11 @@ export function App() {
                             {(() => {
                               const inj = activeInjuriesMap.get(p.playerid);
                               const pt = pendingTransferByPid.get(p.playerid);
-                              const moraleInfo = normalizeMoraleValue(p.morale?.morale, 72);
+                              const effStatus = effectiveMorale(p, talkDeltas);
+                              const moraleInfo =
+                                effStatus.score !== null
+                                  ? moraleBadge(effStatus.score)
+                                  : normalizeMoraleValue(p.morale?.morale, 72);
                               return (
                                 <>
                                   {!inj && !pt && !p.transfer_listed && !p.loan_listed && (
@@ -5772,6 +6100,8 @@ export function App() {
                   )}
                 </tbody>
               </table>
+            </div>
+              </div>
             </div>
           </>
         )}
@@ -6597,7 +6927,7 @@ export function App() {
         )}
 
         {activeTab === "leagues" && (() => {
-          const allLiveLeagues = (cachedStandings.length > 0 ? cachedStandings : (liveState?.standings ?? [])).filter(
+          const allLiveLeagues = (selectStandings(cachedStandings, liveState?.standings)).filter(
             (l) => (l.is_women ? 1 : 0) === genderMode
           );
           const userTid = liveState?.user_team_id ?? 0;
@@ -7307,7 +7637,7 @@ export function App() {
               )}
 
               {leaguesViewMode === "standings" && (() => {
-                const ties = buildKnockoutTies(allLiveLeagues, cachedFixtures.length ? cachedFixtures : liveState?.fixtures ?? []);
+                const ties = buildKnockoutTies(allLiveLeagues, selectFixtures(cachedFixtures, liveState?.fixtures));
                 return (
                   <div className="card form-stack">
                     <h3 className="profile-section-title" style={{ margin: 0 }}>Eliminatorias (copas y Europa)</h3>
@@ -7398,7 +7728,7 @@ export function App() {
           const leadingEmpty = (firstJsDay + 6) % 7;
 
           const fixtures =
-            cachedFixtures.length > 0 ? cachedFixtures : (liveState?.fixtures ?? []);
+            selectFixtures(cachedFixtures, liveState?.fixtures);
           const fixturesInMonth = fixtures.filter(
             (f) => f.year === calViewYear && f.month === calViewMonth
           );
@@ -8774,6 +9104,9 @@ export function App() {
                           sell_on_pct: m.sellOnPct,
                           round: m.round,
                           patience: m.patience,
+                          release_clause: m.releaseClause > 0 ? m.releaseClause : null,
+                          seller_team_id: m.player.ea_team_id ?? null,
+                          ea_player_id: m.player.ea_player_id ?? null,
                         },
                       }
                     );
@@ -9629,6 +9962,11 @@ export function App() {
                           sell_on_pct: m.sellOnPct,
                           patience_left: m.patienceLeft,
                           round: m.round,
+                          release_clause:
+                            (liveState?.squad ?? []).find((p) => p.playerid === m.eaPlayerId)
+                              ?.release_clause ?? null,
+                          buyer_team_id: m.buyerTeamId,
+                          ea_player_id: m.eaPlayerId,
                         },
                       }
                     );

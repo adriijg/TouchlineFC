@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::bridge::LiveSquadPlayer;
 use crate::engine::inbox::{add_days_dd_mm_yyyy, days_between_dd_mm_yyyy};
+use crate::engine::rng::Rng;
+use crate::engine::valuation;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerInjury {
@@ -92,9 +94,9 @@ const MODERATE_INJURIES: [InjurySpec; 4] = [
 ];
 
 const SEVERE_INJURIES: [InjurySpec; 3] = [
-    ("Rotura muscular grado II-III", 32, 48, "Fatiga extrema", "hamstring", 5),
-    ("Lesión de menisco en rodilla", 48, 72, "Giro forzado de rodilla", "knee", 5),
-    ("Rotura de ligamento cruzado anterior", 145, 205, "Torsión grave de rodilla", "knee", 5),
+    ("Rotura muscular grado II-III", 35, 80, "Fatiga extrema", "hamstring", 5),
+    ("Lesión de menisco en rodilla", 45, 100, "Giro forzado de rodilla", "knee", 5),
+    ("Rotura de ligamento cruzado anterior", 240, 365, "Torsión grave de rodilla", "knee", 5),
 ];
 
 pub fn zone_label_es(zone: &str) -> &'static str {
@@ -226,16 +228,16 @@ pub fn build_medical_profile(
 /// - Meses clave (febrero-abril): pico de carga y lesiones musculares.
 pub fn season_phase_multiplier(month: i64) -> f64 {
     match month {
-        7 | 8 => 0.85,  // Arranque: molestias leves por puesta a punto
-        9 | 10 => 0.55, // Inicio de liga fresco
-        11 | 12 => 0.72,
-        1 => 0.88,
-        2 => 1.45, // Febrero-Abril: meses clave con máxima carga competitiva
-        3 => 1.60,
-        4 => 1.65,
+        7 | 8 => 0.95, // Arranque: molestias por puesta a punto
+        9 | 10 => 0.90,
+        11 | 12 => 1.0,
+        1 => 1.08,
+        2 => 1.18, // Febrero-abril: máxima carga competitiva
+        3 => 1.25,
+        4 => 1.28,
         5 => 1.05,
-        6 => 0.25, // Descanso fin de curso
-        _ => 0.75,
+        6 => 0.35, // Descanso fin de curso
+        _ => 1.0,
     }
 }
 
@@ -248,7 +250,7 @@ pub fn compute_player_injury_risk_pct(
     in_game_date: &str,
 ) -> f64 {
     let apps = p.apps.unwrap_or(0).max(0);
-    let mins = p.minutes_played.unwrap_or_else(|| apps.saturating_mul(78)).max(0);
+    let mins = p.minutes_played.unwrap_or_else(|| valuation::estimate_minutes(apps)).max(0);
     let avg_mins = if apps > 0 { (mins as f64) / (apps as f64) } else { 0.0 };
 
     // Base diaria muy contenida: si no juega apenas hay riesgo; si lo juega todo sube de forma realista
@@ -299,9 +301,72 @@ pub fn compute_player_injury_risk_pct(
     .clamp(0.002, 1.45)
 }
 
-/// Simula lesiones realistas evitando plagas semanales:
-/// - Fuera de peticiones manuales, respeta un enfriamiento mínimo de 10 días desde el último parte
-///   y un tope de bajas activas simultáneas (3 en feb–abr, 2 el resto del año).
+/// Incidencia objetivo: lesiones por partido del equipo (real ~0,6-0,9).
+pub const INJURIES_PER_MATCH: f64 = 0.75;
+/// Incidencia de entrenamiento por día (equipo completo).
+pub const TRAINING_INJURIES_PER_DAY: f64 = 0.012;
+/// Tope blando de bajas simultáneas.
+pub const SOFT_CAP_ACTIVE: usize = 7;
+
+fn position_factor(position_id: Option<i64>) -> f64 {
+    match position_id {
+        Some(0) => 0.45,                    // POR
+        Some(2 | 3 | 7 | 8 | 12 | 16 | 23 | 27) => 1.15, // laterales/extremos: muscular
+        Some(25) => 1.05,                  // DC
+        Some(5) => 0.92,                   // DFC
+        _ => 1.0,
+    }
+}
+
+fn age_factor(age: Option<i64>) -> f64 {
+    match age {
+        Some(a) if a >= 32 => 1.35,
+        Some(a) if a >= 29 => 1.18,
+        Some(a) if a <= 20 => 0.85,
+        _ => 1.0,
+    }
+}
+
+/// Zona de recaída: lesión recuperada hace <=60 días (riesgo x2,5 misma zona).
+fn relapse_zone(history: &[PlayerInjury], in_game_date: &str) -> Option<String> {
+    history
+        .iter()
+        .filter(|inj| inj.status != "active" && inj.injury_zone != "other")
+        .filter(|inj| {
+            let ret = if inj.resolved_date.is_empty() {
+                inj.expected_return_date.as_str()
+            } else {
+                inj.resolved_date.as_str()
+            };
+            days_between_dd_mm_yyyy(ret, in_game_date)
+                .map(|d| (0..=60).contains(&d))
+                .unwrap_or(false)
+        })
+        .max_by_key(|inj| inj.id)
+        .map(|inj| inj.injury_zone.clone())
+}
+
+fn exposure_weight(
+    p: &LiveSquadPlayer,
+    profile: &PlayerMedicalProfile,
+    relapse: bool,
+) -> f64 {
+    let recent = p.recent_minutes_14d.unwrap_or(0).max(0) as f64;
+    let apps = p.apps.unwrap_or(0).max(0) as f64;
+    // Exposición: quien juega acumula riesgo; quien no juega, solo entreno.
+    let exposure = 0.22 + (recent / 270.0).clamp(0.0, 1.2) + (apps / 60.0).clamp(0.0, 0.35);
+    exposure
+        * position_factor(p.position_id)
+        * age_factor(p.age)
+        * profile.proneness_factor
+        * if relapse { 2.5 } else { 1.0 }
+}
+
+/// Simula lesiones por exposición: el número esperado depende de los
+/// partidos y días transcurridos desde la última evaluación (saltar 3
+/// semanas ya no equivale a una sola tirada). Sin cooldown global; tope
+/// blando de bajas simultáneas. RNG SplitMix64 con semilla de carrera+fecha.
+#[allow(clippy::too_many_arguments)]
 pub fn simulate_realistic_injuries(
     squad: &[LiveSquadPlayer],
     active_injured_ids: &[i64],
@@ -310,6 +375,8 @@ pub fn simulate_realistic_injuries(
     fatigue_multiplier: f64,
     seed: u64,
     guarantee_at_least_one: bool,
+    days_elapsed: i64,
+    matches_elapsed: Option<i64>,
 ) -> Vec<GeneratedInjury> {
     let mut out = Vec::new();
     let month = in_game_date
@@ -318,26 +385,7 @@ pub fn simulate_realistic_injuries(
         .nth(1)
         .and_then(|m| m.parse::<i64>().ok())
         .unwrap_or(9);
-    let is_peak_months = matches!(month, 2 | 3 | 4);
-    let max_concurrent = if is_peak_months { 3 } else { 2 };
-
-    if !guarantee_at_least_one {
-        if active_injured_ids.len() >= max_concurrent {
-            return out;
-        }
-        // Evitar que aparezcan lesiones prácticamente todas las semanas
-        let min_days_cooldown = if is_peak_months { 7 } else { 11 };
-        let too_recent = all_history.iter().any(|inj| {
-            if let Some(d) = days_between_dd_mm_yyyy(&inj.start_date, in_game_date) {
-                d >= 0 && d < min_days_cooldown
-            } else {
-                false
-            }
-        });
-        if too_recent {
-            return out;
-        }
-    }
+    let mut rng = Rng::new(seed);
 
     let eligible: Vec<&LiveSquadPlayer> = squad
         .iter()
@@ -349,56 +397,87 @@ pub fn simulate_realistic_injuries(
 
     let mut by_pid_history: HashMap<i64, Vec<PlayerInjury>> = HashMap::new();
     for inj in all_history {
-        by_pid_history
-            .entry(inj.ea_player_id)
-            .or_default()
-            .push(inj.clone());
+        by_pid_history.entry(inj.ea_player_id).or_default().push(inj.clone());
     }
 
-    for (idx, p) in eligible.iter().enumerate() {
-        let hist = by_pid_history
-            .get(&p.playerid)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        let profile = build_medical_profile(p.playerid, p.apps.unwrap_or(0), hist);
-        let risk_pct = compute_player_injury_risk_pct(p, Some(&profile), fatigue_multiplier, in_game_date);
+    let days = days_elapsed.clamp(1, 120) as f64;
+    let matches = matches_elapsed
+        .map(|m| m.clamp(0, 40) as f64)
+        .unwrap_or(days / 7.0);
+    let mut lambda = (INJURIES_PER_MATCH * matches + TRAINING_INJURIES_PER_DAY * days)
+        * season_phase_multiplier(month)
+        * fatigue_multiplier.clamp(0.4, 2.5);
+    // Tope blando: con la enfermería llena, la incidencia se amortigua.
+    let active_now = active_injured_ids.len();
+    if active_now >= SOFT_CAP_ACTIVE {
+        lambda = 0.0;
+    } else if active_now >= 5 {
+        lambda *= 0.45;
+    } else if active_now >= 4 {
+        lambda *= 0.7;
+    }
 
-        let h = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add((p.playerid as u64).wrapping_mul(1442695040888963407))
-            .wrapping_add(idx as u64);
-        let roll = ((h >> 16) % 10000) as f64 / 100.0; // 0.00 .. 99.99
+    let mut count = if guarantee_at_least_one {
+        1
+    } else {
+        rng.poisson(lambda)
+    };
+    count = count.min((SOFT_CAP_ACTIVE.saturating_sub(active_now)) as i64);
+    if count <= 0 {
+        return out;
+    }
 
-        if roll < risk_pct {
-            out.push(build_injury_for_player(p, &profile, in_game_date, month, h));
+    // Pesos por jugador; muestreo ponderado sin reemplazo (orden barajado
+    // por el propio RNG: sin sesgo al primer jugador de la lista).
+    let mut pool: Vec<(&LiveSquadPlayer, PlayerMedicalProfile, Option<String>, f64)> = eligible
+        .iter()
+        .map(|p| {
+            let hist = by_pid_history.get(&p.playerid).map(|v| v.as_slice()).unwrap_or(&[]);
+            let profile = build_medical_profile(p.playerid, p.apps.unwrap_or(0), hist);
+            let relapse = relapse_zone(hist, in_game_date);
+            let weight = exposure_weight(p, &profile, relapse.is_some());
+            (*p, profile, relapse, weight)
+        })
+        .collect();
+
+    for _ in 0..count {
+        if pool.is_empty() {
             break;
         }
+        let total: f64 = pool.iter().map(|x| x.3).sum();
+        let mut roll = rng.next_f64() * total;
+        let mut idx = pool.len() - 1;
+        for (i, item) in pool.iter().enumerate() {
+            roll -= item.3;
+            if roll <= 0.0 {
+                idx = i;
+                break;
+            }
+        }
+        let (player, profile, relapse, _w) = pool.remove(idx);
+        // Fecha de inicio dentro del periodo transcurrido.
+        let offset = if days_elapsed > 1 && !guarantee_at_least_one {
+            rng.below(days_elapsed)
+        } else {
+            0
+        };
+        let start_date = add_days_dd_mm_yyyy(in_game_date, -offset);
+        let injury = build_injury_for_player(
+            player,
+            &profile,
+            relapse.as_deref(),
+            &start_date,
+            month,
+            &mut rng,
+        );
+        // Si ya se habría recuperado antes de hoy, no aparece como baja.
+        if days_between_dd_mm_yyyy(in_game_date, &injury.expected_return_date)
+            .map(|d| d > 0)
+            .unwrap_or(true)
+        {
+            out.push(injury);
+        }
     }
-
-    if guarantee_at_least_one && out.is_empty() {
-        // En simulación manual, ponderamos por carga real de minutos + propensión histórica
-        let mut by_load = eligible.clone();
-        by_load.sort_by(|a, b| {
-            let ha = by_pid_history.get(&a.playerid).map(|v| v.len() as i64).unwrap_or(0);
-            let hb = by_pid_history.get(&b.playerid).map(|v| v.len() as i64).unwrap_or(0);
-            let la = a.recent_minutes_14d.unwrap_or(0).saturating_mul(3)
-                .saturating_add(a.minutes_played.unwrap_or_else(|| a.apps.unwrap_or(0).saturating_mul(78)))
-                .saturating_add(ha.saturating_mul(180));
-            let lb = b.recent_minutes_14d.unwrap_or(0).saturating_mul(3)
-                .saturating_add(b.minutes_played.unwrap_or_else(|| b.apps.unwrap_or(0).saturating_mul(78)))
-                .saturating_add(hb.saturating_mul(180));
-            lb.cmp(&la)
-        });
-        let top_pool = by_load.len().min(6);
-        let picked = by_load[(seed as usize) % top_pool];
-        let hist = by_pid_history
-            .get(&picked.playerid)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        let profile = build_medical_profile(picked.playerid, picked.apps.unwrap_or(0), hist);
-        out.push(build_injury_for_player(picked, &profile, in_game_date, month, seed));
-    }
-
     out
 }
 
@@ -427,51 +506,68 @@ fn pick_spec_with_vulnerability<'a>(
 fn build_injury_for_player(
     p: &LiveSquadPlayer,
     profile: &PlayerMedicalProfile,
+    relapse_zone: Option<&str>,
     start_date: &str,
     month: i64,
-    hash: u64,
+    rng: &mut Rng,
 ) -> GeneratedInjury {
-    let tier_roll = (hash >> 8) % 100;
-    // Al iniciar temporada (jul-ago) predominan ampliamente las molestias/sobrecargas ("tocado": fitness 55–70%)
-    let (severity, spec) = if matches!(month, 7 | 8) {
-        if tier_roll < 85 {
-            ("knock", pick_spec_with_vulnerability(&KNOCK_INJURIES, profile, hash))
-        } else if tier_roll < 97 {
-            ("mild", pick_spec_with_vulnerability(&MILD_INJURIES, profile, hash))
+    // Mezcla objetivo: knock 35 / mild 35 / moderate 22 / severe 8.
+    // En pretemporada predominan las molestias.
+    let roll = rng.next_f64() * 100.0;
+    let (severity, specs): (&str, &[InjurySpec]) = if matches!(month, 7 | 8) {
+        if roll < 50.0 {
+            ("knock", &KNOCK_INJURIES)
+        } else if roll < 82.0 {
+            ("mild", &MILD_INJURIES)
+        } else if roll < 97.0 {
+            ("moderate", &MODERATE_INJURIES)
         } else {
-            ("moderate", pick_spec_with_vulnerability(&MODERATE_INJURIES, profile, hash))
+            ("severe", &SEVERE_INJURIES)
         }
-    } else if matches!(month, 2 | 3 | 4) {
-        // Meses de máxima exigencia: algo más de probabilidad de lesiones musculares moderadas/graves
-        if tier_roll < 42 {
-            ("knock", pick_spec_with_vulnerability(&KNOCK_INJURIES, profile, hash))
-        } else if tier_roll < 74 {
-            ("mild", pick_spec_with_vulnerability(&MILD_INJURIES, profile, hash))
-        } else if tier_roll < 92 {
-            ("moderate", pick_spec_with_vulnerability(&MODERATE_INJURIES, profile, hash))
-        } else {
-            ("severe", pick_spec_with_vulnerability(&SEVERE_INJURIES, profile, hash))
-        }
-    } else if tier_roll < 55 {
-        ("knock", pick_spec_with_vulnerability(&KNOCK_INJURIES, profile, hash))
-    } else if tier_roll < 82 {
-        ("mild", pick_spec_with_vulnerability(&MILD_INJURIES, profile, hash))
-    } else if tier_roll < 94 {
-        ("moderate", pick_spec_with_vulnerability(&MODERATE_INJURIES, profile, hash))
+    } else if roll < 35.0 {
+        ("knock", &KNOCK_INJURIES)
+    } else if roll < 70.0 {
+        ("mild", &MILD_INJURIES)
+    } else if roll < 92.0 {
+        ("moderate", &MODERATE_INJURIES)
     } else {
-        ("severe", pick_spec_with_vulnerability(&SEVERE_INJURIES, profile, hash))
+        ("severe", &SEVERE_INJURIES)
     };
 
-    let (name, min_d, max_d, cause, zone, fitness_impact) = *spec;
-    let span = (max_d - min_d).max(1);
-    let duration_days = min_d + ((hash >> 20) as i64 % (span + 1));
+    // Recaída: misma zona con alta probabilidad.
+    let spec = if let Some(zone) = relapse_zone {
+        let matching: Vec<&InjurySpec> = specs.iter().filter(|sp| sp.4 == zone).collect();
+        if !matching.is_empty() && rng.bernoulli(0.65) {
+            matching[(rng.below(matching.len() as i64) as usize).min(matching.len() - 1)]
+        } else {
+            pick_spec_with_vulnerability(specs, profile, rng.next_u64())
+        }
+    } else {
+        pick_spec_with_vulnerability(specs, profile, rng.next_u64())
+    };
+
+    let (name, _min_d, _max_d, cause, zone, fitness_impact) = *spec;
+    let is_acl = name.contains("cruzado");
+    // Duraciones lognormales (medianas 3/10/24/45; LCA 240-365).
+    let duration_days = if is_acl {
+        240 + rng.below(126)
+    } else {
+        match severity {
+            "knock" => rng.lognormal_days(3.0, 0.55, 1, 10),
+            "mild" => rng.lognormal_days(10.0, 0.60, 4, 35),
+            "moderate" => rng.lognormal_days(24.0, 0.55, 10, 90),
+            _ => rng.lognormal_days(45.0, 0.70, 20, 180),
+        }
+    };
     let expected_return_date = add_days_dd_mm_yyyy(start_date, duration_days);
     let player_name = p
         .name
         .clone()
         .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
 
-    let full_cause = if profile.severe_knee_history && zone == "knee" {
+    let full_cause = if relapse_zone == Some(zone) {
+        format!("{cause} (recaída en la misma zona)")
+    } else if profile.severe_knee_history && zone == "knee" {
         format!("{cause} (secuela de rodilla previa)")
     } else if profile.total_injuries >= 3 {
         format!("{cause} (alta tendencia previa)")
@@ -536,6 +632,7 @@ mod tests {
             game_injured: false,
             game_injury_type: None,
             game_recovery_days: None,
+            age: None,
         }
     }
 
@@ -577,7 +674,7 @@ mod tests {
         // Febrero-abril tiene claramente más carga de riesgo que octubre, agosto o junio
         assert!(
             compute_player_injury_risk_pct(&overworked, None, 1.0, "15/3/2042")
-                > compute_player_injury_risk_pct(&overworked, None, 1.0, "15/10/2041") * 2.0
+                > compute_player_injury_risk_pct(&overworked, None, 1.0, "15/10/2041") * 1.25
         );
         assert!(
             compute_player_injury_risk_pct(&overworked, None, 1.0, "15/2/2042")
@@ -585,7 +682,7 @@ mod tests {
         );
         assert!(
             compute_player_injury_risk_pct(&overworked, None, 1.0, "15/4/2042")
-                > compute_player_injury_risk_pct(&overworked, None, 1.0, "15/6/2042") * 4.0
+                > compute_player_injury_risk_pct(&overworked, None, 1.0, "15/6/2042") * 3.0
         );
     }
 
@@ -593,8 +690,8 @@ mod tests {
     fn test_early_season_produces_knocks_with_55_to_70_fitness() {
         let squad = vec![sample_player(10, 4, 340), sample_player(11, 2, 180)];
         let mut knocks = 0;
-        for seed in 1_u64..=40 {
-            let inj = simulate_realistic_injuries(&squad, &[], &[], "20/8/2041", 1.0, seed, true);
+        for seed in 1_u64..=200 {
+            let inj = simulate_realistic_injuries(&squad, &[], &[], "20/8/2041", 1.0, seed, true, 1, Some(0));
             assert_eq!(inj.len(), 1);
             if inj[0].severity == "knock" {
                 knocks += 1;
@@ -605,7 +702,7 @@ mod tests {
                 );
             }
         }
-        assert!(knocks >= 25, "En agosto deberían predominar las molestias/tocado (got {knocks}/40)");
+        assert!(knocks >= 80, "En agosto deberían predominar las molestias/tocado (got {knocks}/200)");
     }
 
     #[test]
@@ -643,28 +740,110 @@ mod tests {
     }
 
     #[test]
-    fn test_cooldown_prevents_weekly_injury_spam() {
-        let squad: Vec<LiveSquadPlayer> = (1..=25).map(|id| sample_player(id, 15, 1300)).collect();
-        let recent_history = vec![PlayerInjury {
-            id: 1,
-            ea_player_id: 999,
-            player_name: "Otro".to_string(),
-            injury_name: "Sobrecarga".to_string(),
-            severity: "knock".to_string(),
-            cause: "Carga".to_string(),
-            start_date: "5/10/2041".to_string(),
-            expected_return_date: "8/10/2041".to_string(),
-            duration_days: 3,
-            remaining_days: 0,
-            status: "recovered".to_string(),
-            resolved_date: "8/10/2041".to_string(),
-            injury_zone: "hamstring".to_string(),
-            fitness_impact: 65,
-            fitness_restored: true,
-            is_infiltrated: false,
-            infiltrated_on_date: String::new(),
-        }];
-        let res = simulate_realistic_injuries(&squad, &[], &recent_history, "10/10/2041", 1.0, 123, false);
-        assert!(res.is_empty(), "No debe generar otra baja automática 5 días después");
+    fn test_season_incidence_is_realistic() {
+        // Monte Carlo semilla fija: temporada de 43 partidos en 300 días,
+        // plantilla de 25. Objetivo real ~30-45 lesiones/temporada.
+        let squad: Vec<LiveSquadPlayer> = (1..=25)
+            .map(|id| {
+                let mut p = sample_player(id, 20, 1600);
+                p.recent_minutes_14d = Some(if id <= 14 { 240 } else { 60 });
+                p.position_id = Some(if id == 1 { 0 } else { 14 });
+                p
+            })
+            .collect();
+        let seasons = 60;
+        let mut total = 0usize;
+        for season in 0..seasons {
+            let mut active: Vec<(i64, i64)> = Vec::new(); // (pid, return_day)
+            let mut history: Vec<PlayerInjury> = Vec::new();
+            let mut count = 0usize;
+            for day in 0..300_i64 {
+                active.retain(|(_, ret)| *ret > day);
+                let active_ids: Vec<i64> = active.iter().map(|(pid, _)| *pid).collect();
+                let matches = if day % 7 == 3 { 1 } else { 0 };
+                let seed = 500_000 + (season as u64) * 100_000 + (day as u64) * 977;
+                let date = add_days_dd_mm_yyyy("1/8/2041", day);
+                let gen = simulate_realistic_injuries(
+                    &squad, &active_ids, &history, &date, 1.0, seed, false, 1, Some(matches),
+                );
+                for g in gen {
+                    count += 1;
+                    active.push((g.ea_player_id, day + g.duration_days));
+                    history.push(PlayerInjury {
+                        id: count as i64,
+                        ea_player_id: g.ea_player_id,
+                        player_name: g.player_name.clone(),
+                        injury_name: g.injury_name.clone(),
+                        severity: g.severity.clone(),
+                        cause: g.cause.clone(),
+                        start_date: g.start_date.clone(),
+                        expected_return_date: g.expected_return_date.clone(),
+                        duration_days: g.duration_days,
+                        remaining_days: g.duration_days,
+                        status: "active".to_string(),
+                        resolved_date: String::new(),
+                        injury_zone: g.injury_zone.clone(),
+                        fitness_impact: g.fitness_impact,
+                        fitness_restored: false,
+                        is_infiltrated: false,
+                        infiltrated_on_date: String::new(),
+                    });
+                }
+                assert!(active.len() <= SOFT_CAP_ACTIVE + 2);
+            }
+            total += count;
+        }
+        let mean = total as f64 / seasons as f64;
+        assert!((22.0..=52.0).contains(&mean), "lesiones/temporada media {mean}");
+    }
+
+    #[test]
+    fn test_severity_mix_and_durations() {
+        let squad: Vec<LiveSquadPlayer> = (1..=25).map(|id| sample_player(id, 20, 1600)).collect();
+        let (mut knock, mut mild, mut moderate, mut severe) = (0, 0, 0, 0);
+        let mut durations: Vec<i64> = Vec::new();
+        for seed in 1..=400_u64 {
+            let gen = simulate_realistic_injuries(
+                &squad, &[], &[], "15/11/2041", 1.0, seed * 7919, true, 1, Some(1),
+            );
+            assert_eq!(gen.len(), 1);
+            match gen[0].severity.as_str() {
+                "knock" => knock += 1,
+                "mild" => mild += 1,
+                "moderate" => moderate += 1,
+                _ => severe += 1,
+            }
+            if !gen[0].injury_name.contains("cruzado") {
+                durations.push(gen[0].duration_days);
+            } else {
+                assert!((240..=365).contains(&gen[0].duration_days));
+            }
+        }
+        // Mezcla objetivo 35/35/22/8 con tolerancia amplia.
+        assert!((90..=190).contains(&knock), "knock {knock}");
+        assert!((90..=190).contains(&mild), "mild {mild}");
+        assert!((45..=135).contains(&moderate), "moderate {moderate}");
+        assert!((8..=70).contains(&severe), "severe {severe}");
+        durations.sort();
+        let median = durations[durations.len() / 2];
+        assert!((5..=22).contains(&median), "mediana duración {median}");
+    }
+
+    #[test]
+    fn test_jump_of_three_weeks_rolls_more_than_one_day() {
+        let squad: Vec<LiveSquadPlayer> = (1..=25).map(|id| sample_player(id, 20, 1600)).collect();
+        let mut one_day = 0usize;
+        let mut three_weeks = 0usize;
+        for seed in 1..=300_u64 {
+            one_day += simulate_realistic_injuries(
+                &squad, &[], &[], "15/11/2041", 1.0, seed * 31, false, 1, Some(0),
+            )
+            .len();
+            three_weeks += simulate_realistic_injuries(
+                &squad, &[], &[], "6/12/2041", 1.0, seed * 31, false, 21, Some(3),
+            )
+            .len();
+        }
+        assert!(three_weeks > one_day * 4, "1 día {one_day} vs 21 días {three_weeks}");
     }
 }

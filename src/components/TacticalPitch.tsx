@@ -166,6 +166,11 @@ export function TacticalPitch({
                 </span>
                 <span className="fm-pitch-name">{player.name ?? `#${player.playerid}`}</span>
                 <small>{slots[index]} · {player.ovr ?? "—"}{posIdToLabel(player.position_id) !== slots[index] ? ` · fuera de posición (${posIdToLabel(player.position_id)})` : ""}</small>
+                <small className="fm-pitch-mini-stats">
+                  {player.avg_rating
+                    ? `Nota ${(player.avg_rating > 10 ? player.avg_rating / 10 : player.avg_rating).toFixed(2)}`
+                    : `${player.goals ?? 0}G · ${player.assists ?? 0}A`}
+                </small>
               </button>
             );
           })}
@@ -176,6 +181,7 @@ export function TacticalPitch({
 
         <div className="fm-tactics-side">
           <h4>Idea de juego</h4>
+          <div className="fm-tactics-controls-row">
           {controls.map((control) => (
             <label key={control.key} className="fm-tactic-control">
               <span>{control.label}</span>
@@ -189,6 +195,7 @@ export function TacticalPitch({
               </select>
             </label>
           ))}
+          </div>
           <p className="muted fm-tactics-note">
             De momento esta idea se guarda en Touchline FC. Aplicarla automáticamente a los sliders de EA FC 25 queda pendiente de validar en el juego.
           </p>
@@ -196,7 +203,7 @@ export function TacticalPitch({
           {bench.length === 0 ? (
             <p className="muted">Sin suplentes sincronizados.</p>
           ) : (
-            <ol className="fm-bench-list">
+            <ol className="fm-bench-list fm-bench-chips">
               {bench.map((player) => (
                 <li key={player.playerid}>
                   <button type="button" onClick={() => onPlayerClick(player)}>

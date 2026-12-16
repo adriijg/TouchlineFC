@@ -16,8 +16,19 @@ pub fn open_connection(db_path: &Path) -> Result<Connection, AppError> {
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
         ",
     )?;
+    // Integridad al abrir: si la BD está corrupta, mejor saberlo aquí que
+    // fallar a mitad de un sync.
+    let integrity: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .unwrap_or_else(|_| "error".to_string());
+    if integrity != "ok" {
+        return Err(AppError::Message(format!(
+            "La base de datos de la carrera no supera la comprobación de integridad: {integrity}"
+        )));
+    }
     Ok(conn)
 }
 
@@ -505,6 +516,30 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         CREATE INDEX IF NOT EXISTS idx_player_talks_player ON player_talks(ea_player_id, id DESC);
+
+        -- Noticias estilo FM generadas desde hechos registrados (idempotentes
+        -- por dedupe_key; INSERT OR IGNORE).
+        CREATE TABLE IF NOT EXISTS news_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dedupe_key TEXT NOT NULL UNIQUE,
+            season_label TEXT NOT NULL,
+            in_game_date TEXT NOT NULL DEFAULT '',
+            date_int INTEGER NOT NULL DEFAULT 0,
+            category TEXT NOT NULL,
+            importance INTEGER NOT NULL DEFAULT 1,
+            source_type TEXT NOT NULL DEFAULT '',
+            source_id INTEGER,
+            headline TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            ea_player_id INTEGER,
+            ea_team_id INTEGER,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_news_season_date ON news_items(season_label, date_int DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_news_unread ON news_items(is_read, importance);
+        CREATE INDEX IF NOT EXISTS idx_news_category ON news_items(category, date_int DESC);
         ",
     )?;
 
@@ -576,6 +611,13 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         "ALTER TABLE played_matches ADD COLUMN shots_on_target_away INTEGER",
         "ALTER TABLE played_matches ADD COLUMN home_team_id INTEGER",
         "ALTER TABLE played_matches ADD COLUMN away_team_id INTEGER",
+        // Procedencia: xG/minutos estimados no deben pasar por reales.
+        "ALTER TABLE player_season_history ADD COLUMN xg_estimated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_season_history ADD COLUMN minutes_estimated INTEGER NOT NULL DEFAULT 0",
+        // Fixtures manuales: excluidos de la poda de fantasmas del sync.
+        "ALTER TABLE career_fixtures_cache ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE player_talks ADD COLUMN outcome TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE player_talks ADD COLUMN context_note TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute(col_sql, []);
     }
@@ -704,6 +746,58 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     );
     let _ = conn.execute("PRAGMA user_version = 1", []);
     }
+
+    if user_version < 2 {
+        // Dedupe previo a los índices únicos: pendientes duplicados (se
+        // queda el más antiguo), eventos con NULL repetidos e historial de
+        // fichajes exactamente duplicado (misma fecha/jugador/clubes/fee).
+        let _ = conn.execute(
+            "DELETE FROM pending_transfers WHERE status = 'pending' AND id NOT IN (
+                SELECT MIN(id) FROM pending_transfers WHERE status = 'pending' GROUP BY ea_player_id
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM match_events WHERE id NOT IN (
+                SELECT MIN(id) FROM match_events
+                GROUP BY season_label, match_date_int, home_team_name, away_team_name,
+                         event_type, COALESCE(minute, -1), COALESCE(ea_player_id, -1)
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM club_transfer_history WHERE id NOT IN (
+                SELECT MIN(id) FROM club_transfer_history
+                GROUP BY season_label, in_game_date, ea_player_id,
+                         COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, transfer_type
+            )",
+            [],
+        );
+        let _ = conn.execute("PRAGMA user_version = 2", []);
+    }
+
+    // Índices (idempotentes) tras la limpieza de duplicados.
+    let _ = conn.execute_batch(
+        "
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_one_per_player
+            ON pending_transfers(ea_player_id) WHERE status = 'pending';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_match_events_dedupe
+            ON match_events(season_label, match_date_int, home_team_name, away_team_name,
+                            event_type, COALESCE(minute, -1), COALESCE(ea_player_id, -1));
+        CREATE INDEX IF NOT EXISTS idx_cth_player_season
+            ON club_transfer_history(ea_player_id, season_label);
+        CREATE INDEX IF NOT EXISTS idx_pm_season_player
+            ON player_movements(season_label, ea_player_id);
+        CREATE INDEX IF NOT EXISTS idx_inbox_category_player
+            ON inbox_messages(category, ea_player_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_injuries_status
+            ON player_injuries(status, ea_player_id);
+        CREATE INDEX IF NOT EXISTS idx_promises_status
+            ON player_promises(status, ea_player_id);
+        CREATE INDEX IF NOT EXISTS idx_fixtures_season_date
+            ON career_fixtures_cache(season_label, date_int);
+        ",
+    );
 
     Ok(())
 }

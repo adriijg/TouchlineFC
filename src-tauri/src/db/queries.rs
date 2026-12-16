@@ -220,31 +220,6 @@ pub fn list_teams(
     Ok(rows)
 }
 
-fn estimate_market_value(ovr: i64, pot: i64, age: Option<i64>, is_free: bool) -> i64 {
-    if is_free || ovr < 45 {
-        return 0;
-    }
-    let eff = (ovr as f64) + ((pot - ovr).max(0) as f64) * 0.30;
-    let base = 260_000.0 * 1.195_f64.powf(eff - 55.0);
-    let age_factor = match age.unwrap_or(25) {
-        a if a <= 21 => 1.2,
-        a if a <= 25 => 1.05,
-        a if a <= 28 => 0.95,
-        a if a <= 31 => 0.68,
-        _ => 0.38,
-    };
-    let val = ((base * age_factor) / 50_000.0).round() as i64 * 50_000;
-    val.clamp(50_000, 350_000_000)
-}
-
-fn estimate_weekly_wage(ovr: i64, is_free: bool) -> i64 {
-    if is_free || ovr < 45 {
-        return 0;
-    }
-    let w = (1_200.0 * 1.188_f64.powf((ovr - 55) as f64) / 500.0).round() as i64 * 500;
-    w.clamp(500, 900_000)
-}
-
 fn calc_age_from_iso(birth_date: &str, ref_year: i64) -> Option<i64> {
     let y = birth_date.get(0..4)?.parse::<i64>().ok()?;
     Some((ref_year - y).clamp(15, 55))
@@ -477,12 +452,12 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
         let market_value_est = if !is_free && stored_value > 0 {
             stored_value
         } else {
-            estimate_market_value(ovr, pot, age, is_free)
+            crate::engine::valuation::estimate_market_value(ovr, pot, age, is_free)
         };
         let wage_est = if !is_free && stored_wage > 0 {
             stored_wage
         } else {
-            estimate_weekly_wage(ovr, is_free)
+            crate::engine::valuation::estimate_weekly_wage(ovr, is_free)
         };
         Ok(PlayerRow {
             id: r.get(0)?,
@@ -558,12 +533,12 @@ pub fn get_player_by_ea_id(
         let market_value_est = if !is_free && stored_value > 0 {
             stored_value
         } else {
-            estimate_market_value(ovr, pot, age, is_free)
+            crate::engine::valuation::estimate_market_value(ovr, pot, age, is_free)
         };
         let wage_est = if !is_free && stored_wage > 0 {
             stored_wage
         } else {
-            estimate_weekly_wage(ovr, is_free)
+            crate::engine::valuation::estimate_weekly_wage(ovr, is_free)
         };
         Ok(PlayerRow {
             id: r.get(0)?,

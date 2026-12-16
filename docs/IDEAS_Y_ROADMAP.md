@@ -16,12 +16,13 @@ La aplicación evolucionará hacia una navegación por bloques inspirada directa
 
 1. **Inicio / HUB** *(Portada principal)*
 2. **Buzón**
-3. **Plantilla** *(y Táctica)*
-4. **Fichajes** *(Mercado de la temporada actual)*
-5. **Club** *(Identidad, directiva, afición y objetivos)*
-6. **Carrera** *(Trayectoria histórica de tus temporadas)*
-7. **Calendario** *(Agenda, próximos 5 partidos y ficha de partidos disputados)*
-8. **Competiciones** *(Clasificaciones de ligas, Champions League, copas y partidos)*
+3. **Noticias** *(estilo FM, desde hechos reales; tercera pasada)*
+4. **Plantilla** *(y Táctica, pizarra + stats en el mismo encuadre)*
+5. **Fichajes** *(Mercado de la temporada actual)*
+6. **Club** *(Identidad, directiva, afición y objetivos)*
+7. **Carrera** *(Trayectoria histórica de tus temporadas)*
+8. **Calendario** *(Agenda, próximos 5 partidos y ficha de partidos disputados)*
+9. **Competiciones** *(Clasificaciones de ligas, Champions League, copas y partidos)*
 
 ---
 
@@ -66,7 +67,7 @@ Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil 
 - [x] **Histórico por Temporada e Histórico de Clubes:** temporadas anteriores (`player_season_history`) e historial completo de movimientos con clubes de origen/destino, tipo de operación y precio (`player_movements`).
 - [x] **Estado físico y anímico visible:** indicador claro de **estado de forma** y **ánimo/motivación**, y si está lesionado mostrar **tipo de lesión y fecha exacta hasta cuándo estará de baja**.
 - [x] **Acciones rápidas existentes:** declarar transferible, declarar cedible, renovar contrato, cambiar dorsal, fichar o pedir cesión.
-- [x] **Hablar con el jugador:** motivar/felicitar/advertir/prometer minutos/hablar de salida desde la ficha, con respuesta en Buzón, delta moral y promesa de minutos. Pendiente de probar en el juego. botón en la ficha para conversar directamente (motivar, felicitar por rendimiento, advertir por entrenamientos/actitud, gestionar promesas de minutos o salidas).
+- [x] **Hablar con el jugador:** motor contextual (`engine/talks.rs`) con desenlace según forma/minutos/rol/lesión/transferible, enfriamiento 7/14 días, promesa escalada por rol y moral efectiva Touchline ≈ aplicada en Plantilla/ficha/alertas/ánimo (no se escribe al juego, sin validar). Pendiente de probar en el juego. botón en la ficha para conversar directamente (motivar, felicitar por rendimiento, advertir por entrenamientos/actitud, gestionar promesas de minutos o salidas).
 - [x] **Editor de jugadores (`P2`):** modificar atributos, posiciones, edad, dorsal, pie hábil, filigranas, pierna mala, contrato y PlayStyles con sincronización hacia EA FC 25 y SQLite.
 
 ---
@@ -128,3 +129,14 @@ Sección dedicada al legado completo de tu partida:
 - [x] **Preacuerdos y ejecución exclusiva por ventanas de mercado:** negociación abierta todo el año con ejecución automática en EA FC 25 al abrirse la ventana de **Enero (1/1)** o **Verano (1/7–31/8)**, salvo agentes libres y renovaciones.
 - [x] **Simulador realista de lesiones y Enfermería:** bajas frecuentes pero mayoritariamente cortas, cuenta atrás real en días de calendario, infiltración con riesgo de recaída y sincronización de fitness en EA FC 25.
 - [x] **Histórico por temporada y movimientos de mercado:** atribución de estadísticas por club dentro de la misma temporada, lectura real de minutos jugados (`career_playermatchratinghistory`), tabla `player_movements` y cambio de dorsales (`1–25` / `26–99`).
+
+
+---
+
+## Tercera pasada (2026-12-16, rama `muse`, pendiente de probar en EA FC 25)
+
+- [x] **Noticias estilo FM:** pestaña entre Buzón y Plantilla, badge de importantes sin leer, últimas 3 en HUB, `news_items` idempotente por `dedupe_key`, backfill de temporada y generación desde resultados/fichajes/lesiones/sanciones/promesas/hitos/campeones/líder. Sin declaraciones inventadas.
+- [x] **Plantilla:** pizarra sticky + tabla de stats en dos columnas ≥1200px, idea de juego horizontal, banquillo en chips, mini-stats en pizarra.
+- [x] **Fuente única/dedupe:** `src/data/selectors.ts` + `engine/valuation.rs` espejo con tests; reset entre carreras; integridad BD, índices únicos, poda de fantasmas/ausentes, fixtures manuales protegidos, xG/minutos con procedencia.
+- [x] **Motores calibrados:** lesiones por exposición, presupuesto de ofertas/ventana, precio por contrato, negociación con ruido y cláusula automática, condición continua, otras ligas Poisson y OVR continuo. Tests Monte Carlo con semilla fija.
+- [~] **Pendientes honestos:** aplicar la idea táctica a los sliders de EA FC 25 (sin validar); escribir moral al juego (sin validar, no se hace); clave de fixtures sin competición en la PK (mitigado con poda + manuales); filas antiguas de xG sin procedencia distinguible; calibración fina de motores tras probarlos en partida real.

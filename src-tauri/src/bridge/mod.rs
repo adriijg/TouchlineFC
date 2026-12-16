@@ -228,6 +228,9 @@ pub struct LiveSquadPlayer {
     pub game_injury_type: Option<i64>,
     #[serde(default)]
     pub game_recovery_days: Option<i64>,
+    /// Edad si el bridge la expone; None en payloads antiguos.
+    #[serde(default)]
+    pub age: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

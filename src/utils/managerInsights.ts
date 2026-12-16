@@ -1,3 +1,4 @@
+import { normalizeMorale } from "../data/selectors.ts";
 import type {
   CareerDate,
   LiveFixture,
@@ -123,9 +124,7 @@ export function parseSpanishDate(value: string): number | null {
 }
 
 function moraleScore(player: LiveSquadPlayer): number | null {
-  const raw = player.morale?.morale;
-  if (typeof raw !== "number") return null;
-  return raw <= 5 ? raw * 20 : raw;
+  return normalizeMorale(player.morale?.morale);
 }
 
 export function buildSquadAlerts(args: {
@@ -237,16 +236,26 @@ export function estimatePlayerCondition(
   if (typeof recent !== "number") {
     return { score: 95, label: "Disponible", tone: "good", detail: "Sin parte médico activo." };
   }
-  if (recent >= 540) {
-    return { score: 68, label: "Muy cargado", tone: "warn", detail: `${recent}' en 14 días; valora rotación.` };
+  // Condición continua: óptimo ~180-270' en 14 días; por encima la carga
+  // resta de forma gradual (antes había un escalón ≥540' inalcanzable) y
+  // por debajo falta ritmo.
+  let score: number;
+  if (recent <= 270) {
+    score = 84 + (recent / 270) * 13; // 84 sin ritmo -> 97 en forma
+  } else {
+    score = 97 - Math.min(34, (recent - 270) * 0.11);
   }
-  if (recent >= 360) {
-    return { score: 82, label: "Cargado", tone: "ok", detail: `${recent}' en 14 días.` };
+  score = Math.round(Math.max(55, Math.min(99, score)));
+  if (recent >= 420) {
+    return { score, label: "Muy cargado", tone: "warn", detail: `${recent}' en 14 días; valora rotación.` };
+  }
+  if (recent >= 315) {
+    return { score, label: "Cargado", tone: "ok", detail: `${recent}' en 14 días.` };
   }
   if (recent >= 90) {
-    return { score: 95, label: "En forma", tone: "good", detail: `${recent}' en 14 días.` };
+    return { score, label: "En forma", tone: "good", detail: `${recent}' en 14 días.` };
   }
-  return { score: 88, label: "Sin ritmo", tone: "ok", detail: `${recent}' en 14 días; le falta continuidad.` };
+  return { score, label: "Sin ritmo", tone: "ok", detail: `${recent}' en 14 días; le falta continuidad.` };
 }
 
 export interface ClubObjective {

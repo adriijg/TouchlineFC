@@ -6,12 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-fn hash01(seed: u64, salt: u64) -> f64 {
-    let mut h = seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    h ^= h >> 33;
-    ((h % 100_000) as f64) / 100_000.0
-}
+use crate::engine::rng::Rng;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimPlayerInput {
@@ -21,6 +16,9 @@ pub struct SimPlayerInput {
     pub position: String,
     pub ovr: i64,
     pub age: i64,
+    /// OVR medio del equipo: la titularidad es relativa, no absoluta.
+    #[serde(default)]
+    pub team_ovr: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,37 +45,63 @@ pub fn simulate_other_league_stats(
     seed: u64,
 ) -> Vec<SimPlayerStats> {
     let md = matchdays.clamp(0, 46) as f64;
+    // OVR medio por equipo si no viene dado: media de sus jugadores.
+    let mut team_sum: std::collections::HashMap<&str, (i64, i64)> = std::collections::HashMap::new();
+    for p in players {
+        let e = team_sum.entry(p.team_name.as_str()).or_insert((0, 0));
+        e.0 += p.ovr;
+        e.1 += 1;
+    }
     players
         .iter()
         .map(|p| {
+            let mut rng = Rng::new(seed ^ (p.ea_player_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let ovr = p.ovr.clamp(40, 99) as f64;
-            let starter_p = ((ovr - 58.0) / 34.0).clamp(0.05, 0.97);
-            let apps = (md * starter_p * (0.85 + hash01(seed, p.ea_player_id as u64) * 0.3))
-                .round()
-                .clamp(0.0, md) as i64;
-            let mins_per_app = 45.0 + starter_p * 45.0;
-            let minutes = (apps as f64 * mins_per_app).round() as i64;
+            let team_ovr = p
+                .team_ovr
+                .map(|t| t as f64)
+                .unwrap_or_else(|| {
+                    team_sum
+                        .get(p.team_name.as_str())
+                        .map(|(sum, n)| *sum as f64 / (*n).max(1) as f64)
+                        .unwrap_or(ovr)
+                });
+            // Titularidad vs OVR medio del equipo (logística), no absoluta:
+            // un 78 en un equipo de 72 es titular; en uno de 86, suplente.
+            let starter_p = 1.0 / (1.0 + (-(ovr - team_ovr) / 3.5).exp());
+            // El portero rota mucho menos: si es el titular, juega casi todo.
+            let starter_p = if p.position == "POR" {
+                (starter_p + 0.30).clamp(0.05, 0.97)
+            } else {
+                starter_p.clamp(0.03, 0.97)
+            };
+            let apps = rng.poisson(md * starter_p).clamp(0, md as i64);
+            let mins_per_app = 38.0 + starter_p * 52.0;
+            let minutes = ((apps as f64) * mins_per_app * (0.92 + rng.next_f64() * 0.16)).round() as i64;
             let (goal_rate, assist_rate) = match p.position.as_str() {
-                "DC" | "SD" => (0.52, 0.20),
-                "ED" | "EI" => (0.30, 0.32),
-                "MCO" => (0.26, 0.34),
-                "MD" | "MI" => (0.16, 0.26),
-                "MC" => (0.13, 0.20),
-                "MCD" => (0.06, 0.10),
-                "LD" | "LI" | "CAD" | "CAI" => (0.05, 0.16),
-                "DFC" => (0.05, 0.04),
+                "DC" | "SD" => (0.62, 0.22),
+                "ED" | "EI" => (0.34, 0.36),
+                "MCO" => (0.30, 0.38),
+                "MD" | "MI" => (0.18, 0.28),
+                "MC" => (0.14, 0.22),
+                "MCD" => (0.07, 0.11),
+                "LD" | "LI" | "CAD" | "CAI" => (0.06, 0.18),
+                "DFC" => (0.06, 0.05),
                 _ => (0.0, 0.01),
             };
-            let quality = ((ovr - 62.0) / 30.0).clamp(0.25, 1.45);
-            let jitter = |salt: u64| 0.7 + hash01(seed, (p.ea_player_id as u64) ^ salt) * 0.6;
-            let goals = (apps as f64 * goal_rate * quality * jitter(11)).round() as i64;
-            let assists = (apps as f64 * assist_rate * quality * jitter(23)).round() as i64;
-            let xg = ((goals as f64) * 0.92 + apps as f64 * 0.06 * quality * 10.0 / 10.0)
-                .max(0.0);
-            let avg_rating = (6.15 + (ovr - 65.0) * 0.035 + (hash01(seed, (p.ea_player_id as u64) ^ 37) - 0.5) * 0.5)
+            // Calidad relativa al equipo + nivel absoluto suave.
+            let quality = (1.0 + (ovr - team_ovr) * 0.045 + (ovr - 75.0) * 0.012).clamp(0.3, 1.9);
+            let exposure = minutes as f64 / 90.0;
+            // xG como λ previo (expectativa), goles Poisson(λ): ya no circular.
+            let xg_lambda = exposure * goal_rate * quality;
+            let goals = rng.poisson(xg_lambda);
+            let assists = rng.poisson(exposure * assist_rate * quality);
+            let xg = xg_lambda * (0.9 + rng.next_f64() * 0.2);
+            let avg_rating = (6.35 + (ovr - team_ovr) * 0.05 + (ovr - 72.0) * 0.018
+                + rng.normal() * 0.22)
                 .clamp(5.8, 8.6);
-            let clean_sheets = if matches!(p.position.as_str(), "POR" | "DFC" | "LD" | "LI") {
-                (apps as f64 * 0.30 * quality * jitter(41)).round() as i64
+            let clean_sheets = if matches!(p.position.as_str(), "POR" | "DFC" | "LD" | "LI" | "CAD" | "CAI") {
+                rng.poisson(apps as f64 * 0.34 * quality.clamp(0.6, 1.4)).min(apps)
             } else {
                 0
             };
@@ -131,56 +155,88 @@ pub fn performance_ovr(input: &PerformanceOvrInput) -> PerformanceOvrResult {
     let ovr = input.ovr.clamp(40, 99);
     let pot = input.pot.clamp(ovr, 99);
     let minutes = input.minutes.max(0);
-    let mut delta: f64 = 0.0;
+    let rating_raw = if input.avg_rating > 10.0 {
+        input.avg_rating / 10.0
+    } else {
+        input.avg_rating
+    };
     let mut reasons: Vec<String> = Vec::new();
 
     if minutes < 450 {
-        if input.age >= 31 {
-            delta -= 1.0;
-            reasons.push("veterano sin minutos".to_string());
+        let delta = if input.age >= 31 { -1 } else { 0 };
+        reasons.push(if delta < 0 {
+            "veterano sin minutos".to_string()
         } else {
-            reasons.push("sin minutos suficientes para crecer".to_string());
-        }
-    } else {
-        let rating = if input.avg_rating > 10.0 {
-            input.avg_rating / 10.0
-        } else {
-            input.avg_rating
+            "sin minutos suficientes para crecer".to_string()
+        });
+        let suggested = (ovr + delta).clamp(40, 99);
+        return PerformanceOvrResult {
+            ea_player_id: input.ea_player_id,
+            name: input.name.clone(),
+            current_ovr: ovr,
+            suggested_ovr: suggested,
+            delta: suggested - ovr,
+            reason: reasons.join(" · "),
         };
-        if rating >= 7.4 {
-            delta += 2.0;
-            reasons.push(format!("nota alta ({rating:.2})"));
-        } else if rating >= 7.0 {
-            delta += 1.0;
-            reasons.push(format!("buena nota ({rating:.2})"));
-        } else if rating > 0.0 && rating < 6.4 {
-            delta -= 1.0;
-            reasons.push(format!("nota baja ({rating:.2})"));
-        }
-        let production = input.goals.max(0) + input.assists.max(0);
-        if !input.is_goalkeeper_or_defender && production >= 18 {
-            delta += 1.0;
-            reasons.push(format!("{production} participaciones de gol"));
-        }
-        if input.is_goalkeeper_or_defender && input.clean_sheets >= 12 {
-            delta += 1.0;
-            reasons.push(format!("{} porterías a cero", input.clean_sheets));
-        }
-        if input.age <= 21 && minutes >= 1800 {
-            delta += 1.0;
-            reasons.push("joven con muchos minutos".to_string());
-        }
-        if input.age >= 33 {
-            delta -= 1.0;
-            reasons.push("declive por edad".to_string());
-        } else if input.age >= 31 && rating < 7.0 {
-            delta -= 1.0;
-            reasons.push("veterano sin nota alta".to_string());
-        }
     }
 
-    let mut suggested = ovr + delta.round() as i64;
-    // Techo: no superar POT salvo rendimiento excepcional ya reflejado (+1)
+    // Continuo vs expectativa: nota esperada según OVR (un 88 debe rendir
+    // ~7.3; un 70, ~6.6). Sin escalones absolutos.
+    let expected_rating = 6.6 + (ovr as f64 - 70.0) * 0.04;
+    let rating_delta = if rating_raw > 0.0 {
+        (rating_raw - expected_rating) * 2.2
+    } else {
+        0.0
+    };
+    if rating_delta.abs() >= 0.4 {
+        reasons.push(format!(
+            "nota {rating_raw:.2} vs esperada {expected_rating:.2} para su OVR"
+        ));
+    }
+    // Producción por 90 vs expectativa por nivel.
+    let per90 = (input.goals.max(0) + input.assists.max(0)) as f64 / (minutes as f64 / 90.0);
+    let expected_per90 = if input.is_goalkeeper_or_defender {
+        0.08
+    } else {
+        0.25 + (ovr as f64 - 70.0) * 0.02
+    };
+    let production_delta = ((per90 - expected_per90) * 1.6).clamp(-1.2, 1.6);
+    if production_delta.abs() >= 0.4 && !input.is_goalkeeper_or_defender {
+        reasons.push(format!("{per90:.2} participaciones/90 vs {expected_per90:.2} esperadas"));
+    }
+    let cs_delta = if input.is_goalkeeper_or_defender {
+        let cs_rate = input.clean_sheets.max(0) as f64 / (minutes as f64 / 90.0);
+        ((cs_rate - 0.30) * 2.0).clamp(-0.8, 1.0)
+    } else {
+        0.0
+    };
+    if cs_delta.abs() >= 0.4 {
+        reasons.push(format!("{} porterías a cero", input.clean_sheets));
+    }
+    // Edad continua: jóvenes con minutos crecen, veteranos declinan.
+    let minutes_factor = (minutes as f64 / 2700.0).clamp(0.2, 1.0);
+    let age_delta = if input.age <= 21 {
+        1.1 * minutes_factor
+    } else if input.age <= 24 {
+        0.55 * minutes_factor
+    } else if input.age >= 34 {
+        -1.3
+    } else if input.age >= 32 {
+        -0.9
+    } else if input.age >= 30 {
+        -0.45
+    } else {
+        0.0
+    };
+    if age_delta.abs() >= 0.4 {
+        reasons.push(if age_delta > 0.0 {
+            "joven con minutos".to_string()
+        } else {
+            "declive por edad".to_string()
+        });
+    }
+    let delta_f = (rating_delta + production_delta + cs_delta + age_delta).clamp(-3.0, 4.0);
+    let mut suggested = ovr + delta_f.round() as i64;
     if suggested > pot + 1 {
         suggested = pot + 1;
     }
@@ -206,8 +262,8 @@ mod tests {
     #[test]
     fn sim_is_deterministic_and_coherent() {
         let players = vec![
-            SimPlayerInput { ea_player_id: 1, name: "DC".into(), team_name: "A".into(), position: "DC".into(), ovr: 88, age: 26 },
-            SimPlayerInput { ea_player_id: 2, name: "POR".into(), team_name: "A".into(), position: "POR".into(), ovr: 80, age: 30 },
+            SimPlayerInput { ea_player_id: 1, name: "DC".into(), team_name: "A".into(), position: "DC".into(), ovr: 88, age: 26, team_ovr: Some(82) },
+            SimPlayerInput { ea_player_id: 2, name: "POR".into(), team_name: "A".into(), position: "POR".into(), ovr: 80, age: 30, team_ovr: Some(82) },
         ];
         let a = simulate_other_league_stats(&players, 30, 42);
         let b = simulate_other_league_stats(&players, 30, 42);
@@ -215,6 +271,21 @@ mod tests {
         assert!(a[0].apps > 20 && a[0].goals > 5);
         assert_eq!(a[1].goals, 0);
         assert!(a[1].clean_sheets > 0);
+    }
+
+    #[test]
+    fn elite_striker_scores_like_elite() {
+        // DC 88 titular en equipo 82, 38 jornadas: media de goles 20-30.
+        let players = vec![SimPlayerInput {
+            ea_player_id: 9, name: "DC".into(), team_name: "A".into(),
+            position: "DC".into(), ovr: 88, age: 26, team_ovr: Some(82),
+        }];
+        let mut total = 0;
+        for seed in 0..200_u64 {
+            total += simulate_other_league_stats(&players, 38, seed * 104729)[0].goals;
+        }
+        let mean = total as f64 / 200.0;
+        assert!((17.0..=32.0).contains(&mean), "goles DC élite media {mean}");
     }
 
     #[test]

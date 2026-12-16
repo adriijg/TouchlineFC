@@ -461,6 +461,7 @@ export interface LiveSquadPlayer {
   clean_sheets?: number;
   xg?: number | null;
   squad_role?: number | null;
+  age?: number | null;
   morale?: LivePlayerMorale | null;
   comp_stats?: LiveCompStat[];
 }
@@ -648,6 +649,45 @@ export interface TalkResult {
   message: string;
   morale_delta: number;
   reply: string;
+  outcome: "positive" | "neutral" | "negative" | "blocked";
+  context_note: string;
+  promise_target_minutes: number | null;
+}
+
+export interface TalkDeltaRow {
+  ea_player_id: number;
+  morale_delta: number;
+  days_ago: number;
+  talk_type: string;
+  in_game_date: string;
+}
+
+export type NewsCategory =
+  | "resultado"
+  | "fichaje"
+  | "lesion"
+  | "sancion"
+  | "hito"
+  | "club"
+  | "competicion";
+
+export interface NewsItem {
+  id: number;
+  dedupe_key: string;
+  season_label: string;
+  in_game_date: string;
+  date_int: number;
+  category: NewsCategory | string;
+  importance: number;
+  source_type: string;
+  source_id: number | null;
+  headline: string;
+  body: string;
+  payload_json: string;
+  ea_player_id: number | null;
+  ea_team_id: number | null;
+  is_read: boolean;
+  created_at: string;
 }
 
 export interface SeasonArchiveRow {
