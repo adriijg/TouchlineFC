@@ -8,6 +8,7 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 - **Objetivos y confianza del Club (`src/App.tsx`, `src/App.css`, `src/utils/managerInsights.ts`):** barras de confianza de Directiva, Afición y Vestuario y objetivos calculados desde clasificación, economía, promesas y moral sincronizadas. Son una capa de Touchline FC y no sustituyen a los objetivos internos de EA FC 25.
 - **Forma y Moral en Plantilla (`src/App.tsx`, `src/App.css`):** columnas ordenables separadas; la forma se estima con el parte médico activo y la carga de minutos de los últimos 14 días.
 - **Pizarra táctica e idea de juego (`src/components/TacticalPitch.tsx`, `src/App.tsx`, `src/App.css`):** campo visual con el XI y banquillo según el orden actual, caras 3D cuando existen, acceso directo a la ficha y controles persistentes por club de mentalidad, presión, línea defensiva, estilo de pase y ritmo. Aplicar automáticamente esa idea a los sliders de EA FC 25 queda pendiente de validar en el juego.
+- **Mercado centrado en la temporada actual y récords de Carrera (`src/App.tsx`, `src/App.css`):** la actividad de fichajes abre por defecto en la temporada en curso, manteniendo el histórico completo en el selector; Carrera añade balance V/E/D, goles, mayor victoria registrada, líderes actuales de partidos/goles/asistencias y trofeos sincronizados.
 - **Tests de lógica de mánager (`src/utils/managerInsights.test.ts`, `package.json`):** `npm test` cubre agenda, ventanas de mercado, alertas, forma estimada y objetivos.
 
 ## [0.5.0] - 2026-12-16

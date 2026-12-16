@@ -74,7 +74,7 @@ Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil 
 ### 🤝 Módulo E — Fichajes (Mercado de la Temporada Actual) *(P1 · Reenfoque de `HUB de Fichajes`)*
 - [x] **Buscador global de jugadores:** base de datos completa filtrable por posición, estadísticas/atributos, OVR, POT, edad, nacionalidad, valor y fin de contrato.
 - [x] **Negociación y ventanas de mercado:** poder negociar en cualquier momento, cerrando **preacuerdos** fuera de ventana que se ejecutan automáticamente al abrir enero o verano.
-- [~] **Actividad de mercado de la temporada actual (sin histórico multi-temporada):**
+- [x] **Actividad de mercado de la temporada actual (sin histórico multi-temporada):**
   - En esta sección solo deben mostrarse **los fichajes/ventas/cesiones realizados o acordados durante la temporada en curso** (tanto de tu club como entre clubes de la IA).
   - **Separación de históricos:** eliminar/sacar de aquí el historial de temporadas pasadas; el histórico de por qué clubes ha pasado un jugador y cuánto costó cada traspaso se consultará exclusivamente en la **Ficha del Jugador** (y el resumen económico por años en **Carrera**).
 
@@ -102,8 +102,8 @@ Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil 
 
 ### 📈 Módulo H — Carrera (Trayectoria del Mánager) *(P2 · Nuevo apartado)*
 Sección dedicada al legado completo de tu partida:
-- [ ] **Resumen histórico de todas tus temporadas:** tabla cronológica con temporada, club entrenado, posición en liga, papel en copas/Europa, balance de goles, balance de fichajes y trofeos conquistados.
-- [ ] **Récords de la carrera:** fichaje más caro, mayor venta, jugador con más partidos/goles bajo tu mando, rachas y mejores campañas.
+- [~] **Resumen histórico de todas tus temporadas:** tabla cronológica con temporada, club entrenado, posición en liga, papel en copas/Europa, balance de goles, balance de fichajes y trofeos conquistados.
+- [~] **Récords de la carrera:** fichaje más caro, mayor venta, jugador con más partidos/goles bajo tu mando, rachas y mejores campañas.
 
 ---
 

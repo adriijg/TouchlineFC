@@ -3145,3 +3145,10 @@ tr.drag-over-row {
 .fm-bench-list button { display: flex; justify-content: space-between; width: 100%; padding: 8px 10px; border: 1px solid rgba(148,163,184,0.2); border-radius: 8px; background: rgba(30,41,59,0.72); color: inherit; text-align: left; }
 @media (max-width: 1050px) { .fm-tactics-layout { grid-template-columns: 1fr; } .fm-pitch { min-height: 560px; } }
 @media (max-width: 620px) { .fm-pitch { min-height: 500px; } .fm-pitch-player { width: 76px; } .fm-pitch-avatar { width: 42px; height: 42px; } .fm-pitch-name { max-width: 76px; font-size: 0.64rem; } }
+.fm-records-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.fm-records-grid > div { display: flex; flex-direction: column; gap: 5px; padding: 14px; border: 1px solid rgba(148,163,184,0.2); border-radius: 12px; background: rgba(15,23,42,0.58); }
+.fm-records-grid span { color: #94a3b8; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
+.fm-records-grid strong { font-size: 1.05rem; }
+.fm-records-grid small { color: #cbd5e1; line-height: 1.35; }
+@media (max-width: 1000px) { .fm-records-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 620px) { .fm-records-grid { grid-template-columns: 1fr; } }

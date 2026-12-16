@@ -596,7 +596,7 @@ export function App() {
   }
   const [transferHistory, setTransferHistory] = useState<ClubTransferHistoryRow[]>([]);
   const [marketViewMode, setMarketViewMode] = useState<"market" | "history">("market");
-  const [transferHistorySeason, setTransferHistorySeason] = useState<string>("");
+  const [transferHistorySeason, setTransferHistorySeason] = useState<string>("__current__");
   const [transferHistoryScope, setTransferHistoryScope] = useState<"all" | "club">("all");
   const [marketRefreshTick, setMarketRefreshTick] = useState<number>(0);
 
@@ -4440,6 +4440,21 @@ export function App() {
             .filter((o) => o.transfer_type === "signing" && o.fee > 0)
             .sort((a, b) => b.fee - a.fee)
             .slice(0, 5);
+          const squadForRecords = liveState?.squad ?? [];
+          const mostApps = [...squadForRecords].sort((a, b) => (b.apps ?? 0) - (a.apps ?? 0))[0];
+          const mostGoals = [...squadForRecords].sort((a, b) => (b.goals ?? 0) - (a.goals ?? 0))[0];
+          const mostAssists = [...squadForRecords].sort((a, b) => (b.assists ?? 0) - (a.assists ?? 0))[0];
+          const scoredMatches = playedMatches.filter(
+            (match) => match.user_goals != null && match.opp_goals != null
+          );
+          const biggestWin = [...scoredMatches].sort(
+            (a, b) => (b.user_goals! - b.opp_goals!) - (a.user_goals! - a.opp_goals!)
+          )[0];
+          const wins = scoredMatches.filter((match) => match.user_goals! > match.opp_goals!).length;
+          const draws = scoredMatches.filter((match) => match.user_goals === match.opp_goals).length;
+          const losses = scoredMatches.filter((match) => match.user_goals! < match.opp_goals!).length;
+          const goalsFor = scoredMatches.reduce((acc, match) => acc + (match.user_goals ?? 0), 0);
+          const goalsAgainst = scoredMatches.reduce((acc, match) => acc + (match.opp_goals ?? 0), 0);
           const topSales = [...clubOps]
             .filter((o) => o.transfer_type === "sale" && o.fee > 0)
             .sort((a, b) => b.fee - a.fee)
@@ -4567,6 +4582,18 @@ export function App() {
                       ))}
                     </ul>
                   )}
+                </div>
+              </div>
+
+              <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>Récords y balance deportivo</h3>
+                <div className="fm-records-grid">
+                  <div><span>Balance registrado</span><strong>{wins}V · {draws}E · {losses}D</strong><small>{goalsFor} GF · {goalsAgainst} GC en {scoredMatches.length} partidos con acta</small></div>
+                  <div><span>Mayor victoria registrada</span><strong>{biggestWin ? `${biggestWin.user_goals}-${biggestWin.opp_goals}` : "—"}</strong><small>{biggestWin ? `${biggestWin.home_team_name} vs ${biggestWin.away_team_name} · ${biggestWin.match_date}` : "Aún sin partidos archivados"}</small></div>
+                  <div><span>Más partidos (plantilla actual)</span><strong>{mostApps?.name ?? "—"}</strong><small>{mostApps ? `${mostApps.apps ?? 0} PJ esta temporada` : "Sincroniza la plantilla"}</small></div>
+                  <div><span>Máximo goleador actual</span><strong>{mostGoals?.name ?? "—"}</strong><small>{mostGoals ? `${mostGoals.goals ?? 0} goles esta temporada` : "Sincroniza la plantilla"}</small></div>
+                  <div><span>Máximo asistente actual</span><strong>{mostAssists?.name ?? "—"}</strong><small>{mostAssists ? `${mostAssists.assists ?? 0} asistencias esta temporada` : "Sincroniza la plantilla"}</small></div>
+                  <div><span>Trofeos sincronizados</span><strong>{liveState?.comp_progress?.filter((comp) => comp.won_trophy).length ?? 0}</strong><small>{liveState?.comp_progress?.filter((comp) => comp.won_trophy).map((comp) => comp.comp_name).join(" · ") || "Sin trofeos registrados en la sincronización actual"}</small></div>
                 </div>
               </div>
             </section>
@@ -5620,8 +5647,11 @@ export function App() {
 
         {activeTab === "market" && marketViewMode === "history" && (() => {
           const seasons = Array.from(new Set(transferHistory.map((t) => t.season_label)));
+          const currentSeasonLabel = getCurrentSeasonLabel();
+          const selectedSeason =
+            transferHistorySeason === "__current__" ? currentSeasonLabel : transferHistorySeason;
           const bySeason = transferHistory.filter(
-            (t) => !transferHistorySeason || t.season_label === transferHistorySeason
+            (t) => !selectedSeason || t.season_label === selectedSeason
           );
           const parseDateSortKey = (dStr: string) => {
             const parts = (dStr || "").trim().split("/");
@@ -5682,9 +5712,9 @@ export function App() {
             <section className="panel-scroll form-stack">
               <header className="section-head squad-toolbar">
                 <div>
-                  <h2>HUB de Fichajes · Historial</h2>
+                  <h2>Fichajes · {transferHistorySeason === "__current__" ? `Actividad ${currentSeasonLabel}` : "Historial"}</h2>
                   <small className="muted">
-                    Lectura directa de memoria del Modo Carrera (tu club y mercado IA) junto con tus operaciones en Touchline FC.
+                    Por defecto se muestra solo la temporada actual. El histórico completo sigue disponible en el selector; el recorrido de cada jugador está en su ficha.
                   </small>
                 </div>
                 <div className="squad-toolbar-group">
@@ -5720,6 +5750,7 @@ export function App() {
                     value={transferHistorySeason}
                     onChange={(e) => setTransferHistorySeason(e.target.value)}
                   >
+                    <option value="__current__">Temporada actual ({currentSeasonLabel})</option>
                     <option value="">Todas las temporadas</option>
                     {seasons.map((s) => (
                       <option key={s} value={s}>
