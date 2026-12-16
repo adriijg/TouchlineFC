@@ -38,7 +38,25 @@ const news=[
  {id:1,dedupe_key:"competicion:lider:13:240:20251216",season_label:"2025/26",in_game_date:"16/12/2025",date_int:20251216,category:"competicion",importance:1,source_type:"leader",source_id:null,headline:"Real Ejemplo lidera Premier League",body:"Real Ejemplo encabeza Premier League con 36 puntos.",payload_json:JSON.stringify({nav:"leagues"}),ea_player_id:null,ea_team_id:240,is_read:false,created_at:""},
 ];
 const talkDeltas=[{ea_player_id:1009,morale_delta:6,days_ago:10,talk_type:"praise",in_game_date:"6/12/2025"}];
-const mock={liveState,inbox,played,standings,fixtures,news,talkDeltas,
+const pressDeltas=[{board_delta:2,fans_delta:3,squad_delta:1,days_ago:6,in_game_date:"10/12/2025",kind:"post"}];
+const scouts=[
+ {id:1,name:"Ojeador jefe",focus_type:"prospects",focus_value:"",judging_ability:16,judging_potential:17,status:"active",created_date:"1/8/2025",last_report_date:"16/12/2025",reports_count:3},
+ {id:2,name:"Ojeador 2",focus_type:"free_agents",focus_value:"",judging_ability:12,judging_potential:11,status:"active",created_date:"1/8/2025",last_report_date:"",reports_count:0},
+ {id:3,name:"Ojeador 3",focus_type:"league",focus_value:"Premier League",judging_ability:14,judging_potential:13,status:"active",created_date:"1/8/2025",last_report_date:"",reports_count:0},
+];
+const scoutReports=[
+ {id:1,scout_id:1,scout_name:"Ojeador jefe",ea_player_id:2001,player_name:"Promesa Ejemplo",team_name:"Rival FC",league_name:"Premier League",position:"DC",age:19,ovr:74,pot:88,observed_ovr:73,observed_pot:87,grade:"A",score:86,recommendation:"Objetivo prioritario",summary:"Promesa Ejemplo (19 años, DC) rinde ya cerca de tu plantilla y su techo observado es alto; contrato hasta 2026.",strengths:"Definición 82 · Ritmo 88 · Regate 84",concerns:"Físico aún por hacer",est_value:18000000,est_wage:12000,contract_until:2026,in_game_date:"16/12/2025",season_label:"2025/26",status:"shortlisted"},
+ {id:2,scout_id:1,scout_name:"Ojeador jefe",ea_player_id:2002,player_name:"Interior Joven",team_name:"Otro FC",league_name:"Premier League",position:"MC",age:21,ovr:76,pot:84,observed_ovr:77,observed_pot:83,grade:"B",score:72,recommendation:"Fichar si encaja el precio",summary:"Interior Joven (21 años, MC) encaja por edad y margen de mejora.",strengths:"Pase corto 84 · Visión 82",concerns:"Precio alto para su nivel actual",est_value:26000000,est_wage:22000,contract_until:2028,in_game_date:"16/12/2025",season_label:"2025/26",status:"new"},
+ {id:3,scout_id:1,scout_name:"Ojeador jefe",ea_player_id:2003,player_name:"Central Veterano",team_name:"Tercero FC",league_name:"Premier League",position:"DFC",age:31,ovr:79,pot:79,observed_ovr:79,observed_pot:79,grade:"C",score:54,recommendation:"Seguir observando",summary:"Central Veterano (31 años, DFC) aporta nivel inmediato sin margen de mejora.",strengths:"Defensa 84 · Fuerza 86",concerns:"Edad y salario altos",est_value:9000000,est_wage:45000,contract_until:2027,in_game_date:"16/12/2025",season_label:"2025/26",status:"new"},
+];
+const academyAttrs=JSON.stringify({crossing:55,finishing:62,headingaccuracy:58,shortpassing:66,volleys:52,defensiveawareness:48,standingtackle:45,slidingtackle:42,dribbling:70,curve:60,freekickaccuracy:55,longpassing:63,ballcontrol:71,shotpower:64,jumping:60,stamina:68,strength:57,longshots:58,acceleration:82,sprintspeed:84,agility:80,reactions:66,balance:76,aggression:52,composure:62,interceptions:44,positioning:65,vision:68,penalties:55,gkdiving:10,gkhandling:10,gkkicking:12,gkpositioning:10,gkreflexes:11});
+const academy=[
+ {id:1,first_name:"Iker",last_name:"Ejemplo",full_name:"Iker Ejemplo",birth_date:"2009-03-14",age:16,position:"EI",position_id:27,nationality:"España",height:172,weight:64,preferred_foot:2,skill_moves:4,weak_foot:3,ovr:61,pot:87,attributes_json:academyAttrs,trait_label:"Extremo eléctrico",status:"academy",intake_season:"2025/26",joined_date:"1/8/2025",last_evaluated_date:"1/12/2025",ea_player_id:null,promoted_date:"",coach_grade:"A",coach_recommendation:"Promocionar cuando haya hueco",progress_note:"Sube 2 puntos: destaca en los entrenamientos."},
+ {id:2,first_name:"Marco",last_name:"Cantera",full_name:"Marco Cantera",birth_date:"2008-09-02",age:17,position:"MC",position_id:14,nationality:"España",height:178,weight:70,preferred_foot:1,skill_moves:3,weak_foot:4,ovr:64,pot:83,attributes_json:academyAttrs,trait_label:"Organizador",status:"academy",intake_season:"2025/26",joined_date:"1/8/2025",last_evaluated_date:"1/12/2025",ea_player_id:null,promoted_date:"",coach_grade:"B",coach_recommendation:"Seguir en academia",progress_note:"Progresión constante."},
+ {id:3,first_name:"Leo",last_name:"Juvenil",full_name:"Leo Juvenil",birth_date:"2010-01-20",age:15,position:"DC",position_id:25,nationality:"Argentina",height:175,weight:68,preferred_foot:1,skill_moves:3,weak_foot:3,ovr:55,pot:85,attributes_json:academyAttrs,trait_label:"Delantero móvil",status:"academy",intake_season:"2025/26",joined_date:"1/8/2025",last_evaluated_date:"1/12/2025",ea_player_id:null,promoted_date:"",coach_grade:"B",coach_recommendation:"Seguir en academia",progress_note:"Aún verde físicamente."},
+ {id:4,first_name:"Hugo",last_name:"Promesa",full_name:"Hugo Promesa",birth_date:"2007-11-05",age:18,position:"DFC",position_id:5,nationality:"Francia",height:188,weight:82,preferred_foot:1,skill_moves:2,weak_foot:3,ovr:68,pot:84,attributes_json:academyAttrs,trait_label:"Central dominante",status:"promoted",intake_season:"2024/25",joined_date:"1/8/2024",last_evaluated_date:"1/12/2025",ea_player_id:3001,promoted_date:"2/12/2025",coach_grade:"A",coach_recommendation:"Ya en el primer equipo",progress_note:"Promocionado reutilizando un agente libre del juego."},
+];
+const mock={liveState,inbox,played,standings,fixtures,news,talkDeltas,pressDeltas,scouts,scoutReports,academy,
  overview:{career_name:"Carrera de ejemplo",season_label:"2025/26",leagues_count:2,teams_count:4,players_count:18},
  archive:[{season_label:"2024/25",user_team_name:"Real Ejemplo",league_name:"Premier League",league_pos:3,played:38,won:22,drawn:9,lost:7,gf:68,ga:38,pts:75,trophies:"FA Cup"}],
  transfers:[{id:1,season_label:"2025/26",in_game_date:"1/8/2025",ea_player_id:1009,player_name:"Delantero",from_team_id:241,from_team_name:"Otro FC",to_team_id:240,to_team_name:"Real Ejemplo",fee:30000000,wage:60000,transfer_type:"signing",notes:""}],
@@ -51,6 +69,13 @@ const page=await browser.newPage({viewport:{width:1280,height:900}});
 await page.addInitScript((m)=>{
   let cbId=0;
   let conv=null;
+  let press=null;
+  const pressTurns=[
+    [{id:"respeto_rival",tone:"Respeto",label:"El Rival FC es un equipo muy serio; tendremos que estar a nuestro mejor nivel.",hint:"Prudencia"},{id:"confianza",tone:"Confianza",label:"Jugamos en casa y vamos a por los tres puntos desde el primer minuto.",hint:"Ambición"},{id:"presion",tone:"Presión",label:"Si no ganamos, será un fracaso. Así de claro.",hint:"Arriesgado"}],
+    [{id:"proteger",tone:"Proteger al vestuario",label:"Tengo plena confianza en mi plantilla; no necesito fichajes para competir.",hint:"Respaldo público"},{id:"mercado",tone:"Pedir refuerzos",label:"Si surge una oportunidad de mercado, el club la valorará.",hint:"Presión a la directiva"},{id:"desviar",tone:"Desviar",label:"Hoy solo hablo del partido de mañana.",hint:"Cortar el tema"}],
+    [{id:"aficion",tone:"Elogiar a la afición",label:"Con nuestra gente empujando, este equipo es otro. Mañana les necesitamos.",hint:"Guiño a la grada"},{id:"breve",tone:"Breve",label:"Eso es todo, gracias.",hint:"Frío"},{id:"titular",tone:"Titular",label:"Apuntad esto: mañana se verá al mejor Real Ejemplo de la temporada.",hint:"Portada o ridículo"}],
+  ];
+  const pressView=()=>({session_id:7,kind:"pre",title:"Rueda de prensa previa · Rival FC (Premier League)",turn:press.turn,total_turns:3,mood:press.turn===0?"expectante":"receptiva",transcript:press.transcript,options:press.resolution?[]:pressTurns[press.turn],blocked_reason:null,resolution:press.resolution,dedupe_key:"press:pre:2025/26:20251220:rival fc"});
   const convScripts={
     motivate:{
       opening:"¿Qué necesitas, míster? Estoy enchufado: 180' en los últimos 14 días y nota media reciente de 7,20.",
@@ -103,6 +128,10 @@ await page.addInitScript((m)=>{
         get_player_by_ea_id:null,
         list_news:m.news,generate_news_backfill:m.news,mark_news_read:null,
         list_talk_deltas:m.talkDeltas,
+        list_press_deltas:m.pressDeltas,
+        list_scouts:m.scouts,list_scout_reports:m.scoutReports,
+        run_scout_assignment:m.scoutReports,
+        list_academy_players:m.academy,list_academy_events:[],
         convince_player_to_stay:{stays:true,outcome:"stays",morale_delta:10,reply:"Me quedo, míster. Con la renovación firmada no necesito irme a ningún sitio.",context_note:"Renueva y se queda (+20% salarial, 4 años); pesaron tus 180' en los últimos 14 días.",stay_score:88,new_clause:120000000,message:"Delantero renueva y se queda pese a la cláusula pagada"},
         talk_to_player:{message:"Charla motivadora con Delantero",morale_delta:4,reply:"Gracias, míster. Con la nota que llevo y los minutos que estoy teniendo, quiero seguir empujando.",outcome:"positive",context_note:"Nota media reciente 7.40 y 180 minutos en 14 días.",promise_target_minutes:null},
         send_bridge_command:{id:"cmd-mock",action:args.action||"",created_at:1},
@@ -120,6 +149,18 @@ await page.addInitScript((m)=>{
         if(conv.turn>=3){conv.resolution=script.resolution;conv.transcript.push({speaker:"player",text:script.reactions[1]+" "+script.resolution.reply});}
         else conv.transcript.push({speaker:"player",text:script.reactions[conv.turn-1]});
         return convView();
+      }
+      if(cmd==="start_press_conference"){
+        press={turn:0,transcript:[{speaker:"press",text:"Míster, mañana reciben al Rival FC, segundos en Premier League. Ustedes llegan líderes con racha V y una baja en enfermería. ¿Cómo afronta el partido?"}],resolution:null};
+        return pressView();
+      }
+      if(cmd==="reply_press_conference"){
+        const chosen=pressTurns[press.turn].find(o=>o.id===args.optionId);
+        press.transcript.push({speaker:"manager",text:chosen?chosen.label:args.optionId});
+        press.turn+=1;
+        if(press.turn>=3){press.resolution={outcome:"positive",board_delta:2,fans_delta:4,squad_delta:3,headline:"El mánager del Real Ejemplo calienta la previa: «Con nuestra gente, este equipo es otro»",context_note:"Respeto al rival y respaldo a la plantilla: la directiva aprueba la prudencia y el vestuario se siente protegido."};press.transcript.push({speaker:"press",text:"Gracias, míster. Buena rueda de prensa."});}
+        else press.transcript.push({speaker:"press",text:press.turn===1?"Se habla mucho del mercado de enero. ¿Necesita refuerzos su plantilla?":"Por último, ¿qué mensaje manda a la afición para mañana?"});
+        return pressView();
       }
       if(cmd.startsWith("plugin:event|")) return 1;
       if(cmd in map) return map[cmd];
@@ -172,4 +213,28 @@ for(let i=0;i<2;i++){
 }
 await page.screenshot({path:`${outDir}11-clausula-resolucion.png`});
 console.log("11-clausula-resolucion");
+// Sexta pasada: rueda de prensa, ojeo y academia
+const closeConv=page.getByRole("button",{name:"Cerrar",exact:true}).first();
+if(await closeConv.count()){await closeConv.click();await page.waitForTimeout(500);}
+await page.mouse.click(20,20);await page.waitForTimeout(500);
+const hubBtn=page.locator('button[title="Inicio · HUB del Mánager"]').first();
+if(await hubBtn.count()){await hubBtn.click();await page.waitForTimeout(700);}
+await page.evaluate(()=>window.scrollTo(0,document.body.scrollHeight));await page.waitForTimeout(400);
+const pressBtn=page.getByRole("button",{name:"Previa del próximo partido"}).first();
+if(await pressBtn.count()){await pressBtn.click();await page.waitForTimeout(900);}
+const pressOption=page.locator("button.chat-option").first();
+if(await pressOption.count()){await pressOption.click();await page.waitForTimeout(700);}
+await page.screenshot({path:`${outDir}12-rueda-prensa.png`});
+console.log("12-rueda-prensa");
+const closePress=page.getByRole("button",{name:/Salir|Cerrar/}).first();
+if(await closePress.count()){await closePress.click();await page.waitForTimeout(500);}
+const scoutBtn=page.locator('button[title="Ojeadores e informes"]').first();
+if(await scoutBtn.count()){await scoutBtn.click();await page.waitForTimeout(900);}
+await page.evaluate(()=>{const el=document.querySelector(".panel-scroll");if(el)el.scrollTop=1100;window.scrollTo(0,1100);});await page.waitForTimeout(400);
+await page.screenshot({path:`${outDir}13-ojeo-informes.png`});
+console.log("13-ojeo-informes");
+const academyBtn=page.locator('button[title="Cantera y promoción al primer equipo"]').first();
+if(await academyBtn.count()){await academyBtn.click();await page.waitForTimeout(900);}
+await page.screenshot({path:`${outDir}14-academia.png`});
+console.log("14-academia");
 await browser.close();

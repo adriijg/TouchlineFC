@@ -6,3 +6,6 @@ pub mod simulation;
 pub mod talks;
 pub mod transfers;
 pub mod valuation;
+pub mod academy;
+pub mod press;
+pub mod scouting;

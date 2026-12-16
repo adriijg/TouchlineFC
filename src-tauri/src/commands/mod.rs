@@ -7919,6 +7919,1252 @@ pub fn preview_performance_ovr(
         .collect()
 }
 
+
+// ---------------------------------------------------------------------------
+// Sexta pasada: rueda de prensa, ojeo con informes y academia.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PressView {
+    pub session_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub turn: i64,
+    pub total_turns: i64,
+    pub mood: String,
+    pub transcript: Vec<crate::engine::talks::ConversationLine>,
+    pub options: Vec<crate::engine::talks::ConversationOption>,
+    pub blocked_reason: Option<String>,
+    pub resolution: Option<crate::engine::press::PressResolution>,
+    pub dedupe_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PressDeltaRow {
+    pub board_delta: i64,
+    pub fans_delta: i64,
+    pub squad_delta: i64,
+    pub days_ago: i64,
+    pub in_game_date: String,
+    pub kind: String,
+}
+
+fn press_title(ctx: &crate::engine::press::PressContext) -> String {
+    if ctx.kind == "post" {
+        match (ctx.user_goals, ctx.opp_goals) {
+            (Some(u), Some(o)) => format!(
+                "Rueda de prensa post-partido: {} {u}-{o} {} ({})",
+                ctx.user_team_name, ctx.opponent_name, ctx.comp_name
+            ),
+            _ => format!("Rueda de prensa post-partido ante {}", ctx.opponent_name),
+        }
+    } else {
+        format!(
+            "Rueda de prensa previa: {} vs {} ({})",
+            ctx.user_team_name, ctx.opponent_name, ctx.comp_name
+        )
+    }
+}
+
+fn press_view(
+    session_id: i64,
+    dedupe_key: &str,
+    state: &crate::engine::press::PressState,
+) -> PressView {
+    PressView {
+        session_id,
+        kind: state.ctx.kind.clone(),
+        title: press_title(&state.ctx),
+        turn: state.turn,
+        total_turns: crate::engine::press::PRESS_TURNS,
+        mood: crate::engine::press::press_mood(state).to_string(),
+        transcript: state.transcript.clone(),
+        options: crate::engine::press::press_options(state),
+        blocked_reason: None,
+        resolution: state.resolution.clone(),
+        dedupe_key: dedupe_key.to_string(),
+    }
+}
+
+/// Inicia (o reanuda) la rueda de prensa de un partido. Una por partido y
+/// tipo (`dedupe_key` único): repetir no genera otra ni permite reroll.
+#[tauri::command]
+pub fn start_press_conference(
+    state: State<'_, AppState>,
+    input: crate::engine::press::PressContext,
+) -> Result<PressView, AppError> {
+    if !matches!(input.kind.as_str(), "pre" | "post") {
+        return Err(AppError::Message(format!(
+            "Tipo de rueda de prensa no válido: {}",
+            input.kind
+        )));
+    }
+    validate_season_label(&input.season_label)?;
+    if input.opponent_name.trim().is_empty() || input.match_date_int <= 0 {
+        return Err(AppError::Message(
+            "Faltan el rival o la fecha del partido para la rueda de prensa".to_string(),
+        ));
+    }
+    if input.kind == "post" && (input.user_goals.is_none() || input.opp_goals.is_none()) {
+        return Err(AppError::Message(
+            "La rueda post-partido necesita el resultado registrado".to_string(),
+        ));
+    }
+    let dedupe_key = format!(
+        "press:{}:{}:{}:{}",
+        input.kind,
+        input.season_label,
+        input.match_date_int,
+        input.opponent_name.trim().to_lowercase()
+    );
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    if let Ok((id, transcript_json)) = conn.query_row(
+        "SELECT id, transcript_json FROM press_conferences WHERE dedupe_key = ?1",
+        [&dedupe_key],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ) {
+        let prev: crate::engine::press::PressState = serde_json::from_str(&transcript_json)
+            .map_err(|_| AppError::Message("Rueda de prensa corrupta".to_string()))?;
+        return Ok(press_view(id, &dedupe_key, &prev));
+    }
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        &dedupe_key,
+        crate::engine::rng::hash_str(&input.opponent_name),
+    );
+    let press = crate::engine::press::new_press(input.clone(), seed);
+    conn.execute(
+        "INSERT INTO press_conferences (
+            dedupe_key, kind, season_label, in_game_date, match_date_int,
+            comp_name, opponent_name, is_home, user_goals, opp_goals,
+            outcome, transcript_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'in_progress', ?11)",
+        rusqlite::params![
+            dedupe_key,
+            input.kind,
+            input.season_label,
+            input.in_game_date,
+            input.match_date_int,
+            input.comp_name,
+            input.opponent_name,
+            if input.is_home { 1 } else { 0 },
+            input.user_goals,
+            input.opp_goals,
+            serde_json::to_string(&press).unwrap_or_default(),
+        ],
+    )?;
+    let session_id = conn.last_insert_rowid();
+    Ok(press_view(session_id, &dedupe_key, &press))
+}
+
+/// Responde a la pregunta actual. Al resolver aplica consecuencias una sola
+/// vez: deltas Directiva/Afición/Vestuario (consumidos con decaimiento en
+/// Club), mensaje en Buzón y noticia de club.
+#[tauri::command]
+pub fn reply_press_conference(
+    state: State<'_, AppState>,
+    session_id: i64,
+    option_id: String,
+    season_label: String,
+    user_team_name: String,
+) -> Result<PressView, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (dedupe_key, outcome, transcript_json): (String, String, String) = conn
+        .query_row(
+            "SELECT dedupe_key, outcome, transcript_json FROM press_conferences WHERE id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| AppError::Message("Rueda de prensa no encontrada".to_string()))?;
+    let press: crate::engine::press::PressState = serde_json::from_str(&transcript_json)
+        .map_err(|_| AppError::Message("Rueda de prensa corrupta".to_string()))?;
+    if outcome != "in_progress" || press.resolution.is_some() {
+        return Ok(press_view(session_id, &dedupe_key, &press));
+    }
+    let press = crate::engine::press::press_reply(press, &option_id).map_err(AppError::Message)?;
+    let transcript_json = serde_json::to_string(&press).unwrap_or_default();
+    let Some(resolution) = press.resolution.clone() else {
+        conn.execute(
+            "UPDATE press_conferences SET transcript_json = ?1 WHERE id = ?2",
+            rusqlite::params![transcript_json, session_id],
+        )?;
+        return Ok(press_view(session_id, &dedupe_key, &press));
+    };
+    conn.execute(
+        "UPDATE press_conferences
+         SET outcome = ?1, board_delta = ?2, fans_delta = ?3, squad_delta = ?4,
+             headline = ?5, transcript_json = ?6
+         WHERE id = ?7 AND outcome = 'in_progress'",
+        rusqlite::params![
+            resolution.outcome,
+            resolution.board_delta,
+            resolution.fans_delta,
+            resolution.squad_delta,
+            resolution.headline,
+            transcript_json,
+            session_id,
+        ],
+    )?;
+    let transcript_text = press
+        .transcript
+        .iter()
+        .map(|l| {
+            format!(
+                "{}: {}",
+                if l.speaker == "manager" { "Tú" } else { "Prensa" },
+                l.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'press_conference', 'Prensa', NULL, NULL, NULL, ?2, ?3, ?4, 'unread', 0)",
+        rusqlite::params![
+            press.ctx.in_game_date,
+            resolution.headline,
+            format!("{}\n\n{}", resolution.context_note, transcript_text),
+            serde_json::json!({
+                "kind": press.ctx.kind,
+                "board_delta": resolution.board_delta,
+                "fans_delta": resolution.fans_delta,
+                "squad_delta": resolution.squad_delta,
+                "outcome": resolution.outcome,
+                "choices": press.choices,
+            })
+            .to_string(),
+        ],
+    )?;
+    insert_news_draft(
+        conn,
+        &crate::engine::news::NewsDraft {
+            dedupe_key: format!("press:{session_id}"),
+            season_label: if season_label.trim().is_empty() {
+                press.ctx.season_label.clone()
+            } else {
+                season_label
+            },
+            in_game_date: press.ctx.in_game_date.clone(),
+            date_int: crate::engine::news::date_int_from_es(&press.ctx.in_game_date),
+            category: "club".to_string(),
+            importance: 2,
+            source_type: "press_conference".to_string(),
+            source_id: Some(session_id),
+            headline: resolution.headline.clone(),
+            body: format!(
+                "{} {}",
+                resolution.context_note,
+                if user_team_name.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("Declaraciones del mánager de {user_team_name} en rueda de prensa.")
+                }
+            ),
+            payload_json: serde_json::json!({ "nav": "club_info" }).to_string(),
+            ea_player_id: None,
+            ea_team_id: None,
+        },
+    );
+    Ok(press_view(session_id, &dedupe_key, &press))
+}
+
+/// Deltas recientes de ruedas de prensa para Directiva/Afición/Vestuario
+/// (decaimiento en la UI, igual que la moral efectiva de las charlas).
+#[tauri::command]
+pub fn list_press_deltas(
+    state: State<'_, AppState>,
+    in_game_date: String,
+) -> Result<Vec<PressDeltaRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT board_delta, fans_delta, squad_delta, in_game_date, kind
+         FROM press_conferences WHERE outcome != 'in_progress' ORDER BY id DESC LIMIT 60",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for (board, fans, squad, date, kind) in rows.flatten() {
+        let days_ago = crate::engine::inbox::days_between_dd_mm_yyyy(&date, &in_game_date)
+            .unwrap_or(999);
+        if (0..=90).contains(&days_ago) {
+            out.push(PressDeltaRow {
+                board_delta: board,
+                fans_delta: fans,
+                squad_delta: squad,
+                days_ago,
+                in_game_date: date,
+                kind,
+            });
+        }
+    }
+    Ok(out)
+}
+
+// --- Ojeo con informes ---
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScoutRow {
+    pub id: i64,
+    pub name: String,
+    pub focus_type: String,
+    pub focus_value: String,
+    pub judging_ability: i64,
+    pub judging_potential: i64,
+    pub status: String,
+    pub created_date: String,
+    pub last_report_date: String,
+    pub reports_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScoutReportRow {
+    pub id: i64,
+    pub scout_id: i64,
+    pub scout_name: String,
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub team_name: String,
+    pub league_name: String,
+    pub position: String,
+    pub age: Option<i64>,
+    pub ovr: i64,
+    pub pot: i64,
+    pub observed_ovr: i64,
+    pub observed_pot: i64,
+    pub grade: String,
+    pub score: i64,
+    pub recommendation: String,
+    pub summary: String,
+    pub strengths: String,
+    pub concerns: String,
+    pub est_value: i64,
+    pub est_wage: i64,
+    pub contract_until: i64,
+    pub in_game_date: String,
+    pub season_label: String,
+    pub status: String,
+}
+
+fn validate_scout_focus(focus_type: &str) -> Result<(), AppError> {
+    if matches!(
+        focus_type,
+        "league" | "position" | "free_agents" | "prospects" | "expiring" | "any"
+    ) {
+        Ok(())
+    } else {
+        Err(AppError::Message(format!(
+            "Foco de ojeo no válido: {focus_type}"
+        )))
+    }
+}
+
+fn scout_ratings(conn: &Connection, salt: &str) -> (i64, i64) {
+    let mut rng = crate::engine::rng::Rng::new(crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        "scout",
+        crate::engine::rng::hash_str(salt),
+    ));
+    (8 + rng.below(10), 8 + rng.below(10))
+}
+
+fn list_scouts_inner(conn: &Connection) -> Result<Vec<ScoutRow>, AppError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM scouts", [], |r| r.get(0))?;
+    if count == 0 {
+        // Equipo de ojeo inicial de Touchline (editable/borrable).
+        for (name, focus_type, focus_value) in [
+            ("Ojeador jefe", "prospects", ""),
+            ("Ojeador 2", "free_agents", ""),
+            ("Ojeador 3", "any", ""),
+        ] {
+            let (ja, jp) = scout_ratings(conn, name);
+            conn.execute(
+                "INSERT INTO scouts (name, focus_type, focus_value, judging_ability, judging_potential)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![name, focus_type, focus_value, ja, jp],
+            )?;
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.name, s.focus_type, s.focus_value, s.judging_ability,
+                s.judging_potential, s.status, s.created_date, s.last_report_date,
+                (SELECT COUNT(*) FROM scout_reports r WHERE r.scout_id = s.id)
+         FROM scouts s ORDER BY s.id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ScoutRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            focus_type: r.get(2)?,
+            focus_value: r.get(3)?,
+            judging_ability: r.get(4)?,
+            judging_potential: r.get(5)?,
+            status: r.get(6)?,
+            created_date: r.get(7)?,
+            last_report_date: r.get(8)?,
+            reports_count: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[tauri::command]
+pub fn list_scouts(state: State<'_, AppState>) -> Result<Vec<ScoutRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_scouts_inner(conn)
+}
+
+#[tauri::command]
+pub fn create_scout(
+    state: State<'_, AppState>,
+    name: String,
+    focus_type: String,
+    focus_value: String,
+    in_game_date: String,
+) -> Result<Vec<ScoutRow>, AppError> {
+    validate_scout_focus(&focus_type)?;
+    let name = if name.trim().is_empty() {
+        "Ojeador".to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (ja, jp) = scout_ratings(conn, &format!("{name}|{in_game_date}"));
+    conn.execute(
+        "INSERT INTO scouts (name, focus_type, focus_value, judging_ability, judging_potential, created_date)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![name, focus_type, focus_value.trim(), ja, jp, in_game_date],
+    )?;
+    list_scouts_inner(conn)
+}
+
+#[tauri::command]
+pub fn update_scout_assignment(
+    state: State<'_, AppState>,
+    scout_id: i64,
+    name: String,
+    focus_type: String,
+    focus_value: String,
+) -> Result<Vec<ScoutRow>, AppError> {
+    validate_scout_focus(&focus_type)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE scouts SET name = CASE WHEN ?1 != '' THEN ?1 ELSE name END,
+                focus_type = ?2, focus_value = ?3 WHERE id = ?4",
+        rusqlite::params![name.trim(), focus_type, focus_value.trim(), scout_id],
+    )?;
+    list_scouts_inner(conn)
+}
+
+#[tauri::command]
+pub fn delete_scout(
+    state: State<'_, AppState>,
+    scout_id: i64,
+) -> Result<Vec<ScoutRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute("DELETE FROM scouts WHERE id = ?1", [scout_id])?;
+    list_scouts_inner(conn)
+}
+
+fn list_scout_reports_inner(
+    conn: &Connection,
+    status: Option<&str>,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.scout_id, COALESCE(s.name, ''), r.ea_player_id, r.player_name,
+                r.team_name, r.league_name, r.position, r.age, r.ovr, r.pot,
+                r.observed_ovr, r.observed_pot, r.grade, r.score, r.recommendation,
+                r.summary, r.strengths, r.concerns, r.est_value, r.est_wage,
+                r.contract_until, r.in_game_date, r.season_label, r.status
+         FROM scout_reports r LEFT JOIN scouts s ON s.id = r.scout_id
+         WHERE (?1 IS NULL OR r.status = ?1)
+         ORDER BY CASE r.status WHEN 'shortlisted' THEN 0 WHEN 'new' THEN 1 ELSE 2 END,
+                  r.score DESC, r.id DESC
+         LIMIT 300",
+    )?;
+    let rows = stmt.query_map([status], |r| {
+        Ok(ScoutReportRow {
+            id: r.get(0)?,
+            scout_id: r.get(1)?,
+            scout_name: r.get(2)?,
+            ea_player_id: r.get(3)?,
+            player_name: r.get(4)?,
+            team_name: r.get(5)?,
+            league_name: r.get(6)?,
+            position: r.get(7)?,
+            age: r.get(8)?,
+            ovr: r.get(9)?,
+            pot: r.get(10)?,
+            observed_ovr: r.get(11)?,
+            observed_pot: r.get(12)?,
+            grade: r.get(13)?,
+            score: r.get(14)?,
+            recommendation: r.get(15)?,
+            summary: r.get(16)?,
+            strengths: r.get(17)?,
+            concerns: r.get(18)?,
+            est_value: r.get(19)?,
+            est_wage: r.get(20)?,
+            contract_until: r.get(21)?,
+            in_game_date: r.get(22)?,
+            season_label: r.get(23)?,
+            status: r.get(24)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[tauri::command]
+pub fn list_scout_reports(
+    state: State<'_, AppState>,
+    status: Option<String>,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_scout_reports_inner(conn, status.as_deref())
+}
+
+#[tauri::command]
+pub fn set_scout_report_status(
+    state: State<'_, AppState>,
+    report_id: i64,
+    status: String,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    if !matches!(status.as_str(), "new" | "shortlisted" | "dismissed") {
+        return Err(AppError::Message(format!(
+            "Estado de informe no válido: {status}"
+        )));
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE scout_reports SET status = ?1 WHERE id = ?2",
+        rusqlite::params![status, report_id],
+    )?;
+    list_scout_reports_inner(conn, None)
+}
+
+/// Ejecuta la asignación de un ojeador sobre jugadores reales sincronizados
+/// (BD de la carrera), excluyendo tu plantilla. Genera/actualiza hasta 12
+/// informes; los marcados como objetivo/descartados conservan su estado.
+#[tauri::command]
+pub fn run_scout_assignment(
+    state: State<'_, AppState>,
+    scout_id: i64,
+    in_game_date: String,
+    season_label: String,
+    user_team_id: Option<i64>,
+    reference_year: i64,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (focus_type, focus_value, ja, jp): (String, String, i64, i64) = conn
+        .query_row(
+            "SELECT focus_type, focus_value, judging_ability, judging_potential FROM scouts WHERE id = ?1",
+            [scout_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| AppError::Message("Ojeador no encontrado".to_string()))?;
+
+    // Género y nivel medio de tu plantilla desde la BD sincronizada.
+    let (gender, squad_avg_ovr): (i64, Option<i64>) = match user_team_id {
+        Some(tid) => {
+            let g: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(gender, 0) FROM teams WHERE ea_team_id = ?1",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let avg: Option<f64> = conn
+                .query_row(
+                    "SELECT AVG(p.ovr) FROM players p JOIN teams t ON t.id = p.team_id
+                     WHERE t.ea_team_id = ?1 AND p.is_retired = 0",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(None);
+            (g, avg.map(|v| v.round() as i64))
+        }
+        None => (0, None),
+    };
+    // Necesidad por posición: menos de 2 en tu plantilla.
+    let mut position_counts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    if let Some(tid) = user_team_id {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT p.position, COUNT(*) FROM players p JOIN teams t ON t.id = p.team_id
+             WHERE t.ea_team_id = ?1 AND p.is_retired = 0 GROUP BY p.position",
+        ) {
+            if let Ok(rows) = stmt.query_map([tid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (pos, n) in rows.flatten() {
+                    position_counts.insert(pos, n);
+                }
+            }
+        }
+    }
+
+    let free_cond = "(t.id IS NULL OR t.league_id IS NULL OR t.is_national_team = 1 \
+                     OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383))";
+    let mut sql = format!(
+        "SELECT p.ea_player_id, p.full_name,
+                CASE WHEN {free_cond} THEN 'Agente Libre' ELSE t.name END,
+                COALESCE(l.name, ''), p.position, p.birth_date, p.ovr, p.pot,
+                p.market_value, p.wage, p.contract_until, p.attributes_json,
+                CASE WHEN {free_cond} THEN 1 ELSE 0 END
+         FROM players p
+         LEFT JOIN teams t ON t.id = p.team_id
+         LEFT JOIN leagues l ON l.id = t.league_id
+         WHERE p.ea_player_id IS NOT NULL AND p.ea_player_id > 0
+           AND p.is_retired = 0 AND p.gender = ?1
+           AND (?2 IS NULL OR t.ea_team_id IS NULL OR t.ea_team_id != ?2)"
+    );
+    let mut binds: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(gender),
+        user_team_id.map(rusqlite::types::Value::Integer).unwrap_or(rusqlite::types::Value::Null),
+    ];
+    match focus_type.as_str() {
+        "league" => {
+            sql.push_str(" AND l.name = ?");
+            binds.push(rusqlite::types::Value::Text(focus_value.clone()));
+        }
+        "position" => {
+            sql.push_str(" AND (p.position = ? OR (',' || p.secondary_positions || ',') LIKE ?)");
+            binds.push(rusqlite::types::Value::Text(focus_value.clone()));
+            binds.push(rusqlite::types::Value::Text(format!("%,{},%", focus_value)));
+        }
+        "free_agents" => {
+            sql.push_str(&format!(" AND {free_cond}"));
+        }
+        "prospects" => {
+            sql.push_str(" AND p.birth_date != '' AND CAST(substr(p.birth_date, 1, 4) AS INTEGER) >= ? AND p.pot >= 76");
+            binds.push(rusqlite::types::Value::Integer(reference_year - 21));
+        }
+        "expiring" => {
+            sql.push_str(&format!(" AND NOT {free_cond} AND p.contract_until <= ?"));
+            binds.push(rusqlite::types::Value::Integer(reference_year + 1));
+        }
+        _ => {
+            sql.push_str(" AND p.ovr >= 70");
+        }
+    }
+    sql.push_str(" ORDER BY p.pot DESC, p.ovr DESC LIMIT 160");
+
+    struct Cand {
+        ea_player_id: i64,
+        name: String,
+        team: String,
+        league: String,
+        position: String,
+        birth_date: String,
+        ovr: i64,
+        pot: i64,
+        market_value: i64,
+        wage: i64,
+        contract_until: i64,
+        attributes_json: String,
+        is_free: bool,
+    }
+    let mut candidates: Vec<Cand> = Vec::new();
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            Ok(Cand {
+                ea_player_id: r.get(0)?,
+                name: r.get(1)?,
+                team: r.get(2)?,
+                league: r.get(3)?,
+                position: r.get(4)?,
+                birth_date: r.get(5)?,
+                ovr: r.get(6)?,
+                pot: r.get(7)?,
+                market_value: r.get(8)?,
+                wage: r.get(9)?,
+                contract_until: r.get(10)?,
+                attributes_json: r.get(11)?,
+                is_free: r.get::<_, i64>(12)? != 0,
+            })
+        })?;
+        for row in rows.flatten() {
+            candidates.push(row);
+        }
+    }
+    if candidates.is_empty() {
+        return Err(AppError::Message(
+            "Sin candidatos para esa asignación: sincroniza la partida o cambia el foco del ojeador."
+                .to_string(),
+        ));
+    }
+
+    let profile = crate::engine::scouting::ScoutProfile {
+        judging_ability: ja,
+        judging_potential: jp,
+    };
+    let mut assessed: Vec<(i64, Cand, crate::engine::scouting::ScoutAssessment, Option<i64>, i64, i64)> =
+        Vec::new();
+    for cand in candidates {
+        let age = cand
+            .birth_date
+            .get(0..4)
+            .and_then(|y| y.parse::<i64>().ok())
+            .map(|y| (reference_year - y).clamp(15, 55));
+        let est_value = if cand.market_value > 0 {
+            cand.market_value
+        } else {
+            crate::engine::valuation::estimate_market_value(cand.ovr, cand.pot, age, cand.is_free)
+        };
+        let est_wage = if cand.wage > 0 {
+            cand.wage
+        } else {
+            crate::engine::valuation::estimate_weekly_wage(cand.ovr, false)
+        };
+        let attributes: Vec<(String, i64)> =
+            serde_json::from_str::<serde_json::Value>(&cand.attributes_json)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .map(|map| {
+                    map.into_iter()
+                        .filter_map(|(k, v)| v.as_i64().map(|n| (k, n)))
+                        .collect()
+                })
+                .unwrap_or_default();
+        let need = position_counts.get(&cand.position).copied().unwrap_or(0) < 2;
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            &in_game_date,
+            (scout_id as u64).wrapping_mul(1_000_003) ^ (cand.ea_player_id as u64),
+        );
+        let assessment = crate::engine::scouting::assess_candidate(
+            &profile,
+            &crate::engine::scouting::ScoutCandidate {
+                ea_player_id: cand.ea_player_id,
+                player_name: cand.name.clone(),
+                team_name: cand.team.clone(),
+                league_name: cand.league.clone(),
+                position: cand.position.clone(),
+                age,
+                ovr: cand.ovr,
+                pot: cand.pot,
+                est_value,
+                est_wage,
+                contract_until: cand.contract_until,
+                current_year: reference_year,
+                attributes,
+            },
+            squad_avg_ovr,
+            need,
+            seed,
+        );
+        assessed.push((assessment.score, cand, assessment, age, est_value, est_wage));
+    }
+    assessed.sort_by(|a, b| b.0.cmp(&a.0));
+    assessed.truncate(12);
+
+    for (_, cand, a, age, est_value, est_wage) in &assessed {
+        conn.execute(
+            "INSERT INTO scout_reports (
+                scout_id, ea_player_id, player_name, team_name, league_name, position,
+                age, ovr, pot, observed_ovr, observed_pot, grade, score, recommendation,
+                summary, strengths, concerns, est_value, est_wage, contract_until,
+                in_game_date, season_label, status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                       ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 'new')
+             ON CONFLICT(scout_id, ea_player_id, season_label) DO UPDATE SET
+                player_name = excluded.player_name, team_name = excluded.team_name,
+                league_name = excluded.league_name, position = excluded.position,
+                age = excluded.age, ovr = excluded.ovr, pot = excluded.pot,
+                observed_ovr = excluded.observed_ovr, observed_pot = excluded.observed_pot,
+                grade = excluded.grade, score = excluded.score,
+                recommendation = excluded.recommendation, summary = excluded.summary,
+                strengths = excluded.strengths, concerns = excluded.concerns,
+                est_value = excluded.est_value, est_wage = excluded.est_wage,
+                contract_until = excluded.contract_until, in_game_date = excluded.in_game_date",
+            rusqlite::params![
+                scout_id,
+                cand.ea_player_id,
+                cand.name,
+                cand.team,
+                cand.league,
+                cand.position,
+                age,
+                cand.ovr,
+                cand.pot,
+                a.observed_ovr,
+                a.observed_pot,
+                a.grade,
+                a.score,
+                a.recommendation,
+                a.summary,
+                a.strengths,
+                a.concerns,
+                est_value,
+                est_wage,
+                cand.contract_until,
+                in_game_date,
+                season_label,
+            ],
+        )?;
+    }
+    conn.execute(
+        "UPDATE scouts SET last_report_date = ?1 WHERE id = ?2",
+        rusqlite::params![in_game_date, scout_id],
+    )?;
+    list_scout_reports_inner(conn, None)
+}
+
+// --- Academia / canteranos ---
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AcademyPlayerRow {
+    pub id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub full_name: String,
+    pub birth_date: String,
+    pub age: i64,
+    pub position: String,
+    pub position_id: i64,
+    pub nationality: String,
+    pub height: i64,
+    pub weight: i64,
+    pub preferred_foot: i64,
+    pub skill_moves: i64,
+    pub weak_foot: i64,
+    pub ovr: i64,
+    pub pot: i64,
+    pub attributes_json: String,
+    pub trait_label: String,
+    pub status: String,
+    pub intake_season: String,
+    pub joined_date: String,
+    pub last_evaluated_date: String,
+    pub ea_player_id: Option<i64>,
+    pub promoted_date: String,
+    pub coach_grade: String,
+    pub coach_recommendation: String,
+    pub progress_note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AcademyEventRow {
+    pub id: i64,
+    pub academy_player_id: i64,
+    pub player_name: String,
+    pub in_game_date: String,
+    pub event_type: String,
+    pub ovr_before: i64,
+    pub ovr_after: i64,
+    pub pot: i64,
+    pub note: String,
+}
+
+fn academy_age(birth_date: &str, ref_date_es: &str) -> i64 {
+    let birth_year = birth_date
+        .get(0..4)
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(2008);
+    let ref_year = ref_date_es
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(birth_year + 16);
+    (ref_year - birth_year).clamp(14, 30)
+}
+
+fn list_academy_inner(
+    conn: &Connection,
+    status: Option<&str>,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, first_name, last_name, full_name, birth_date, position, position_id,
+                nationality, height, weight, preferred_foot, skill_moves, weak_foot,
+                ovr, pot, attributes_json, trait_label, status, intake_season,
+                joined_date, last_evaluated_date, ea_player_id, promoted_date,
+                coach_grade, coach_recommendation, progress_note
+         FROM academy_players
+         WHERE (?1 IS NULL OR status = ?1)
+         ORDER BY CASE status WHEN 'academy' THEN 0 WHEN 'promoted' THEN 1 ELSE 2 END,
+                  pot DESC, ovr DESC",
+    )?;
+    let rows = stmt.query_map([status], |r| {
+        let birth_date: String = r.get(4)?;
+        let joined_date: String = r.get(19)?;
+        let last_evaluated_date: String = r.get(20)?;
+        let ref_date = if last_evaluated_date.is_empty() {
+            joined_date.clone()
+        } else {
+            last_evaluated_date.clone()
+        };
+        Ok(AcademyPlayerRow {
+            id: r.get(0)?,
+            first_name: r.get(1)?,
+            last_name: r.get(2)?,
+            full_name: r.get(3)?,
+            age: academy_age(&birth_date, &ref_date),
+            birth_date,
+            position: r.get(5)?,
+            position_id: r.get(6)?,
+            nationality: r.get(7)?,
+            height: r.get(8)?,
+            weight: r.get(9)?,
+            preferred_foot: r.get(10)?,
+            skill_moves: r.get(11)?,
+            weak_foot: r.get(12)?,
+            ovr: r.get(13)?,
+            pot: r.get(14)?,
+            attributes_json: r.get(15)?,
+            trait_label: r.get(16)?,
+            status: r.get(17)?,
+            intake_season: r.get(18)?,
+            joined_date,
+            last_evaluated_date,
+            ea_player_id: r.get(21)?,
+            promoted_date: r.get(22)?,
+            coach_grade: r.get(23)?,
+            coach_recommendation: r.get(24)?,
+            progress_note: r.get(25)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[tauri::command]
+pub fn list_academy_players(
+    state: State<'_, AppState>,
+    status: Option<String>,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_academy_inner(conn, status.as_deref())
+}
+
+/// Nueva hornada de cantera de la temporada (una por temporada). Los
+/// canteranos son ficticios de Touchline: EA no permite crear futbolistas
+/// desde el bridge, así que viven en la BD propia hasta su promoción.
+#[tauri::command]
+pub fn generate_academy_intake(
+    state: State<'_, AppState>,
+    season_label: String,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM academy_players WHERE intake_season = ?1",
+        [&season_label],
+        |r| r.get(0),
+    )?;
+    if exists > 0 {
+        return Err(AppError::Message(format!(
+            "Ya existe la hornada de cantera de {season_label}. La próxima llegará la temporada que viene."
+        )));
+    }
+    let current_year = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(2025);
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        &format!("academy-intake:{season_label}"),
+        0xACADE,
+    );
+    let count = 6 + (seed % 3) as i64;
+    let youths = crate::engine::academy::generate_intake(seed, current_year, count);
+    for youth in &youths {
+        let (grade, recommendation) =
+            crate::engine::academy::coach_assessment(youth.ovr, youth.pot, youth.age);
+        let attributes_json = serde_json::Value::Object(
+            youth
+                .attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::from(*v)))
+                .collect(),
+        )
+        .to_string();
+        conn.execute(
+            "INSERT INTO academy_players (
+                first_name, last_name, full_name, birth_date, position, position_id,
+                nationality, height, weight, preferred_foot, skill_moves, weak_foot,
+                ovr, pot, attributes_json, trait_label, status, intake_season,
+                joined_date, last_evaluated_date, coach_grade, coach_recommendation,
+                progress_note
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                       ?15, ?16, 'academy', ?17, ?18, ?18, ?19, ?20, ?21)",
+            rusqlite::params![
+                youth.first_name,
+                youth.last_name,
+                format!("{} {}", youth.first_name, youth.last_name).trim(),
+                youth.birth_date,
+                youth.position,
+                youth.position_id,
+                youth.nationality,
+                youth.height,
+                youth.weight,
+                youth.preferred_foot,
+                youth.skill_moves,
+                youth.weak_foot,
+                youth.ovr,
+                youth.pot,
+                attributes_json,
+                youth.trait_label,
+                season_label,
+                in_game_date,
+                grade,
+                recommendation,
+                format!("Llega a la academia: {}", youth.trait_label),
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+             VALUES (?1, ?2, 'intake', 0, ?3, ?4, ?5)",
+            rusqlite::params![
+                id,
+                in_game_date,
+                youth.ovr,
+                youth.pot,
+                format!("Hornada {season_label}: {}", youth.trait_label),
+            ],
+        )?;
+    }
+    insert_news_draft(
+        conn,
+        &crate::engine::news::NewsDraft {
+            dedupe_key: format!("academy-intake:{season_label}"),
+            season_label: season_label.clone(),
+            in_game_date: in_game_date.clone(),
+            date_int: crate::engine::news::date_int_from_es(&in_game_date),
+            category: "club".to_string(),
+            importance: 1,
+            source_type: "academy".to_string(),
+            source_id: None,
+            headline: format!("Nueva hornada en la academia ({season_label})"),
+            body: format!(
+                "{} jóvenes se incorporan a la cantera. El cuerpo técnico seguirá su progresión en Touchline FC.",
+                youths.len()
+            ),
+            payload_json: serde_json::json!({ "nav": "academy" }).to_string(),
+            ea_player_id: None,
+            ea_team_id: None,
+        },
+    );
+    list_academy_inner(conn, None)
+}
+
+/// Evalúa la progresión de la cantera según los días in-game transcurridos
+/// desde la última evaluación de cada jugador (mínimo 28 días).
+#[tauri::command]
+pub fn evaluate_academy_progress(
+    state: State<'_, AppState>,
+    in_game_date: String,
+    season_label: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let players = list_academy_inner(conn, Some("academy"))?;
+    for p in &players {
+        let from = if p.last_evaluated_date.is_empty() {
+            p.joined_date.clone()
+        } else {
+            p.last_evaluated_date.clone()
+        };
+        let days = crate::engine::inbox::days_between_dd_mm_yyyy(&from, &in_game_date)
+            .unwrap_or(0);
+        if days < 28 {
+            continue;
+        }
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            &in_game_date,
+            (p.id as u64).wrapping_mul(0x9E37_79B9),
+        );
+        let age = academy_age(&p.birth_date, &in_game_date);
+        let (new_ovr, note) =
+            crate::engine::academy::progress_youth(p.ovr, p.pot, age, days, seed);
+        let (grade, recommendation) =
+            crate::engine::academy::coach_assessment(new_ovr, p.pot, age);
+        conn.execute(
+            "UPDATE academy_players SET ovr = ?1, last_evaluated_date = ?2,
+                    coach_grade = ?3, coach_recommendation = ?4, progress_note = ?5
+             WHERE id = ?6 AND status = 'academy'",
+            rusqlite::params![new_ovr, in_game_date, grade, recommendation, note, p.id],
+        )?;
+        conn.execute(
+            "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+             VALUES (?1, ?2, 'progress', ?3, ?4, ?5, ?6)",
+            rusqlite::params![p.id, in_game_date, p.ovr, new_ovr, p.pot, note],
+        )?;
+    }
+    list_academy_inner(conn, None)
+}
+
+#[tauri::command]
+pub fn release_academy_player(
+    state: State<'_, AppState>,
+    academy_player_id: i64,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let changed = conn.execute(
+        "UPDATE academy_players SET status = 'released' WHERE id = ?1 AND status = 'academy'",
+        [academy_player_id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::Message(
+            "Canterano no encontrado o ya no está en la academia".to_string(),
+        ));
+    }
+    let (ovr, pot): (i64, i64) = conn
+        .query_row(
+            "SELECT ovr, pot FROM academy_players WHERE id = ?1",
+            [academy_player_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    conn.execute(
+        "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+         VALUES (?1, ?2, 'release', ?3, ?3, ?4, 'Sale de la academia')",
+        rusqlite::params![academy_player_id, in_game_date, ovr, pot],
+    )?;
+    list_academy_inner(conn, None)
+}
+
+/// Registra la promoción tras reutilizar un jugador existente del juego vía
+/// bridge (transfer_player + edit_player desde la UI). No crea ningún
+/// futbolista en EA: enlaza el ea_player_id reutilizado con el canterano.
+#[tauri::command]
+pub fn mark_academy_promoted(
+    state: State<'_, AppState>,
+    academy_player_id: i64,
+    ea_player_id: i64,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    if ea_player_id <= 0 {
+        return Err(AppError::Message("Jugador del juego no válido".to_string()));
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let already: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM academy_players WHERE ea_player_id = ?1 AND id != ?2",
+        rusqlite::params![ea_player_id, academy_player_id],
+        |r| r.get(0),
+    )?;
+    if already > 0 {
+        return Err(AppError::Message(
+            "Ese jugador del juego ya está enlazado a otro canterano".to_string(),
+        ));
+    }
+    let (full_name, ovr, pot): (String, i64, i64) = conn
+        .query_row(
+            "SELECT full_name, ovr, pot FROM academy_players WHERE id = ?1 AND status = 'academy'",
+            [academy_player_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| {
+            AppError::Message("Canterano no encontrado o ya no está en la academia".to_string())
+        })?;
+    conn.execute(
+        "UPDATE academy_players SET status = 'promoted', ea_player_id = ?1, promoted_date = ?2,
+                progress_note = 'Promocionado al primer equipo'
+         WHERE id = ?3",
+        rusqlite::params![ea_player_id, in_game_date, academy_player_id],
+    )?;
+    conn.execute(
+        "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+         VALUES (?1, ?2, 'promotion', ?3, ?3, ?4, 'Sube al primer equipo (jugador del juego reutilizado vía bridge)')",
+        rusqlite::params![academy_player_id, in_game_date, ovr, pot],
+    )?;
+    let season_label = season_label_from_date_str(&in_game_date);
+    insert_news_draft(
+        conn,
+        &crate::engine::news::NewsDraft {
+            dedupe_key: format!("academy-promotion:{academy_player_id}"),
+            season_label,
+            in_game_date: in_game_date.clone(),
+            date_int: crate::engine::news::date_int_from_es(&in_game_date),
+            category: "club".to_string(),
+            importance: 2,
+            source_type: "academy".to_string(),
+            source_id: Some(academy_player_id),
+            headline: format!("{full_name} sube al primer equipo desde la cantera"),
+            body: format!(
+                "El canterano {full_name} (OVR {ovr}, potencial {pot}) promociona al primer equipo."
+            ),
+            payload_json: serde_json::json!({ "nav": "academy", "ea_player_id": ea_player_id })
+                .to_string(),
+            ea_player_id: Some(ea_player_id),
+            ea_team_id: None,
+        },
+    );
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'academy', 'Academia', NULL, ?2, ?3, ?4, ?5, '{}', 'unread', 0)",
+        rusqlite::params![
+            in_game_date,
+            ea_player_id,
+            full_name,
+            format!("{full_name} promociona al primer equipo"),
+            "Sincroniza en EA FC 25 para verlo en tu plantilla con su nombre y atributos de canterano.",
+        ],
+    )?;
+    list_academy_inner(conn, None)
+}
+
+#[tauri::command]
+pub fn list_academy_events(
+    state: State<'_, AppState>,
+    academy_player_id: Option<i64>,
+) -> Result<Vec<AcademyEventRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT e.id, e.academy_player_id, COALESCE(a.full_name, ''), e.in_game_date,
+                e.event_type, e.ovr_before, e.ovr_after, e.pot, e.note
+         FROM academy_events e
+         LEFT JOIN academy_players a ON a.id = e.academy_player_id
+         WHERE (?1 IS NULL OR e.academy_player_id = ?1)
+         ORDER BY e.id DESC LIMIT 80",
+    )?;
+    let rows = stmt.query_map([academy_player_id], |r| {
+        Ok(AcademyEventRow {
+            id: r.get(0)?,
+            academy_player_id: r.get(1)?,
+            player_name: r.get(2)?,
+            in_game_date: r.get(3)?,
+            event_type: r.get(4)?,
+            ovr_before: r.get(5)?,
+            ovr_after: r.get(6)?,
+            pot: r.get(7)?,
+            note: r.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

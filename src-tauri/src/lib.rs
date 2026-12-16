@@ -103,6 +103,22 @@ pub fn run() {
             commands::generate_sanction_alerts,
             commands::simulate_other_league_stats,
             commands::preview_performance_ovr,
+            commands::start_press_conference,
+            commands::reply_press_conference,
+            commands::list_press_deltas,
+            commands::list_scouts,
+            commands::create_scout,
+            commands::update_scout_assignment,
+            commands::delete_scout,
+            commands::run_scout_assignment,
+            commands::list_scout_reports,
+            commands::set_scout_report_status,
+            commands::list_academy_players,
+            commands::generate_academy_intake,
+            commands::evaluate_academy_progress,
+            commands::release_academy_player,
+            commands::mark_academy_promoted,
+            commands::list_academy_events,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

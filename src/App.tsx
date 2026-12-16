@@ -43,6 +43,9 @@ import type {
   RushRecoveryResponse,
   SeasonArchiveRow,
   NewsItem,
+  PressContextInput,
+  PressDeltaRow,
+  PressView,
   SimPlayerStats,
   TalkDeltaRow,
   TeamSummary,
@@ -59,6 +62,9 @@ import {
 import { TacticalPitch } from "./components/TacticalPitch";
 import { NewsView, NEWS_CATEGORY_LABELS, newsNavTarget } from "./components/NewsView";
 import { PlayerConversation } from "./components/PlayerConversation";
+import { PressConference } from "./components/PressConference";
+import { ScoutingView } from "./components/ScoutingView";
+import { AcademyView } from "./components/AcademyView";
 import {
   effectiveMorale,
   estimateMinutes,
@@ -265,6 +271,8 @@ type HubTab =
   | "news"
   | "squad"
   | "market"
+  | "scouting"
+  | "academy"
   | "club_info"
   | "career"
   | "calendar"
@@ -487,6 +495,9 @@ export function App() {
   } | null>(null);
   const [newsItems, setNewsItems] = useState<NewsItem[]>([]);
   const [talkDeltas, setTalkDeltas] = useState<TalkDeltaRow[]>([]);
+  const [pressDeltas, setPressDeltas] = useState<PressDeltaRow[]>([]);
+  const [pressView, setPressView] = useState<PressView | null>(null);
+  const [pressBusy, setPressBusy] = useState(false);
   const [enginesEnabled, setEnginesEnabled] = useState(false);
   const [simStats, setSimStats] = useState<SimPlayerStats[]>([]);
   const [perfOvr, setPerfOvr] = useState<PerformanceOvrResult[]>([]);
@@ -952,6 +963,125 @@ export function App() {
     }
   }
 
+  async function refreshPressDeltas() {
+    if (!overview) return;
+    try {
+      const cd = liveState?.career_date;
+      const rows = await invoke<PressDeltaRow[]>("list_press_deltas", {
+        inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
+      });
+      setPressDeltas(rows);
+    } catch {
+      // ignore
+    }
+  }
+
+  // Contexto real para la rueda de prensa: próximo partido (pre) o último
+  // resultado registrado (post), racha, bajas, goleador y clasificación.
+  function buildPressContext(kind: "pre" | "post"): PressContextInput | null {
+    const cd = liveState?.career_date;
+    const inGameDate = cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`;
+    const userTeamName = liveState?.user_team_name ?? overview?.career_name ?? "Mi Club";
+    const fixtures = selectFixtures(cachedFixtures, liveState?.fixtures);
+    const upcoming = getUpcomingFixtures(fixtures, liveState?.career_date, 1)[0];
+    const played = [...playedMatches]
+      .filter((m) => m.user_goals != null && m.opp_goals != null)
+      .sort((a, b) => b.match_date_int - a.match_date_int);
+    const last = played[0];
+    const recentForm = played
+      .slice(0, 5)
+      .map((m) =>
+        (m.user_goals ?? 0) > (m.opp_goals ?? 0)
+          ? "V"
+          : (m.user_goals ?? 0) < (m.opp_goals ?? 0)
+            ? "D"
+            : "E"
+      )
+      .reverse()
+      .join("");
+    const userLeague = selectStandings(cachedStandings, liveState?.standings).find(
+      (l) => l.league_id === liveState?.user_league_id
+    );
+    const userRow = userLeague?.teams.find((t) => t.team_id === liveState?.user_team_id);
+    const topScorer = [...(liveState?.squad ?? [])].sort(
+      (a, b) => (b.goals ?? 0) - (a.goals ?? 0)
+    )[0];
+    const base = {
+      kind,
+      season_label: getCurrentSeasonLabel(),
+      in_game_date: inGameDate,
+      user_team_name: userTeamName,
+      league_position: userRow?.pos ?? null,
+      league_teams: userLeague?.teams.length ?? null,
+      recent_form: recentForm,
+      injured_count: playerInjuries.filter(
+        (i) => i.status === "active" && getRemainingInjuryDays(i) > 0
+      ).length,
+      top_scorer_name: topScorer?.name ?? "",
+      top_scorer_goals: topScorer?.goals ?? 0,
+      transfer_window_open: liveState?.career_date
+        ? getTransferWindowStatus(liveState.career_date).isOpen
+        : null,
+    };
+    if (kind === "pre") {
+      if (!upcoming) return null;
+      const opponentName = upcoming.is_home ? upcoming.away_name : upcoming.home_name;
+      const oppRow = userLeague?.teams.find((t) => t.name === opponentName);
+      return {
+        ...base,
+        match_date_int: upcoming.year * 10000 + upcoming.month * 100 + upcoming.day,
+        comp_name: upcoming.comp_name,
+        opponent_name: opponentName,
+        is_home: upcoming.is_home,
+        user_goals: null,
+        opp_goals: null,
+        opponent_position: oppRow?.pos ?? null,
+      };
+    }
+    if (!last) return null;
+    const opponentName =
+      last.home_team_name === userTeamName ? last.away_team_name : last.home_team_name;
+    const oppRow = userLeague?.teams.find((t) => t.name === opponentName);
+    return {
+      ...base,
+      match_date_int: last.match_date_int,
+      comp_name: last.comp_name,
+      opponent_name: opponentName,
+      is_home: last.is_home ?? last.home_team_name === userTeamName,
+      user_goals: last.user_goals,
+      opp_goals: last.opp_goals,
+      opponent_position: oppRow?.pos ?? null,
+    };
+  }
+
+  async function startPressConference(kind: "pre" | "post") {
+    const input = buildPressContext(kind);
+    if (!input) {
+      setNoticeModal({
+        tone: "info",
+        title: "Rueda de prensa",
+        message:
+          kind === "pre"
+            ? "Sincroniza el calendario en EA FC 25 para tener un próximo partido sobre el que hablar."
+            : "Todavía no hay un resultado registrado sobre el que hacer la rueda post-partido.",
+      });
+      return;
+    }
+    setPressBusy(true);
+    try {
+      const view = await invoke<PressView>("start_press_conference", { input });
+      setPressView(view);
+    } catch (err) {
+      setNoticeModal({
+        tone: "error",
+        title: "No se pudo abrir la rueda de prensa",
+        message: String(err),
+      });
+    } finally {
+      setPressBusy(false);
+    }
+  }
+
   useEffect(() => {
     careerOpenRef.current = Boolean(overview);
     matchSyncSeasonRef.current = getCurrentSeasonLabel();
@@ -959,6 +1089,7 @@ export function App() {
       refreshInbox();
       refreshNews();
       refreshTalkDeltas();
+      refreshPressDeltas();
       refreshPromises();
       refreshInjuries();
       refreshTransferHistory();
@@ -1009,6 +1140,8 @@ export function App() {
       setPerfOvr([]);
       setNewsItems([]);
       setTalkDeltas([]);
+      setPressDeltas([]);
+      setPressView(null);
       setPriorClubStatsMap(new Map());
       setMedicalProfilesMap(new Map());
       lastTeamIdRef.current = null;
@@ -1707,6 +1840,8 @@ export function App() {
     setSeasonArchive([]);
     setNewsItems([]);
     setTalkDeltas([]);
+    setPressDeltas([]);
+    setPressView(null);
     setDetailPlayer(null);
     setSquadOrder([]);
     setFormation("4-3-3");
@@ -2751,6 +2886,18 @@ export function App() {
                 label: "Fichajes",
                 badge: pendingTransfers.length > 0 ? pendingTransfers.length : null,
                 title: "HUB de Fichajes y Mercado",
+              },
+              {
+                id: "scouting",
+                short: "OJ",
+                label: "Ojeo",
+                title: "Ojeadores e informes",
+              },
+              {
+                id: "academy",
+                short: "AC",
+                label: "Academia",
+                title: "Cantera y promoción al primer equipo",
               },
               {
                 id: "club_info",
@@ -4482,6 +4629,27 @@ export function App() {
                     </ul>
                   )}
                 </div>
+                <div className="card form-stack" style={{ marginTop: 14 }}>
+                  <div className="squad-toolbar">
+                    <h3 className="profile-section-title" style={{ margin: 0 }}>🎙 Rueda de prensa</h3>
+                    <span className="muted" style={{ fontSize: "0.82rem" }}>
+                      {pressDeltas.length > 0
+                        ? `Última: Directiva ${pressDeltas[0].board_delta >= 0 ? "+" : ""}${pressDeltas[0].board_delta} · Afición ${pressDeltas[0].fans_delta >= 0 ? "+" : ""}${pressDeltas[0].fans_delta} · Vestuario ${pressDeltas[0].squad_delta >= 0 ? "+" : ""}${pressDeltas[0].squad_delta}`
+                        : "Tus respuestas mueven Directiva, Afición y Vestuario."}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button type="button" disabled={pressBusy} onClick={() => startPressConference("pre")}>
+                      Previa del próximo partido
+                    </button>
+                    <button type="button" className="btn-secondary" disabled={pressBusy} onClick={() => startPressConference("post")}>
+                      Post-partido (último resultado)
+                    </button>
+                  </div>
+                  <small className="muted">
+                    Una por partido y tipo: las preguntas salen de tu rival, racha, bajas y clasificación reales.
+                  </small>
+                </div>
                 </>
               );
             })()}
@@ -4507,7 +4675,24 @@ export function App() {
             moraleScores.length > 0
               ? Math.round(moraleScores.reduce((a, b) => a + b, 0) / moraleScores.length)
               : 74;
-          const squadMood = Math.max(20, Math.min(99, avgMorale - brokenCount * 6 + keptCount * 3));
+          // Deltas de rueda de prensa con decaimiento (vida media ~14 días).
+          const pressEffect = (pick: (d: PressDeltaRow) => number) =>
+            Math.max(
+              -8,
+              Math.min(
+                8,
+                Math.round(
+                  pressDeltas.reduce(
+                    (acc, d) => acc + pick(d) * Math.pow(0.5, d.days_ago / 14),
+                    0
+                  )
+                )
+              )
+            );
+          const squadMood = Math.max(
+            20,
+            Math.min(99, avgMorale - brokenCount * 6 + keptCount * 3 + pressEffect((d) => d.squad_delta))
+          );
           const leagueScoreBonus = userStanding
             ? userStanding.pos <= 2
               ? 14
@@ -4517,10 +4702,16 @@ export function App() {
                   ? -12
                   : 0
             : 0;
-          const boardMood = Math.max(20, Math.min(99, 72 + leagueScoreBonus - brokenCount * 4));
+          const boardMood = Math.max(
+            20,
+            Math.min(99, 72 + leagueScoreBonus - brokenCount * 4 + pressEffect((d) => d.board_delta))
+          );
           const fansMood = Math.max(
             20,
-            Math.min(99, Math.round((squadMood * 0.45 + boardMood * 0.55)))
+            Math.min(
+              99,
+              Math.round((squadMood * 0.45 + boardMood * 0.55)) + pressEffect((d) => d.fans_delta)
+            )
           );
           const clubObjectives = buildClubObjectives({
             leaguePosition: userStanding?.pos,
@@ -5613,7 +5804,9 @@ export function App() {
               }}
               onNavigate={(item) => {
                 const nav = newsNavTarget(item);
-                if (nav === "calendar") setActiveTab("calendar");
+                if (nav === "academy") setActiveTab("academy");
+                else if (nav === "club_info") setActiveTab("club_info");
+                else if (nav === "calendar") setActiveTab("calendar");
                 else if (nav === "market") setActiveTab("market");
                 else if (nav === "leagues") setActiveTab("leagues");
                 else if (item.ea_player_id) {
@@ -5627,6 +5820,63 @@ export function App() {
                   }
                 }
               }}
+            />
+          </section>
+        )}
+
+        {activeTab === "scouting" && (
+          <section className="panel-scroll">
+            <header className="squad-header">
+              <div>
+                <h2>Ojeo e informes</h2>
+                <p className="muted">
+                  Asigna ojeadores por liga, posición, agentes libres, promesas o contratos
+                  por expirar. Los informes salen de jugadores reales sincronizados y alimentan
+                  tu lista de objetivos.
+                </p>
+              </div>
+            </header>
+            <ScoutingView
+              inGameDate={
+                liveState?.career_date
+                  ? `${liveState.career_date.day}/${liveState.career_date.month}/${liveState.career_date.year}`
+                  : `1/8/${refYear}`
+              }
+              seasonLabel={getCurrentSeasonLabel()}
+              userTeamId={liveState?.user_team_id ?? null}
+              referenceYear={refYear}
+              leagues={leagues}
+              onOpenPlayer={(_eaPlayerId, playerName) => {
+                setSearch(playerName);
+                setActiveTab("market");
+              }}
+            />
+          </section>
+        )}
+
+        {activeTab === "academy" && (
+          <section className="panel-scroll">
+            <header className="squad-header">
+              <div>
+                <h2>Academia</h2>
+                <p className="muted">
+                  Hornadas de cantera que progresan en Touchline FC. EA no permite crear
+                  futbolistas desde el bridge: al promocionar se reutiliza un jugador
+                  existente del juego (agente libre/regen) editando su identidad.
+                </p>
+              </div>
+            </header>
+            <AcademyView
+              inGameDate={
+                liveState?.career_date
+                  ? `${liveState.career_date.day}/${liveState.career_date.month}/${liveState.career_date.year}`
+                  : `1/8/${refYear}`
+              }
+              seasonLabel={getCurrentSeasonLabel()}
+              userTeamId={liveState?.user_team_id ?? null}
+              userTeamName={liveState?.user_team_name ?? overview.career_name ?? "Mi Club"}
+              referenceYear={refYear}
+              sendBridgeAction={sendBridgeAction}
             />
           </section>
         )}
@@ -12200,6 +12450,20 @@ export function App() {
                   : null
               );
             }
+          }}
+        />
+      )}
+
+      {pressView && (
+        <PressConference
+          initialView={pressView}
+          seasonLabel={getCurrentSeasonLabel()}
+          userTeamName={liveState?.user_team_name ?? overview?.career_name ?? "Mi Club"}
+          onClose={() => setPressView(null)}
+          onResolved={() => {
+            refreshPressDeltas();
+            refreshInbox();
+            refreshNews();
           }}
         />
       )}

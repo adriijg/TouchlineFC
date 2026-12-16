@@ -774,3 +774,141 @@ export interface PerformanceOvrResult {
   delta: number;
   reason: string;
 }
+
+// --- Sexta pasada: rueda de prensa, ojeo y academia ---
+
+export interface PressContextInput {
+  kind: "pre" | "post" | string;
+  season_label: string;
+  in_game_date: string;
+  match_date_int: number;
+  comp_name: string;
+  opponent_name: string;
+  is_home: boolean;
+  user_team_name: string;
+  user_goals: number | null;
+  opp_goals: number | null;
+  league_position: number | null;
+  league_teams: number | null;
+  opponent_position: number | null;
+  recent_form: string;
+  injured_count: number;
+  top_scorer_name: string;
+  top_scorer_goals: number;
+  transfer_window_open: boolean | null;
+}
+
+export interface PressResolution {
+  outcome: string;
+  board_delta: number;
+  fans_delta: number;
+  squad_delta: number;
+  headline: string;
+  context_note: string;
+}
+
+export interface PressView {
+  session_id: number;
+  kind: string;
+  title: string;
+  turn: number;
+  total_turns: number;
+  mood: string;
+  transcript: ConversationLine[];
+  options: ConversationOption[];
+  blocked_reason: string | null;
+  resolution: PressResolution | null;
+  dedupe_key: string;
+}
+
+export interface PressDeltaRow {
+  board_delta: number;
+  fans_delta: number;
+  squad_delta: number;
+  days_ago: number;
+  in_game_date: string;
+  kind: string;
+}
+
+export interface Scout {
+  id: number;
+  name: string;
+  focus_type: string; // league|position|free_agents|prospects|expiring|any
+  focus_value: string;
+  judging_ability: number;
+  judging_potential: number;
+  status: string;
+  created_date: string;
+  last_report_date: string;
+  reports_count: number;
+}
+
+export interface ScoutReport {
+  id: number;
+  scout_id: number;
+  scout_name: string;
+  ea_player_id: number;
+  player_name: string;
+  team_name: string;
+  league_name: string;
+  position: string;
+  age: number | null;
+  ovr: number;
+  pot: number;
+  observed_ovr: number;
+  observed_pot: number;
+  grade: string;
+  score: number;
+  recommendation: string;
+  summary: string;
+  strengths: string;
+  concerns: string;
+  est_value: number;
+  est_wage: number;
+  contract_until: number;
+  in_game_date: string;
+  season_label: string;
+  status: string; // new|shortlisted|dismissed
+}
+
+export interface AcademyPlayer {
+  id: number;
+  first_name: string;
+  last_name: string;
+  full_name: string;
+  birth_date: string;
+  age: number;
+  position: string;
+  position_id: number;
+  nationality: string;
+  height: number;
+  weight: number;
+  preferred_foot: number;
+  skill_moves: number;
+  weak_foot: number;
+  ovr: number;
+  pot: number;
+  attributes_json: string;
+  trait_label: string;
+  status: string; // academy|promoted|released
+  intake_season: string;
+  joined_date: string;
+  last_evaluated_date: string;
+  ea_player_id: number | null;
+  promoted_date: string;
+  coach_grade: string;
+  coach_recommendation: string;
+  progress_note: string;
+}
+
+export interface AcademyEvent {
+  id: number;
+  academy_player_id: number;
+  player_name: string;
+  in_game_date: string;
+  event_type: string;
+  ovr_before: number;
+  ovr_after: number;
+  pot: number;
+  note: string;
+}

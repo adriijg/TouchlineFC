@@ -149,3 +149,10 @@ Sección dedicada al legado completo de tu partida:
 
 - [x] **Retener tras cláusula pagada:** hablar con el jugador ofreciéndole renovación inmediata (nueva cláusula incluida) o promesa de renovación registrada (90 días); decide según moral/minutos/rol/transferible/contrato/mejora salarial/edad-ambición/salto al comprador, sin reroll. Buzón + noticia + moral efectiva reutilizando sistemas existentes.
 
+
+## Sexta pasada (2026-12-16, rama `muse`, pendiente de probar en EA FC 25)
+
+- [x] **Rueda de prensa pre/post partido:** conversaciones por turnos con la prensa desde contexto real (rival, clasificación, racha, bajas, goleador, mercado); deltas Directiva/Afición/Vestuario con decaimiento en Club, Buzón + titular en Noticias, una por partido y tipo, reanudable sin reroll.
+- [x] **Ojeo con informes:** ojeadores asignables por liga/posición/agentes libres/promesas/contratos por expirar; informes sobre jugadores reales sincronizados con OVR/POT estimados según capacidad del ojeador, nota A–E, recomendación y lista de objetivos enlazada al mercado.
+- [x] **Academia/canteranos:** hornada por temporada en BD propia con progresión e informes del entrenador. Límite honesto: EA no permite crear futbolistas desde el bridge; la promoción reutiliza un agente libre/regen existente editando su identidad vía `transfer_player` + `edit_player` (a probar en casa).
+- [~] **Pendientes honestos:** probar en EA FC 25 la promoción de canteranos (transfer+edit sobre agente libre), calibrar deltas de prensa y error de ojeo en partida real, y enlace completo `cargo test` en máquina con librerías GTK/WebKit.

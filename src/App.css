@@ -3377,3 +3377,15 @@ tr.drag-over-row {
 .conversation-resolution.outcome-negative,
 .conversation-resolution.outcome-leaves { border-color: rgba(248, 113, 113, 0.55); }
 .conversation-error { color: #f87171; margin: 0; }
+
+/* Rueda de prensa (sexta pasada) */
+.press-headline { margin: 6px 0; font-size: 1.02rem; line-height: 1.35; }
+.press-deltas { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 2px; }
+.press-deltas span {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.82rem;
+  font-weight: 800;
+}

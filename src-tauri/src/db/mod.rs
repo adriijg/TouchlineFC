@@ -540,6 +540,121 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         CREATE INDEX IF NOT EXISTS idx_news_season_date ON news_items(season_label, date_int DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_news_unread ON news_items(is_read, importance);
         CREATE INDEX IF NOT EXISTS idx_news_category ON news_items(category, date_int DESC);
+
+        -- Rueda de prensa pre/post partido (sexta pasada). Una por partido y
+        -- tipo (dedupe_key); estado+transcripción JSON para reanudar sin
+        -- reroll; deltas consumidos en Directiva/Afición/Vestuario con
+        -- decaimiento, igual que la moral efectiva de las charlas.
+        CREATE TABLE IF NOT EXISTS press_conferences (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dedupe_key TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            season_label TEXT NOT NULL,
+            in_game_date TEXT NOT NULL DEFAULT '',
+            match_date_int INTEGER NOT NULL DEFAULT 0,
+            comp_name TEXT NOT NULL DEFAULT '',
+            opponent_name TEXT NOT NULL DEFAULT '',
+            is_home INTEGER NOT NULL DEFAULT 1,
+            user_goals INTEGER,
+            opp_goals INTEGER,
+            outcome TEXT NOT NULL DEFAULT 'in_progress',
+            board_delta INTEGER NOT NULL DEFAULT 0,
+            fans_delta INTEGER NOT NULL DEFAULT 0,
+            squad_delta INTEGER NOT NULL DEFAULT 0,
+            headline TEXT NOT NULL DEFAULT '',
+            transcript_json TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_press_season ON press_conferences(season_label, match_date_int DESC);
+
+        -- Ojeo con informes (sexta pasada): ojeadores asignables e informes
+        -- sobre jugadores reales sincronizados; un informe por
+        -- ojeador+jugador+temporada (se actualiza, conserva objetivo).
+        CREATE TABLE IF NOT EXISTS scouts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            focus_type TEXT NOT NULL DEFAULT 'any',
+            focus_value TEXT NOT NULL DEFAULT '',
+            judging_ability INTEGER NOT NULL DEFAULT 10,
+            judging_potential INTEGER NOT NULL DEFAULT 10,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_date TEXT NOT NULL DEFAULT '',
+            last_report_date TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS scout_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scout_id INTEGER NOT NULL REFERENCES scouts(id) ON DELETE CASCADE,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL DEFAULT '',
+            team_name TEXT NOT NULL DEFAULT '',
+            league_name TEXT NOT NULL DEFAULT '',
+            position TEXT NOT NULL DEFAULT '',
+            age INTEGER,
+            ovr INTEGER NOT NULL DEFAULT 0,
+            pot INTEGER NOT NULL DEFAULT 0,
+            observed_ovr INTEGER NOT NULL DEFAULT 0,
+            observed_pot INTEGER NOT NULL DEFAULT 0,
+            grade TEXT NOT NULL DEFAULT 'C',
+            score INTEGER NOT NULL DEFAULT 0,
+            recommendation TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            strengths TEXT NOT NULL DEFAULT '',
+            concerns TEXT NOT NULL DEFAULT '',
+            est_value INTEGER NOT NULL DEFAULT 0,
+            est_wage INTEGER NOT NULL DEFAULT 0,
+            contract_until INTEGER NOT NULL DEFAULT 0,
+            in_game_date TEXT NOT NULL DEFAULT '',
+            season_label TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'new',
+            UNIQUE(scout_id, ea_player_id, season_label)
+        );
+        CREATE INDEX IF NOT EXISTS idx_scout_reports_status ON scout_reports(status, score DESC);
+        CREATE INDEX IF NOT EXISTS idx_scout_reports_player ON scout_reports(ea_player_id);
+
+        -- Academia/canteranos (sexta pasada): viven SOLO en Touchline; EA no
+        -- permite crear futbolistas desde el bridge. La promoción reutiliza
+        -- un jugador existente del juego (agente libre/regen) editándolo vía
+        -- transfer_player+edit_player y enlaza su ea_player_id aquí.
+        CREATE TABLE IF NOT EXISTS academy_players (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            first_name TEXT NOT NULL DEFAULT '',
+            last_name TEXT NOT NULL DEFAULT '',
+            full_name TEXT NOT NULL,
+            birth_date TEXT NOT NULL DEFAULT '',
+            position TEXT NOT NULL DEFAULT '',
+            position_id INTEGER NOT NULL DEFAULT 14,
+            nationality TEXT NOT NULL DEFAULT '',
+            height INTEGER NOT NULL DEFAULT 175,
+            weight INTEGER NOT NULL DEFAULT 68,
+            preferred_foot INTEGER NOT NULL DEFAULT 1,
+            skill_moves INTEGER NOT NULL DEFAULT 2,
+            weak_foot INTEGER NOT NULL DEFAULT 3,
+            ovr INTEGER NOT NULL DEFAULT 55,
+            pot INTEGER NOT NULL DEFAULT 75,
+            attributes_json TEXT NOT NULL DEFAULT '{}',
+            trait_label TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'academy',
+            intake_season TEXT NOT NULL DEFAULT '',
+            joined_date TEXT NOT NULL DEFAULT '',
+            last_evaluated_date TEXT NOT NULL DEFAULT '',
+            ea_player_id INTEGER,
+            promoted_date TEXT NOT NULL DEFAULT '',
+            coach_grade TEXT NOT NULL DEFAULT 'C',
+            coach_recommendation TEXT NOT NULL DEFAULT '',
+            progress_note TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_academy_status ON academy_players(status, pot DESC);
+        CREATE TABLE IF NOT EXISTS academy_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            academy_player_id INTEGER NOT NULL REFERENCES academy_players(id) ON DELETE CASCADE,
+            in_game_date TEXT NOT NULL DEFAULT '',
+            event_type TEXT NOT NULL,
+            ovr_before INTEGER NOT NULL DEFAULT 0,
+            ovr_after INTEGER NOT NULL DEFAULT 0,
+            pot INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_academy_events_player ON academy_events(academy_player_id, id DESC);
         ",
     )?;
 
