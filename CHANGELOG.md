@@ -3,6 +3,17 @@
 Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores de **Touchline FC** se documentan en este archivo siguiendo el formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
 ## [Unreleased]
+### Añadido (segunda pasada, pendiente de probar en EA FC 25)
+- **Hablar con el jugador, perfil de club, eliminatorias, archivo de temporadas, récords corregidos y motores experimentales apagables** (simulación otras ligas y OVR por rendimiento, solo vista previa).
+- **Avisos de buzón:** sanciones por acumulación, resumen post-partido y respuestas de charlas.
+- **Actas:** estructura de posesión/tiros/eventos preparada; sin datos del bridge se muestra como tal, sin inventar.
+- **Formaciones:** 3-4-2-1 y 4-3-1-2 añadidas; pizarra valida idea, avisa fuera de posición y resto de banquillo.
+
+### Corregido (segunda pasada)
+- **Bridge Lua:** `safe_first_record` antes de uso, comandos con `pcall`+ack de error, fitness sin capar a 80, escritura JSON atómica segura, links sin duplicar, validación de rangos/tipos y `is_played` unificado.
+- **Rust:** migraciones versionadas (`user_version`), sin campeones ficticios, pendientes que no se marcan ejecutados si el bridge falla, IDs de comando únicos con lock, validación general y fechas civiles reales.
+- **Frontend:** posiciones EA 0–27 completas, dorsales 1–25 sin duplicados, no registrar operaciones si el envío falla, sin doble aviso ACK, fuga de estado entre equipos/partidas, balance de carrera solo de tu club, mercado/próximos partidos unificados, buzón que no marca aceptado si falla, bloqueo de fichar/ceder a jugador propio o cesión de agente libre, xG estimado marcado ≈, editor que no inventa atributos, enlace de partidos por fecha+equipos+competición y modal con scroll.
+
 ### Añadido
 - **Centro de mando estilo Football Manager en Inicio · HUB (`src/App.tsx`, `src/App.css`, `src/utils/managerInsights.ts`):** tarjetas de próximo partido, posición, presupuesto/mercado y alertas; agenda con los próximos 5 partidos; estado y cuenta atrás de la ventana de fichajes; panel de problemas con apercibidos, contratos por expirar, descontentos, lesiones y promesas por vencer.
 - **Objetivos y confianza del Club (`src/App.tsx`, `src/App.css`, `src/utils/managerInsights.ts`):** barras de confianza de Directiva, Afición y Vestuario y objetivos calculados desde clasificación, economía, promesas y moral sincronizadas. Son una capa de Touchline FC y no sustituyen a los objetivos internos de EA FC 25.

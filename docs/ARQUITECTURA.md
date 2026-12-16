@@ -4,7 +4,7 @@
 **Touchline FC** es una aplicación de escritorio portátil para Windows (estilo *Football Manager*) que convierte el **Modo Carrera de EA FC 25** en un simulador de fútbol más denso, realista y personalizable.
 
 **EA FC 25** actúa como motor de partidos, competiciones y generación visual (*regens*, caras, gráficos de liga/Europa), mientras que **Touchline FC** gobierna desde fuera:
-- **Dificultad dinámica por rival y contexto** (ajustando parámetros del motor en caliente con `GameplayAttribulator` y fatiga/atributos pre-partido).
+- **Dificultad dinámica por rival y contexto** *(diseño futuro, no implementado)*: ajustaría parámetros con `GameplayAttribulator` y fatiga pre-partido cuando exista API validada en el juego.
 - **Economía y Fair Play Financiero reales** (contabilidad propia en SQLite que sincroniza presupuestos en el juego).
 - **Progresión y declive controlados** (curvas realistas por minutos, rendimiento y edad frente al crecimiento arcade nativo).
 - **Historial ilimitado y mundo vivo completo** (registro permanente en SQLite de temporadas, traspasos, premios y simulación en paralelo de las ligas que el juego no detalla).
@@ -29,9 +29,7 @@
 La comunicación es **File-based IPC (JSON compartidos)** acoplada a los eventos nativos de `CareerModeEvent` validados en Fase 0:
 
 - **Directorio compartido:** `%USERPROFILE%\Documents\TouchlineFC\bridge\`
-- **Flujo Pre-Partido (`ABOUT_TO_ENTER_PREMATCH`):**
-  1. Rust calcula fatiga acumulada, moral y modificadores de dificultad dinámica según rival, localía e importancia del encuentro, escribiendo `match_setup.json`.
-  2. El puente Lua lee `match_setup.json` e inyecta en memoria ajustes de `GameplayAttribulator`, `SetPlayerFitness(pid, val)` y modificadores temporales de atributos.
+- **Flujo Pre-Partido (`ABOUT_TO_ENTER_PREMATCH`):** hoy el bridge reaplica fitness de lesionados activos (clamp 5–95) y parámetros de lesión validados. `match_setup.json` y la dificultad dinámica son **diseño futuro no implementado**: existen schemas de ejemplo en `bridge-lua/schemas/`, pero ningún flujo los genera ni los consume en producción.
 - **Flujo Post-Partido (`USER_MATCH_COMPLETED_IN_TOURNAMENT` / `DAY_PASSED`):**
   1. Lua extrae automáticamente estadísticas (`GetPlayersStats()`, `career_playerlastmatchhistory`, `career_playermatchratinghistory`), contratos y estado del club, escribiendo `match_result.json` y `career_state.json`.
   2. Rust detecta los cambios en `bridge/`, ingesta las actas en SQLite, simula las estadísticas de las ligas IA y actualiza presupuestos/desarrollo para el siguiente bloque.
@@ -71,7 +69,7 @@ Regla fundamental: **Desacoplar los IDs internos de Touchline FC de los IDs de E
 ### Fase 2: UI HUB, Mercado y Motor de Negociación *(En progreso — `v0.3.0-alpha`)*
 1. HUB principal completo (`Mi Club`, `Plantilla`, `HUB de Fichajes` con filtros tipo SoFIFA, `Ligas y Equipos`, `Reglas y Assets`) y gestión de carreras.
 2. Motor de negociación realista en 2 fases (`src-tauri/src/engine/transfers.rs`) con cooldown de 5 días, agentes libres sin coste de traspaso y descuento real del presupuesto en EA FC 25.
-3. Pendiente en Fase 2: simulador en paralelo (Rust + `rayon`) para ligas IA, curvas de desarrollo/declive, fatiga/lesiones y generador dinámico de `match_setup.json`.
+3. Pendiente en Fase 2: simulador en paralelo (Rust + `rayon`) para ligas IA, curvas de desarrollo/declive, fatiga/lesiones y generador dinámico de `match_setup.json` *(diseño futuro)*.
 
 ### Fase 3: Pulido Avanzado de Mánager
 1. Dashboard táctico y de finanzas con historial multi-temporada.

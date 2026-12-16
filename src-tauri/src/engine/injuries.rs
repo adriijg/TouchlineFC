@@ -147,11 +147,13 @@ pub fn build_medical_profile(
         }
     }
 
-    let weak_zone = zone_counts
+    let mut weak_candidates: Vec<(&str, i64)> = zone_counts
         .into_iter()
         .filter(|(z, cnt)| *z != "other" && (*cnt >= 2 || (*z == "knee" && severe_knee)))
-        .max_by_key(|(_, cnt)| *cnt)
-        .map(|(z, _)| z.to_string());
+        .collect();
+    // Orden determinista: más casos primero, desempate alfabético (antes dependía del HashMap)
+    weak_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let weak_zone = weak_candidates.first().map(|(z, _)| z.to_string());
 
     // Aprendizaje real a partir del historial de la carrera
     let history_mult = if total == 0 {
@@ -246,7 +248,7 @@ pub fn compute_player_injury_risk_pct(
     in_game_date: &str,
 ) -> f64 {
     let apps = p.apps.unwrap_or(0).max(0);
-    let mins = p.minutes_played.unwrap_or(apps * 78).max(0);
+    let mins = p.minutes_played.unwrap_or_else(|| apps.saturating_mul(78)).max(0);
     let avg_mins = if apps > 0 { (mins as f64) / (apps as f64) } else { 0.0 };
 
     // Base diaria muy contenida: si no juega apenas hay riesgo; si lo juega todo sube de forma realista
@@ -379,12 +381,12 @@ pub fn simulate_realistic_injuries(
         by_load.sort_by(|a, b| {
             let ha = by_pid_history.get(&a.playerid).map(|v| v.len() as i64).unwrap_or(0);
             let hb = by_pid_history.get(&b.playerid).map(|v| v.len() as i64).unwrap_or(0);
-            let la = a.recent_minutes_14d.unwrap_or(0) * 3
-                + a.minutes_played.unwrap_or(a.apps.unwrap_or(0) * 78)
-                + ha * 180;
-            let lb = b.recent_minutes_14d.unwrap_or(0) * 3
-                + b.minutes_played.unwrap_or(b.apps.unwrap_or(0) * 78)
-                + hb * 180;
+            let la = a.recent_minutes_14d.unwrap_or(0).saturating_mul(3)
+                .saturating_add(a.minutes_played.unwrap_or_else(|| a.apps.unwrap_or(0).saturating_mul(78)))
+                .saturating_add(ha.saturating_mul(180));
+            let lb = b.recent_minutes_14d.unwrap_or(0).saturating_mul(3)
+                .saturating_add(b.minutes_played.unwrap_or_else(|| b.apps.unwrap_or(0).saturating_mul(78)))
+                .saturating_add(hb.saturating_mul(180));
             lb.cmp(&la)
         });
         let top_pool = by_load.len().min(6);

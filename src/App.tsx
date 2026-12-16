@@ -37,7 +37,11 @@ import type {
   PlayerSeasonHistoryRow,
   PlayedMatchRow,
   PriorClubSeasonStat,
+  PerformanceOvrResult,
   RushRecoveryResponse,
+  SeasonArchiveRow,
+  SimPlayerStats,
+  TalkResult,
   TeamSummary,
 } from "./types/career";
 import {
@@ -50,6 +54,13 @@ import {
   posIdToLabel,
 } from "./utils/media";
 import { TacticalPitch } from "./components/TacticalPitch";
+import {
+  assignJerseys1To25,
+  buildCareerRecords,
+  buildKnockoutTies,
+  FORMATIONS,
+  isValidFormation,
+} from "./utils/footballLogic";
 import {
   buildClubObjectives,
   buildSquadAlerts,
@@ -78,16 +89,6 @@ type SquadSortKey =
 
 const B_TEAM_EA_ID = 112_264;
 
-const FORMATIONS: Record<string, string[]> = {
-  "4-3-3": ["POR", "LD", "DFC", "DFC", "LI", "MCD", "MC", "MC", "ED", "DC", "EI"],
-  "4-4-2": ["POR", "LD", "DFC", "DFC", "LI", "MD", "MC", "MC", "MI", "DC", "DC"],
-  "4-2-3-1": ["POR", "LD", "DFC", "DFC", "LI", "MCD", "MCD", "ED", "MCO", "EI", "DC"],
-  "4-5-1": ["POR", "LD", "DFC", "DFC", "LI", "MD", "MC", "MCO", "MC", "MI", "DC"],
-  "3-5-2": ["POR", "DFC", "DFC", "DFC", "CAD", "MCD", "MC", "MCO", "CAI", "DC", "DC"],
-  "5-3-2": ["POR", "CAD", "DFC", "DFC", "DFC", "CAI", "MC", "MC", "MC", "DC", "DC"],
-  "3-4-3": ["POR", "DFC", "DFC", "DFC", "MD", "MC", "MC", "MI", "ED", "DC", "EI"],
-  "4-1-4-1": ["POR", "LD", "DFC", "DFC", "LI", "MCD", "MD", "MC", "MC", "MI", "DC"],
-};
 
 function buildFormationOrder(
   squad: LiveSquadPlayer[],
@@ -471,6 +472,12 @@ export function App() {
   const [cachedFixtures, setCachedFixtures] = useState<LiveFixture[]>([]);
   const [cachedStandings, setCachedStandings] = useState<LiveLeagueStanding[]>([]);
   const [selectedPlayedMatch, setSelectedPlayedMatch] = useState<PlayedMatchRow | null>(null);
+  const [seasonArchive, setSeasonArchive] = useState<SeasonArchiveRow[]>([]);
+  const [talkBusy, setTalkBusy] = useState(false);
+  const [enginesEnabled, setEnginesEnabled] = useState(false);
+  const [simStats, setSimStats] = useState<SimPlayerStats[]>([]);
+  const [perfOvr, setPerfOvr] = useState<PerformanceOvrResult[]>([]);
+  const lastTeamIdRef = useRef<number | null>(null);
   const [calCtxMenu, setCalCtxMenu] = useState<{
     x: number;
     y: number;
@@ -901,20 +908,28 @@ export function App() {
     const infiltratedIds = activeInjuries
       .filter((inj) => inj.is_infiltrated)
       .map((inj) => inj.ea_player_id);
+    const toReturnInt = (d: string) => {
+      const m = /^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s*$/.exec(d ?? "");
+      return m ? Number(m[3]) * 10000 + Number(m[2]) * 100 + Number(m[1]) : 0;
+    };
+    const stillActive = nonInfiltratedActive.filter(
+      (inj) => inj.fitness_impact > 0 && inj.fitness_impact < 80
+    );
     const updates = overrideUpdates ?? [
-      ...nonInfiltratedActive.map((inj) => ({
+      ...stillActive.map((inj) => ({
         ea_player_id: inj.ea_player_id,
-        fitness: Math.max(5, Math.min(80, inj.fitness_impact || 5)),
+        fitness: Math.max(5, Math.min(95, inj.fitness_impact)),
       })),
       ...infiltratedIds.map((pid) => ({ ea_player_id: pid, fitness: 95 })),
       ...recoveredIds.map((pid) => ({ ea_player_id: pid, fitness: 95 })),
     ];
-    if (updates.length === 0 && nonInfiltratedActive.length === 0) return;
+    if (updates.length === 0 && stillActive.length === 0) return;
     const ok = await sendBridgeAction("set_fitness_batch", {
       updates,
-      active_injuries: nonInfiltratedActive.map((inj) => ({
+      active_injuries: stillActive.map((inj) => ({
         ea_player_id: inj.ea_player_id,
-        fitness: Math.max(5, Math.min(80, inj.fitness_impact || 5)),
+        fitness: Math.max(5, Math.min(95, inj.fitness_impact)),
+        return_date_int: toReturnInt(inj.expected_return_date),
       })),
     });
     if (ok && recoveredIds.length > 0) {
@@ -961,6 +976,18 @@ export function App() {
       })
         .then(setCachedStandings)
         .catch(() => {});
+      invoke<SeasonArchiveRow[]>("list_season_archive")
+        .then(setSeasonArchive)
+        .catch(() => setSeasonArchive([]));
+      if (liveState?.squad?.length) {
+        const cd = liveState.career_date;
+        invoke<number>("generate_sanction_alerts", {
+          squad: liveState.squad,
+          inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`,
+        })
+          .then((n) => { if (n > 0) refreshInbox(); })
+          .catch(() => {}); 
+      }
     } else {
       setInboxMessages([]);
       setSelectedInboxId(null);
@@ -972,6 +999,13 @@ export function App() {
       setCachedFixtures([]);
       setCachedStandings([]);
       setSelectedPlayedMatch(null);
+      setSeasonArchive([]);
+      setDetailPlayer(null);
+      setSquadOrder([]);
+      setFormation("4-3-3");
+      setSimStats([]);
+      setPerfOvr([]);
+      lastTeamIdRef.current = null;
     }
   }, [overview, liveState?.career_date?.year, liveState?.career_date?.month]);
 
@@ -1585,16 +1619,7 @@ export function App() {
                 : `Error: ${label}`,
             message: ev.payload.message ?? "EA FC 25 no pudo completar la operación.",
           });
-        } else if (
-          ev.payload.action !== "transfer_player" &&
-          ev.payload.action !== "loan_player"
-        ) {
-          setNoticeModal({
-            tone: "success",
-            title: label,
-            message: ev.payload.message ?? "Operación completada en EA FC 25.",
-          });
-        }
+        } // éxito: solo feedback del bridge, sin doble aviso modal
       }
     });
 
@@ -1856,19 +1881,32 @@ export function App() {
     : null;
 
   useEffect(() => {
+    const tid = liveState?.user_team_id ?? null;
+    if (tid !== lastTeamIdRef.current) {
+      lastTeamIdRef.current = tid;
+      setSquadOrder([]);
+      setFormation("4-3-3");
+      setDetailPlayer(null);
+      setSelectedPlayedMatch(null);
+      setSquadSort(null);
+    }
     if (!teamStorageKey) return;
     try {
       const savedForm = localStorage.getItem(`${teamStorageKey}_formation`);
-      if (savedForm && FORMATIONS[savedForm]) setFormation(savedForm);
+      if (savedForm && isValidFormation(savedForm)) setFormation(savedForm);
       const savedOrder = localStorage.getItem(`${teamStorageKey}_order`);
       if (savedOrder) {
         const parsed = JSON.parse(savedOrder);
-        if (Array.isArray(parsed)) setSquadOrder(parsed);
+        if (Array.isArray(parsed)) {
+          const squadIds = new Set((liveState?.squad ?? []).map((pl) => pl.playerid));
+          const clean = [...new Set(parsed.filter((x) => Number.isInteger(x) && squadIds.has(x)))];
+          if (clean.length > 0) setSquadOrder(clean);
+        }
       }
     } catch {
       // ignore storage error
     }
-  }, [teamStorageKey]);
+  }, [teamStorageKey, liveState?.squad]);
 
   const orderedSquad = useMemo(() => {
     const raw = liveState?.squad ?? [];
@@ -2007,7 +2045,7 @@ export function App() {
       if (cmp !== 0) return cmp * mult;
       return a.squadIdx - b.squadIdx;
     });
-  }, [orderedSquad, squadSort, activeInjuriesMap]);
+  }, [orderedSquad, squadSort, activeInjuriesMap, priorClubStatsMap]);
 
   function handleDropPlayer(targetPid: number) {
     if (dragPlayerId === null || dragPlayerId === targetPid) {
@@ -2044,71 +2082,36 @@ export function App() {
 
   async function handleAutoAssignJerseys125() {
     if (orderedSquad.length === 0) return;
-    const first25 = orderedSquad.slice(0, 25);
-    const reserves = orderedSquad.slice(25);
-    const gkSlots = [1, 13, 25];
-    const used = new Set<number>();
-    const updates: { ea_player_id: number; jersey: number }[] = [];
-
-    for (const p of first25) {
-      if (posIdToLabel(p.position_id) === "POR") {
-        const num = gkSlots.find((n) => !used.has(n));
-        if (num !== undefined) {
-          used.add(num);
-          updates.push({ ea_player_id: p.playerid, jersey: num });
-        }
-      }
-    }
-
-    const outfieldPool = Array.from({ length: 25 }, (_, i) => i + 1).filter(
-      (n) => n !== 1 && n !== 13 && !used.has(n)
+    const first25 = assignJerseys1To25(orderedSquad);
+    const used = new Set(first25.values());
+    const updates: { ea_player_id: number; jersey: number }[] = [...first25.entries()].map(
+      ([ea_player_id, jersey]) => ({ ea_player_id, jersey })
     );
-    for (const p of first25) {
-      if (!updates.some((u) => u.ea_player_id === p.playerid)) {
-        const num = outfieldPool.shift();
-        if (num !== undefined) {
-          used.add(num);
-          updates.push({ ea_player_id: p.playerid, jersey: num });
-        }
-      }
-    }
-
     let resNum = 26;
-    for (const p of reserves) {
+    for (const pl of orderedSquad) {
+      if (first25.has(pl.playerid)) continue;
       while (used.has(resNum)) resNum += 1;
       used.add(resNum);
-      updates.push({ ea_player_id: p.playerid, jersey: resNum });
+      updates.push({ ea_player_id: pl.playerid, jersey: resNum });
       resNum += 1;
     }
-
+    const ok = await sendBridgeAction("set_jersey_number", { updates });
+    if (!ok) return;
     const mapById = new Map(updates.map((u) => [u.ea_player_id, u.jersey]));
     setLiveState((prev) =>
       prev
-        ? {
-            ...prev,
-            squad: prev.squad.map((sp) =>
-              mapById.has(sp.playerid) ? { ...sp, jersey: mapById.get(sp.playerid)! } : sp
-            ),
-          }
+        ? { ...prev, squad: prev.squad.map((sp) => mapById.has(sp.playerid) ? { ...sp, jersey: mapById.get(sp.playerid)! } : sp) }
         : prev
     );
     await invoke("update_player_jerseys_in_db", {
       updates: updates.map((u) => [u.ea_player_id, u.jersey]),
     }).catch(() => {});
     setMarketRefreshTick((t) => t + 1);
-    const ok = await sendBridgeAction("set_jersey_number", { updates });
-    if (ok) {
-      setNoticeModal({
-        tone: "success",
-        title: "Dorsales asignados (Regla 1–25)",
-        message: `Se han asignado ${updates.length} dorsales respetando las 25 fichas del primer equipo.`,
-        details: [
-          "Porteros del primer equipo: 1, 13 (y 25 si hay 3.º portero).",
-          "Jugadores de campo: dorsales 2–25 (nunca 1 ni 13).",
-          "Resto de plantilla: dorsales desde el 26 en adelante.",
-        ],
-      });
-    }
+    setNoticeModal({
+      tone: "success",
+      title: "Dorsales 1–25: orden enviada",
+      message: `Orden enviada a EA FC 25 con ${updates.length} dorsales (25 fichas sin duplicados, resto desde el 26). Haz clic o navega en el juego para aplicarla; el aviso del bridge confirmará el resultado.`,
+    });
   }
 
   async function openSquadPlayerProfile(p: LiveSquadPlayer) {
@@ -2191,7 +2194,47 @@ export function App() {
     }
   }
 
+  async function handleTalkToPlayer(eaPlayerId: number, playerName: string, talkType: string) {
+    const cd = liveState?.career_date;
+    setTalkBusy(true);
+    try {
+      const res = await invoke<TalkResult>("talk_to_player", {
+        eaPlayerId,
+        playerName,
+        talkType,
+        inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`,
+        squad: liveState?.squad ?? [],
+      });
+      setNoticeModal({
+        tone: res.morale_delta >= 0 ? "success" : "warning",
+        title: `Charla con ${playerName}`,
+        message: res.reply,
+        details: [
+          res.message,
+          `Impacto moral estimado: ${res.morale_delta >= 0 ? "+" : ""}${res.morale_delta}. La respuesta queda en el Buzón.`,
+        ],
+      });
+      await refreshInbox();
+      await refreshPromises();
+    } catch (err) {
+      setNoticeModal({ tone: "error", title: "No se pudo hablar con el jugador", message: String(err) });
+    } finally {
+      setTalkBusy(false);
+    }
+  }
+
   async function startTransferNegotiation(p: PlayerRow) {
+    if (
+      (liveState?.user_team_id && p.ea_team_id === liveState.user_team_id) ||
+      (p.ea_player_id && (liveState?.squad ?? []).some((sp) => sp.playerid === p.ea_player_id))
+    ) {
+      setNoticeModal({
+        tone: "warning",
+        title: "Jugador de tu plantilla",
+        message: `${p.full_name} ya es de tu club: no puedes ficharlo ni pedir su cesión. Para renovarle usa «Renovar» desde Plantilla.`,
+      });
+      return;
+    }
     if (isManagingNationalTeam) {
       setNoticeModal({
         tone: "warning",
@@ -2383,11 +2426,11 @@ export function App() {
   const squadStats = useMemo(() => {
     const sq = liveState?.squad ?? [];
     if (sq.length === 0) return { avgOvr: 0, avgPot: 0, transferListed: 0, loanListed: 0 };
-    const sumOvr = sq.reduce((acc, p) => acc + (p.ovr ?? 0), 0);
-    const sumPot = sq.reduce((acc, p) => acc + (p.pot ?? 0), 0);
+    const ovrs = sq.map((p) => p.ovr).filter((v): v is number => typeof v === "number" && v > 0);
+    const pots = sq.map((p) => p.pot).filter((v): v is number => typeof v === "number" && v > 0);
     return {
-      avgOvr: Math.round((sumOvr / sq.length) * 10) / 10,
-      avgPot: Math.round((sumPot / sq.length) * 10) / 10,
+      avgOvr: ovrs.length ? Math.round((ovrs.reduce((a, b) => a + b, 0) / ovrs.length) * 10) / 10 : 0,
+      avgPot: pots.length ? Math.round((pots.reduce((a, b) => a + b, 0) / pots.length) * 10) / 10 : 0,
       transferListed: sq.filter((p) => p.transfer_listed).length,
       loanListed: sq.filter((p) => p.loan_listed).length,
     };
@@ -2765,7 +2808,7 @@ export function App() {
                         for (const grp of ATTRIBUTE_GROUPS) {
                           for (const it of grp.items) {
                             const v = parsedAttributes[it.key];
-                            baseAttrs[it.key] = typeof v === "number" ? v : (liveDetail?.ovr ?? detailPlayer.ovr ?? 65);
+                            if (typeof v === "number") baseAttrs[it.key] = v;
                           }
                         }
                         const labelToPosId: Record<string, number> = {
@@ -2825,6 +2868,23 @@ export function App() {
                         >
                           Renovar
                         </button>
+                        {([
+                          ["motivate", "Motivar"],
+                          ["praise", "Felicitar"],
+                          ["warn", "Advertir"],
+                          ["promise_minutes", "Prometer minutos"],
+                          ["discuss_exit", "Hablar de su salida"],
+                        ] as const).map(([kind, label]) => (
+                          <button
+                            key={kind}
+                            type="button"
+                            className="btn-secondary"
+                            disabled={talkBusy}
+                            onClick={() => handleTalkToPlayer(liveDetail.playerid, liveDetail.name ?? detailPlayer.full_name, kind)}
+                          >
+                            {label}
+                          </button>
+                        ))}
                         <button
                           type="button"
                           className="btn-secondary"
@@ -2878,11 +2938,13 @@ export function App() {
                         <button
                           type="button"
                           className="btn-danger"
-                          onClick={() =>
-                            sendBridgeAction("release_player", {
-                              ea_player_id: liveDetail.playerid,
-                            })
-                          }
+                          onClick={() => {
+                            if (window.confirm(`¿Liberar a ${liveDetail.name ?? detailPlayer.full_name}? Se enviará la orden a EA FC 25.`)) {
+                              sendBridgeAction("release_player", {
+                                ea_player_id: liveDetail.playerid,
+                              });
+                            }
+                          }}
                         >
                           Liberar jugador
                         </button>
@@ -2918,6 +2980,10 @@ export function App() {
                                   "Puedes revisarlo o cancelarlo desde HUB de Fichajes → Historial.",
                                 ],
                               });
+                              return;
+                            }
+                            if (!detailPlayer.ea_team_id || detailPlayer.ea_team_id === 111592 || detailPlayer.ea_team_id === 131368 || detailPlayer.team_name.toLowerCase().includes("agente")) {
+                              setNoticeModal({ tone: "warning", title: "Agente libre", message: "Un agente libre no se puede pedir cedido: fíchalo directamente." });
                               return;
                             }
                             setTransferModal({
@@ -3265,7 +3331,7 @@ export function App() {
                           </div>
                           <div className="live-stat-card">
                             <span>xG</span>
-                            <strong>{scoped.xg.toFixed(2)}</strong>
+                            <strong>{typeof liveDetail?.xg === "number" ? scoped.xg.toFixed(2) : `≈${scoped.xg.toFixed(2)}`}</strong>
                           </div>
                           <div className="live-stat-card">
                             <span>Nota</span>
@@ -4370,6 +4436,16 @@ export function App() {
               </div>
 
               <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>Perfil e identidad del club</h3>
+                <div className="fm-records-grid">
+                  <div><span>Estadio / capacidad</span><strong>Sin datos del bridge</strong><small>El bridge Lua no expone estadio ni aforo; no se inventan.</small></div>
+                  <div><span>Masa salarial anual aprox.</span><strong>{weeklyWages > 0 ? formatMoney(weeklyWages * 52) : "—"}</strong><small>{weeklyWages > 0 ? `${formatMoney(weeklyWages)}/semana sincronizada` : "Sin salarios sincronizados"}</small></div>
+                  <div><span>Trofeos (sync actual)</span><strong>{liveState?.comp_progress?.filter((c) => c.won_trophy).length ?? 0}</strong><small>{liveState?.comp_progress?.filter((c) => c.won_trophy).map((c) => c.comp_name).join(" · ") || "Sin trofeos en la sincronización"}</small></div>
+                  <div><span>Últimas temporadas archivadas</span><strong>{seasonArchive.length}</strong><small>{seasonArchive.slice(0, 3).map((r) => `${r.season_label}: ${r.league_pos ? `#${r.league_pos}` : "—"}`).join(" · ") || "Archiva desde Carrera"}</small></div>
+                </div>
+              </div>
+
+              <div className="card form-stack">
                 <h3 className="profile-section-title" style={{ margin: 0 }}>
                   Competiciones en Curso ({liveState?.comp_progress?.length ?? 0})
                 </h3>
@@ -4396,15 +4472,17 @@ export function App() {
 
         {activeTab === "career" && (() => {
           const uid = liveState?.user_team_id ?? null;
+          const records = buildCareerRecords({
+            transfers: transferHistory,
+            matches: playedMatches,
+            userTeamId: uid,
+            userTeamName: liveState?.user_team_name ?? overview.career_name,
+          });
           const clubOps = transferHistory.filter(
             (t) =>
-              t.transfer_type === "signing" ||
-              t.transfer_type === "sale" ||
-              t.transfer_type === "loan_in" ||
-              t.transfer_type === "loan_out" ||
-              t.transfer_type === "free" ||
-              t.transfer_type === "release" ||
-              (uid !== null && (t.from_team_id === uid || t.to_team_id === uid))
+              (uid !== null && (t.from_team_id === uid || t.to_team_id === uid)) ||
+              t.from_team_name === (liveState?.user_team_name ?? overview.career_name) ||
+              t.to_team_name === (liveState?.user_team_name ?? overview.career_name)
           );
           const seasonMap = new Map<
             string,
@@ -4447,9 +4525,7 @@ export function App() {
           const scoredMatches = playedMatches.filter(
             (match) => match.user_goals != null && match.opp_goals != null
           );
-          const biggestWin = [...scoredMatches].sort(
-            (a, b) => (b.user_goals! - b.opp_goals!) - (a.user_goals! - a.opp_goals!)
-          )[0];
+          const biggestWin = records.biggestWin;
           const wins = scoredMatches.filter((match) => match.user_goals! > match.opp_goals!).length;
           const draws = scoredMatches.filter((match) => match.user_goals === match.opp_goals).length;
           const losses = scoredMatches.filter((match) => match.user_goals! < match.opp_goals!).length;
@@ -4594,7 +4670,57 @@ export function App() {
                   <div><span>Máximo goleador actual</span><strong>{mostGoals?.name ?? "—"}</strong><small>{mostGoals ? `${mostGoals.goals ?? 0} goles esta temporada` : "Sincroniza la plantilla"}</small></div>
                   <div><span>Máximo asistente actual</span><strong>{mostAssists?.name ?? "—"}</strong><small>{mostAssists ? `${mostAssists.assists ?? 0} asistencias esta temporada` : "Sincroniza la plantilla"}</small></div>
                   <div><span>Trofeos sincronizados</span><strong>{liveState?.comp_progress?.filter((comp) => comp.won_trophy).length ?? 0}</strong><small>{liveState?.comp_progress?.filter((comp) => comp.won_trophy).map((comp) => comp.comp_name).join(" · ") || "Sin trofeos registrados en la sincronización actual"}</small></div>
+                  <div><span>Mayor derrota</span><strong>{records.heaviestDefeat ? `${records.heaviestDefeat.user_goals}-${records.heaviestDefeat.opp_goals}` : "—"}</strong><small>{records.heaviestDefeat ? `${records.heaviestDefeat.home_team_name} vs ${records.heaviestDefeat.away_team_name}` : "Sin derrotas con acta"}</small></div>
+                  <div><span>Racha sin perder</span><strong>{records.longestUnbeaten}</strong><small>partidos con acta</small></div>
+                  <div><span>Fichaje récord</span><strong>{records.biggestSigning?.player_name ?? "—"}</strong><small>{records.biggestSigning ? formatMoney(records.biggestSigning.fee) : "Sin fichajes de tu club"}</small></div>
+                  <div><span>Venta récord</span><strong>{records.biggestSale?.player_name ?? "—"}</strong><small>{records.biggestSale ? formatMoney(records.biggestSale.fee) : "Sin ventas de tu club"}</small></div>
                 </div>
+              </div>
+              <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>Archivo de temporadas</h3>
+                <p className="muted" style={{ margin: 0 }}>Archiva la temporada actual con la clasificación sincronizada; al cambiar de temporada vuelve a archivar para cerrar el histórico. Pendiente de probar en el juego.</p>
+                <div className="squad-toolbar-group">
+                  <button type="button" onClick={async () => {
+                    const lg = (cachedStandings.length ? cachedStandings : liveState?.standings ?? []).find((x) => x.league_id === liveState?.user_league_id);
+                    const st = lg?.teams.find((t) => t.team_id === liveState?.user_team_id);
+                    try {
+                      const rows = await invoke<SeasonArchiveRow[]>("archive_season", { row: {
+                        season_label: getCurrentSeasonLabel(), user_team_name: liveState?.user_team_name ?? overview.career_name,
+                        league_name: lg?.league_name ?? "", league_pos: st?.pos ?? null,
+                        played: st?.played ?? 0, won: st?.won ?? 0, drawn: st?.drawn ?? 0, lost: st?.lost ?? 0,
+                        gf: st?.gf ?? 0, ga: st?.ga ?? 0, pts: st?.pts ?? 0,
+                        trophies: (liveState?.comp_progress ?? []).filter((c) => c.won_trophy).map((c) => c.comp_name).join(", "),
+                      }});
+                      setSeasonArchive(rows);
+                      setNoticeModal({ tone: "success", title: "Temporada archivada", message: `Archivo actualizado para ${getCurrentSeasonLabel()}.` });
+                    } catch (err) { setNoticeModal({ tone: "error", title: "No se pudo archivar", message: String(err) }); }
+                  }}>Archivar temporada actual</button>
+                </div>
+                {seasonArchive.length === 0 ? <p className="muted">Sin temporadas archivadas todavía.</p> : (
+                  <div className="table-wrap"><table className="compact-table"><thead><tr><th>Temporada</th><th>Club</th><th>Liga</th><th className="num">Pos</th><th className="num">PJ</th><th className="num">V-E-D</th><th className="num">Pts</th><th>Trofeos</th></tr></thead>
+                  <tbody>{seasonArchive.map((r) => <tr key={r.season_label}><td><strong>{r.season_label}</strong></td><td>{r.user_team_name}</td><td>{r.league_name || "—"}</td><td className="num">{r.league_pos ?? "—"}</td><td className="num">{r.played}</td><td className="num">{r.won}-{r.drawn}-{r.lost}</td><td className="num">{r.pts}</td><td>{r.trophies || "—"}</td></tr>)}</tbody></table></div>
+                )}
+              </div>
+              <div className="card form-stack">
+                <h3 className="profile-section-title" style={{ margin: 0 }}>Motores experimentales (apagados por defecto)</h3>
+                <label><input type="checkbox" checked={enginesEnabled} onChange={(e) => setEnginesEnabled(e.target.checked)} /> Activar simulación de otras ligas y OVR por rendimiento (solo vista previa, no se aplica al juego ni a la BD)</label>
+                {enginesEnabled && <>
+                  <div className="squad-toolbar-group">
+                    <button type="button" className="btn-secondary" onClick={async () => {
+                      try { setPerfOvr(await invoke<PerformanceOvrResult[]>("preview_performance_ovr", { squad: liveState?.squad ?? [] })); }
+                      catch (err) { setNoticeModal({ tone: "error", title: "Motor OVR", message: String(err) }); }
+                    }}>OVR por rendimiento (plantilla)</button>
+                    <button type="button" className="btn-secondary" onClick={async () => {
+                      try {
+                        const entries = (liveState?.all_player_stats ?? []).map((e) => ({ ea_player_id: e.ea_player_id, name: e.player_name, team_name: e.team_name, position: "MC", ovr: 75, age: 25 }));
+                        setSimStats(await invoke<SimPlayerStats[]>("simulate_other_league_stats", { entries, seed: 2026 }));
+                      } catch (err) { setNoticeModal({ tone: "error", title: "Simulación otras ligas", message: String(err) }); }
+                    }}>Simular stats otras ligas</button>
+                  </div>
+                  {perfOvr.length > 0 && <ul className="fixture-list">{perfOvr.slice(0, 15).map((r) => <li key={r.ea_player_id} className="fixture-item"><div className="fixture-item-top"><span>{r.reason}</span><strong>{r.current_ovr} → {r.suggested_ovr} ({r.delta >= 0 ? "+" : ""}{r.delta})</strong></div><strong>{r.name}</strong></li>)}</ul>}
+                  {simStats.length > 0 && <ul className="fixture-list">{simStats.slice(0, 15).map((r) => <li key={r.ea_player_id} className="fixture-item"><div className="fixture-item-top"><span>{r.team_name} · {r.apps} PJ · ≈{r.xg.toFixed(2)} xG simulado</span><strong>{r.goals}G {r.assists}A · {r.avg_rating.toFixed(2)}</strong></div><strong>{r.name}</strong></li>)}</ul>}
+                  <small className="muted">Datos simulados/experimentales: no son estadísticas reales del bridge.</small>
+                </>}
               </div>
             </section>
           );
@@ -4613,7 +4739,10 @@ export function App() {
                 m.category === "broken_promise" ||
                 m.category === "promise_kept" ||
                 m.category === "injury_report" ||
-                m.category === "recovery_report"
+                m.category === "recovery_report" ||
+                m.category === "sanction_alert" ||
+                m.category === "match_summary" ||
+                m.category === "player_talk"
               );
             }
             return true;
@@ -4649,6 +4778,12 @@ export function App() {
                 return "Alta médica";
               case "board_report":
                 return "Directiva";
+              case "sanction_alert":
+                return "Sanción";
+              case "match_summary":
+                return "Resumen partido";
+              case "player_talk":
+                return "Charla";
               default:
                 return "Aviso";
             }
@@ -4917,7 +5052,6 @@ export function App() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  updateInboxStatus(activeMsg.id, "accepted");
                                   startContractRenewal(linkedSquadPlayer);
                                 }}
                               >
@@ -4940,11 +5074,10 @@ export function App() {
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await sendBridgeAction("loan_list", {
+                                  if (await sendBridgeAction("loan_list", {
                                     ea_player_id: activeMsg.ea_player_id,
                                     listed: true,
-                                  });
-                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                  })) await updateInboxStatus(activeMsg.id, "accepted");
                                 }}
                               >
                                 Declarar cedible
@@ -4953,11 +5086,10 @@ export function App() {
                                 type="button"
                                 className="btn-secondary"
                                 onClick={async () => {
-                                  await sendBridgeAction("transfer_list", {
+                                  if (await sendBridgeAction("transfer_list", {
                                     ea_player_id: activeMsg.ea_player_id,
                                     listed: true,
-                                  });
-                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                  })) await updateInboxStatus(activeMsg.id, "accepted");
                                 }}
                               >
                                 Declarar transferible
@@ -4991,8 +5123,9 @@ export function App() {
                                       }
                                     );
                                     setPlayerPromises(updatedPromises);
-                                  } catch {
-                                    // ignore
+                                  } catch (err) {
+                                    setNoticeModal({ tone: "error", title: "No se pudo registrar la promesa", message: String(err) });
+                                    return;
                                   }
                                   await updateInboxStatus(activeMsg.id, "accepted");
                                   setNoticeModal({
@@ -5091,11 +5224,10 @@ export function App() {
                                 type="button"
                                 className="btn-danger"
                                 onClick={async () => {
-                                  await sendBridgeAction("transfer_list", {
+                                  if (await sendBridgeAction("transfer_list", {
                                     ea_player_id: activeMsg.ea_player_id,
                                     listed: true,
-                                  });
-                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                  })) await updateInboxStatus(activeMsg.id, "accepted");
                                 }}
                               >
                                 Declarar transferible
@@ -5104,11 +5236,10 @@ export function App() {
                                 type="button"
                                 className="btn-secondary"
                                 onClick={async () => {
-                                  await sendBridgeAction("loan_list", {
+                                  if (await sendBridgeAction("loan_list", {
                                     ea_player_id: activeMsg.ea_player_id,
                                     listed: true,
-                                  });
-                                  await updateInboxStatus(activeMsg.id, "accepted");
+                                  })) await updateInboxStatus(activeMsg.id, "accepted");
                                 }}
                               >
                                 Declarar cedible
@@ -5421,7 +5552,7 @@ export function App() {
                     const flag = getFlagUrl(assets, p.nationality_id);
                     const scopedStats = getClubScopedStats(p);
                     const minPlayed = scopedStats.minutes;
-                    const xg = scopedStats.xg.toFixed(2);
+                    const xg = `${typeof p.xg === "number" ? "" : "≈"}${scopedStats.xg.toFixed(2)}`;
                     const formationSlots = FORMATIONS[formation] ?? FORMATIONS["4-3-3"];
                     const slotBadge =
                       idx < 11 ? (
@@ -6023,7 +6154,7 @@ export function App() {
                       {pendingTransfers.length > 0 ? ` · ${pendingTransfers.length} acord.` : ""})
                     </button>
                   </div>
-                  <span className="badge">{players.length} resultados</span>
+                  <span className="badge">{players.length >= 150 ? "primeros 150 resultados" : `${players.length} resultados`}</span>
                 </div>
               </header>
 
@@ -6653,7 +6784,7 @@ export function App() {
                           allMds.length > 0 && latestPlayedMd > 0 && currentMd < latestPlayedMd;
 
                         const displayTeams = (() => {
-                          if (!isHistoricalMd) return activeStanding.teams;
+                          if (!isHistoricalMd) return [...activeStanding.teams].sort((a, b) => (a.pos || 999) - (b.pos || 999) || b.pts - a.pts);
                           const map = new Map<
                             number,
                             {
@@ -7067,14 +7198,22 @@ export function App() {
                                 activeStanding.teams[0]?.team_id ||
                                 0;
                               const tm = activeStanding.teams.find((t) => t.team_id === tid);
-                              if (!tm || !newChampSeason.trim()) return;
-                              await invoke("add_league_champion", {
-                                eaLeagueId: activeStanding.league_id,
-                                seasonLabel: newChampSeason.trim(),
-                                eaTeamId: tm.team_id,
-                                teamName: tm.name,
-                              });
-                              await refreshLeagueChampions(activeStanding.league_id);
+                              if (!tm || !newChampSeason.trim()) {
+                                setNoticeModal({ tone: "warning", title: "Campeón no añadido", message: "Elige club y temporada válida (ej. 2025/26)." });
+                                return;
+                              }
+                              try {
+                                await invoke("add_league_champion", {
+                                  eaLeagueId: activeStanding.league_id,
+                                  seasonLabel: newChampSeason.trim(),
+                                  eaTeamId: tm.team_id,
+                                  teamName: tm.name,
+                                });
+                                await refreshLeagueChampions(activeStanding.league_id);
+                                setNoticeModal({ tone: "success", title: "Campeón añadido", message: `${tm.name} · ${newChampSeason.trim()}` });
+                              } catch (err) {
+                                setNoticeModal({ tone: "error", title: "No se pudo añadir el campeón", message: String(err) });
+                              }
                             }}
                           >
                             <input
@@ -7167,6 +7306,31 @@ export function App() {
                 </>
               )}
 
+              {leaguesViewMode === "standings" && (() => {
+                const ties = buildKnockoutTies(allLiveLeagues, cachedFixtures.length ? cachedFixtures : liveState?.fixtures ?? []);
+                return (
+                  <div className="card form-stack">
+                    <h3 className="profile-section-title" style={{ margin: 0 }}>Eliminatorias (copas y Europa)</h3>
+                    {ties.length === 0 ? (
+                      <p className="muted" style={{ margin: 0 }}>Sin cruces de copa/Europa en los datos sincronizados. Sincroniza en EA FC 25; no se inventan emparejamientos.</p>
+                    ) : ties.map((comp) => (
+                      <div key={comp.compName}>
+                        <h4 style={{ margin: "8px 0" }}>{comp.compName}</h4>
+                        <ul className="fixture-list">
+                          {comp.ties.map((t, i) => (
+                            <li key={`${comp.compName}-${i}`} className="fixture-item">
+                              <div className="fixture-item-top"><span>{t.round} · {t.dateLabel}</span><strong>{t.played ? `${t.homeGoals ?? "—"}-${t.awayGoals ?? "—"}` : "Por jugar"}</strong></div>
+                              <strong>{t.homeName} vs {t.awayName}</strong>
+                              {t.winner && <small className="muted">Pasa: {t.winner}</small>}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+
               {leaguesViewMode === "directory" && (
                 <>
                   <header className="toolbar">
@@ -7221,10 +7385,9 @@ export function App() {
 
         {activeTab === "calendar" && (() => {
           const cd = liveState?.career_date;
-          const isSummerOpen = cd
-            ? (cd.month === 6 && cd.day >= 15) || cd.month === 7 || cd.month === 8
-            : false;
-          const isWinterOpen = cd ? cd.month === 1 : false;
+          const windowStatus = getTransferWindowStatus(cd);
+          const isSummerOpen = windowStatus.isOpen && windowStatus.label.toLowerCase().includes("verano");
+          const isWinterOpen = windowStatus.isOpen && !isSummerOpen;
           const isDeadlineDay = cd
             ? (cd.month === 8 && cd.day === 31) || (cd.month === 1 && cd.day === 31)
             : false;
@@ -7322,20 +7485,16 @@ export function App() {
               {!isDeadlineDay && cd && (
                 <div className="card" style={{ padding: "10px 14px" }}>
                   <strong>
-                    {isSummerOpen
-                      ? `Mercado de Verano abierto (${31 - cd.day} día(s) para el cierre)`
-                      : isWinterOpen
-                        ? `Mercado de Invierno abierto (${31 - cd.day} día(s) para el cierre)`
-                        : "Mercado de fichajes cerrado"}
+                    {windowStatus.isOpen
+                      ? `${windowStatus.label} (${windowStatus.daysRemaining} día(s) para el cierre)`
+                      : "Mercado de fichajes cerrado"}
                   </strong>
                   <small className="muted" style={{ display: "block", marginTop: 2 }}>
                     {isSummerOpen
                       ? "El 31 de Agosto se activará el reloj de 24h hasta las 00:00."
                       : isWinterOpen
                         ? "El 31 de Enero se activará el reloj de 24h hasta las 00:00."
-                        : cd.month < 7
-                          ? "Próxima ventana: 1 de Julio (Mercado de Verano)."
-                          : "Próxima ventana: 1 de Enero (Mercado de Invierno)."}
+                        : windowStatus.detail}
                   </small>
                 </div>
               )}
@@ -7421,7 +7580,12 @@ export function App() {
                               const rivalId = fx.is_home ? fx.away_team_id : fx.home_team_id;
                               const rivalName = fx.is_home ? fx.away_name : fx.home_name;
                               const crest = getCrestUrl(assets, rivalId);
-                              const linkedPm = dayPlayed.find((pm) => !matchedPmIds.has(pm.id));
+                              const linkedPm = dayPlayed.find(
+                                (pm) =>
+                                  !matchedPmIds.has(pm.id) &&
+                                  ((pm.home_team_name === fx.home_name && pm.away_team_name === fx.away_name) ||
+                                    pm.comp_name === fx.comp_name)
+                              );
                               if (linkedPm) matchedPmIds.add(linkedPm.id);
 
                               const hasScore =
@@ -7604,7 +7768,7 @@ export function App() {
                       Próximos Partidos
                     </h3>
                     {(() => {
-                      const upcoming = fixtures.filter((fx) => !fx.played);
+                      const upcoming = getUpcomingFixtures(fixtures, cd ?? null, 12);
                       if (upcoming.length === 0) {
                         return (
                           <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
@@ -7615,7 +7779,7 @@ export function App() {
                       }
                       return (
                         <ul className="fixture-list" style={{ maxHeight: 320, overflowY: "auto" }}>
-                          {upcoming.slice(0, 12).map((fx, idx) => {
+                          {upcoming.map((fx, idx) => {
                             const rId = fx.is_home ? fx.away_team_id : fx.home_team_id;
                             const rCrest = getCrestUrl(assets, rId);
                             return (
@@ -7661,7 +7825,10 @@ export function App() {
                       <ul className="fixture-list" style={{ maxHeight: 320, overflowY: "auto" }}>
                         {playedMatches.map((pm) => {
                           const linkedFx = fixtures.find(
-                            (fx) => fx.year * 10000 + fx.month * 100 + fx.day === pm.match_date_int
+                            (fx) =>
+                              fx.year * 10000 + fx.month * 100 + fx.day === pm.match_date_int &&
+                              ((fx.home_name === pm.home_team_name && fx.away_name === pm.away_team_name) ||
+                                fx.comp_name === pm.comp_name)
                           );
                           const uGoals =
                             pm.user_goals !== null
@@ -8057,10 +8224,12 @@ export function App() {
               <button
                 type="button"
                 className="danger"
-                onClick={() => {
+                onClick={async () => {
                   const p = ctxMenu.squadPlayer!;
                   setCtxMenu(null);
-                  sendBridgeAction("release_player", { ea_player_id: p.playerid });
+                  if (!window.confirm(`¿Liberar a ${p.name ?? p.playerid}?`)) return;
+                  const ok = await sendBridgeAction("release_player", { ea_player_id: p.playerid });
+                  if (!ok) return;
                   recordClubTransfer({
                     eaPlayerId: p.playerid,
                     playerName: p.name ?? `#${p.playerid}`,
@@ -8122,6 +8291,14 @@ export function App() {
                         "Puedes revisarlo o cancelarlo desde HUB de Fichajes → Historial.",
                       ],
                     });
+                    return;
+                  }
+                  if (!p.ea_team_id || p.ea_team_id === 111592 || p.ea_team_id === 131368 || p.team_name.toLowerCase().includes("agente")) {
+                    setNoticeModal({ tone: "warning", title: "Agente libre", message: "Un agente libre no se puede pedir cedido: fíchalo directamente." });
+                    return;
+                  }
+                  if (liveState?.user_team_id && p.ea_team_id === liveState.user_team_id) {
+                    setNoticeModal({ tone: "warning", title: "Jugador de tu plantilla", message: "Ya es de tu club." });
                     return;
                   }
                   setTransferModal({
@@ -8808,6 +8985,7 @@ export function App() {
                         contract_years: m.years,
                         release_clause: m.releaseClause > 0 ? m.releaseClause : -1,
                       });
+                      if (!ok) return;
                       await invoke("record_transfer_in_db", {
                         playerId: m.player.id,
                         toEaTeamId: liveState?.user_team_id,
@@ -8833,7 +9011,7 @@ export function App() {
                       if (ok) {
                         setNoticeModal({
                           tone: "success",
-                          title: "¡Fichaje realizado!",
+                          title: "Fichaje: orden enviada a EA FC 25",
                           message: `${m.player.full_name} ya es nuevo jugador de ${
                             liveState?.user_team_name ?? "tu club"
                           }.`,
@@ -8855,6 +9033,7 @@ export function App() {
                         wage: m.wage,
                         release_clause: m.releaseClause > 0 ? m.releaseClause : -1,
                       });
+                      if (!ok) return;
                       await invoke("record_renewal_in_db", {
                         eaPlayerId: m.player.ea_player_id,
                         wage: m.wage,
@@ -8863,7 +9042,7 @@ export function App() {
                       if (ok) {
                         setNoticeModal({
                           tone: "success",
-                          title: "¡Contrato renovado!",
+                          title: "Renovación: orden enviada a EA FC 25",
                           message: `${m.player.full_name} ha renovado su compromiso con ${
                             liveState?.user_team_name ?? "tu club"
                           }.`,
@@ -8936,6 +9115,7 @@ export function App() {
                         from_team_id: m.player.ea_team_id ?? 0,
                         loan_months: m.loanMonths,
                       });
+                      if (!ok) return;
                       await recordClubTransfer({
                         eaPlayerId: m.player.ea_player_id ?? 0,
                         playerName: m.player.full_name,
@@ -8952,7 +9132,7 @@ export function App() {
                       if (ok) {
                         setNoticeModal({
                           tone: "success",
-                          title: "¡Cesión acordada!",
+                          title: "Cesión: orden enviada a EA FC 25",
                           message: `${m.player.full_name} llegará cedido a ${
                             liveState?.user_team_name ?? "tu club"
                           }.`,
@@ -9387,6 +9567,7 @@ export function App() {
                       wage: m.playerWage,
                       contract_years: 4,
                     });
+                    if (!ok) return;
                     await updateInboxStatus(m.msg.id, "accepted");
                     await recordClubTransfer({
                       eaPlayerId: m.eaPlayerId,
@@ -9405,7 +9586,7 @@ export function App() {
                     if (ok) {
                       setNoticeModal({
                         tone: "success",
-                        title: "¡Venta cerrada!",
+                        title: "Venta: orden enviada a EA FC 25",
                         message: `${m.playerName} jugará en el ${m.buyerTeamName}.`,
                         details: [
                           `Ingreso en presupuesto: +${formatMoney(finalFee)}`,
@@ -9803,6 +9984,7 @@ export function App() {
                       from_team_id: liveState?.user_team_id ?? 0,
                       loan_months: m.loanMonths,
                     });
+                    if (!ok) return;
                     await updateInboxStatus(m.msg.id, "accepted");
                     await recordClubTransfer({
                       eaPlayerId: m.eaPlayerId,
@@ -9824,7 +10006,7 @@ export function App() {
                     if (ok) {
                       setNoticeModal({
                         tone: "success",
-                        title: "¡Cesión acordada!",
+                        title: "Cesión: orden enviada a EA FC 25",
                         message: `${m.playerName} saldrá cedido al ${m.buyerTeamName}.`,
                         details: [
                           `Duración: ${m.loanMonths} meses`,
@@ -9934,14 +10116,14 @@ export function App() {
                 setAddingFixture({
                   dateStr: dStr,
                   matchTime: "20:00",
-                  compName: "UEFA Super Cup",
+                  compName: "Amistoso",
                   rivalSearch: "",
-                  rivalTeamId: 483,
-                  rivalName: "Villarreal CF",
+                  rivalTeamId: 0,
+                  rivalName: "",
                   isHome: true,
-                  homeGoals: "2",
-                  awayGoals: "1",
-                  played: true,
+                  homeGoals: "",
+                  awayGoals: "",
+                  played: false,
                   linkLiveStats: true,
                 });
               }}
@@ -9970,6 +10152,7 @@ export function App() {
                       setAddingFixture({ ...addingFixture, compName: e.target.value })
                     }
                   >
+                    <option value="Amistoso">Amistoso</option>
                     <option value="UEFA Super Cup">UEFA Super Cup</option>
                     <option value="Supercopa de España">Supercopa de España</option>
                     <option value="Copa de España">Copa del Rey</option>
@@ -10108,6 +10291,10 @@ export function App() {
                 <button
                   type="button"
                   onClick={async () => {
+                    if (!addingFixture.rivalName || addingFixture.rivalTeamId <= 0) {
+                      setNoticeModal({ tone: "warning", title: "Elige el rival", message: "Busca y selecciona el club rival antes de guardar." });
+                      return;
+                    }
                     const parts = addingFixture.dateStr.split("-").map(Number);
                     if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return;
                     const dateInt = parts[0] * 10000 + parts[1] * 100 + parts[2];
@@ -10198,8 +10385,8 @@ export function App() {
                       });
                       setPlayedMatches(pmRows);
                       setAddingFixture(null);
-                    } catch {
-                      setAddingFixture(null);
+                    } catch (err) {
+                      setNoticeModal({ tone: "error", title: "No se pudo guardar el partido", message: String(err) });
                     }
                   }}
                 >
@@ -10434,8 +10621,8 @@ export function App() {
                     });
                     setPlayedMatches(pmRows);
                     setEditingFixture(null);
-                  } catch {
-                    setEditingFixture(null);
+                  } catch (err) {
+                    setNoticeModal({ tone: "error", title: "No se pudo guardar el cambio", message: String(err) });
                   }
                 }}
               >
@@ -10794,7 +10981,25 @@ export function App() {
                         Sin eventos de goles/tarjetas registrados para este encuentro.
                       </small>
                     ) : (
-                      <div className="match-events-grid">
+                      <>
+                      {(pm.events?.length ?? 0) > 0 && (
+                    <div className="card" style={{ padding: "10px 12px" }}>
+                      <h4 style={{ margin: "0 0 8px", fontSize: "0.86rem" }}>Eventos del partido</h4>
+                      <ul className="fixture-list">
+                        {pm.events!.map((ev, i) => (
+                          <li key={i} className="fixture-item">
+                            <div className="fixture-item-top"><span>{ev.minute != null ? `${ev.minute}'` : "—"} · {ev.event_type}</span><span>{ev.team_name}</span></div>
+                            <strong>{ev.player_name || ev.detail}</strong>
+                            {ev.detail && ev.player_name && <small className="muted">{ev.detail}</small>}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {(pm.events?.length ?? 0) === 0 && pm.home_possession == null && (
+                    <small className="muted">Posesión/tiros/minuto de goles: sin datos del bridge en este acta (estructura preparada; pendiente de que EA FC 25 los exponga).</small>
+                  )}
+                  <div className="match-events-grid">
                         {scorers.length > 0 && (
                           <div className="match-event-box">
                             <span>Goles</span>
@@ -10841,6 +11046,7 @@ export function App() {
                           </div>
                         )}
                       </div>
+                      </>
                     )}
                   </div>
                 </div>

@@ -97,7 +97,6 @@ local function has_pending_command(now)
 end
 
 if not TOUCHLINE_AUTORUN_REGISTERED then
-    TOUCHLINE_AUTORUN_REGISTERED = true
 
     local function on_career_event(events_manager, event_id, event)
         -- Guardia de reentrada: Live Editor comparte un único lua_State entre hilos de FC25
@@ -171,7 +170,13 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
     end
 
     if AddEventHandler then
-        pcall(AddEventHandler, "post__CareerModeEvent", on_career_event)
+        local ok_reg, reg_res = pcall(AddEventHandler, "post__CareerModeEvent", on_career_event)
+        -- Solo marcar registrado si el registro no explotó ni devolvió false/nil explícito de error
+        if ok_reg and reg_res ~= false then
+            TOUCHLINE_AUTORUN_REGISTERED = true
+        elseif LOGGER and LOGGER.LogError then
+            pcall(LOGGER.LogError, LOGGER, "[Touchline Autorun] AddEventHandler falló: " .. tostring(reg_res))
+        end
     end
 end
 

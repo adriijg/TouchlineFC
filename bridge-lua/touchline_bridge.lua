@@ -30,6 +30,41 @@ local function is_known_national_tid(tid)
         or n == 111527 or n == 115682 or n == 116428 or n == 131124
 end
 
+local function clamp_num(v, lo, hi)
+    local n = tonumber(v)
+    if not n then return nil end
+    if n < lo then return lo end
+    if n > hi then return hi end
+    return n
+end
+
+local function nonneg_int(v, default)
+    local n = tonumber(v)
+    if not n or n < 0 then return default or 0 end
+    return math.floor(n)
+end
+
+-- Criterio único de partido jugado (standings, MainHub y Europa):
+-- fecha no futura (si se conoce la fecha actual) y marcador plausible 0-30.
+-- Sin fecha actual conocida se acepta el marcador: es el comportamiento
+-- histórico de MainHub/UCL y evita perder resultados al cargar la partida.
+local function is_played_fixture(hg, ag, date_int, cur_date_int)
+    if type(hg) ~= "number" or type(ag) ~= "number" then return false end
+    if hg < 0 or ag < 0 or hg > 30 or ag > 30 then return false end
+    if cur_date_int and cur_date_int > 0 and date_int and date_int > cur_date_int then
+        return false
+    end
+    return true
+end
+
+local function safe_first_record(t)
+    if not t then return 0 end
+    if type(t.first_record) ~= "number" or t.first_record <= 0x10000 then return 0 end
+    if type(t.record_size) ~= "number" or t.record_size <= 0 then return 0 end
+    if type(t.written_records) ~= "number" or t.written_records <= 0 then return 0 end
+    return t:GetFirstRecord()
+end
+
 local function collect_national_teams_map()
     local intl_leagues = { [78] = true, [2136] = true, [383] = true }
     local intl_teams = {}
@@ -61,14 +96,6 @@ local function collect_national_teams_map()
     return intl_teams, intl_leagues
 end
 
-local function safe_first_record(t)
-    if not t then return 0 end
-    if type(t.first_record) ~= "number" or t.first_record <= 0x10000 then return 0 end
-    if type(t.record_size) ~= "number" or t.record_size <= 0 then return 0 end
-    if type(t.written_records) ~= "number" or t.written_records <= 0 then return 0 end
-    return t:GetFirstRecord()
-end
-
 local function read_file(path)
     local ok, f = pcall(io.open, path, "r")
     if not ok or not f then return nil end
@@ -93,11 +120,24 @@ local function write_json_atomic(path, tbl)
     local ok_w, err = write_file(tmp, encoded, "w")
     if not ok_w then return false, err end
     if os and type(os.rename) == "function" then
-        if type(os.remove) == "function" then pcall(os.remove, path) end
-        local ok_r = pcall(os.rename, tmp, path)
-        if ok_r then return true end
+        -- os.rename devuelve nil,error si falla (pcall no basta) y en Windows
+        -- no sobrescribe: apartamos el destino a .bak y lo restauramos si
+        -- el renombrado del tmp falla, para no dejar el destino borrado.
+        local bak = path .. ".bak"
+        local had_dest = false
+        local ok_bak, bak_res = pcall(os.rename, path, bak)
+        had_dest = ok_bak and bak_res ~= nil
+        local ok_r, ren_res, ren_err = pcall(os.rename, tmp, path)
+        if ok_r and ren_res ~= nil then
+            if had_dest and type(os.remove) == "function" then pcall(os.remove, bak) end
+            return true
+        end
+        if had_dest then pcall(os.rename, bak, path) end
+        log("write_json_atomic: rename falló (" .. tostring(ren_err) .. "), escritura directa")
     end
-    return write_file(path, encoded, "w")
+    local ok_w2, err2 = write_file(path, encoded, "w")
+    if ok_w2 and os and type(os.remove) == "function" then pcall(os.remove, tmp) end
+    return ok_w2, err2
 end
 
 local function safe_time()
@@ -290,7 +330,6 @@ local function collect_user_squad(user_team_id, cdate)
 
     local comp_names = resolve_comp_names_map()
 
-    local logged_unknown_comps = {}
 
     local stats_by_pid = {}
     local comp_stats_by_pid = {}
@@ -341,9 +380,6 @@ local function collect_user_squad(user_team_id, cdate)
                     end
                     if not comp_name then
                         comp_name = (comp_id and comp_id > 0) and ("Competición #" .. tostring(comp_id)) or "Competición"
-                        if comp_id and comp_id > 0 and not logged_unknown_comps[comp_id] then
-                            logged_unknown_comps[comp_id] = true
-                        end
                     end
 
                     comp_stats_by_pid[pid] = comp_stats_by_pid[pid] or {}
@@ -409,13 +445,11 @@ local function collect_user_squad(user_team_id, cdate)
     -- Minutos reales por partido desde career_playermatchratinghistory y career_playerlastmatchhistory
     local match_hist_by_pid = {}
     local last_match_mins_by_pid = {}
-    local cur_date_int = nil
     local season_start_int = nil
     local cutoff_14d_int = nil
     if cdate and cdate.year and cdate.month and cdate.day then
         local cy, cm, cd = tonumber(cdate.year), tonumber(cdate.month), tonumber(cdate.day)
         if cy and cm and cd then
-            cur_date_int = cy * 10000 + cm * 100 + cd
             local s_year = (cm >= 7) and cy or (cy - 1)
             season_start_int = s_year * 10000 + 701
             local t_cur = os and os.time and os.time({ year = cy, month = cm, day = cd, hour = 12 }) or nil
@@ -861,7 +895,7 @@ local function export_career_state(trigger_event, full_sync)
                     local hg = MEMORY:ReadInt(rec + 0x08) or -1
                     local ag = MEMORY:ReadInt(rec + 0x14) or -1
                     local lid = MEMORY:ReadInt(rec + 0xE0) or 0
-                    local is_played = (matchday >= 0 and hg >= 0 and ag >= 0 and hg <= 30 and ag <= 30 and (cur_date_int == 0 or date_int <= cur_date_int))
+                    local is_played = matchday >= 0 and is_played_fixture(hg, ag, date_int, cur_date_int)
 
                     -- Guardar el partido en las jornadas de su liga
                     if lid > 0 and lid < 10000 then
@@ -998,7 +1032,7 @@ local function export_career_state(trigger_event, full_sync)
                 local aid = MEMORY:ReadInt(rec + 0x13C) or 0
 
                 if date_int >= 20200101 and date_int <= 20991231 and hid > 0 and aid > 0 and hid < 500000 and aid < 500000 then
-                    local is_played = (hg >= 0 and ag >= 0 and hg < 30 and ag < 30)
+                    local is_played = is_played_fixture(hg, ag, date_int, cur_date_int)
                     local fy = math.floor(date_int / 10000)
                     local fm = math.floor((date_int % 10000) / 100)
                     local fd = date_int % 100
@@ -1135,7 +1169,7 @@ local function export_career_state(trigger_event, full_sync)
                     end
                 end
                 if hid > 0 and aid > 0 and hid < 500000 and aid < 500000 then
-                    local is_played = (hg >= 0 and ag >= 0 and hg < 30 and ag < 30)
+                    local is_played = is_played_fixture(hg, ag, date_int, cur_date_int)
                     local fy = math.floor(date_int / 10000)
                     local fm = math.floor((date_int % 10000) / 100)
                     local fd = date_int % 100
@@ -1698,6 +1732,7 @@ local function export_career_state(trigger_event, full_sync)
             local mEnd = MEMORY:ReadPointer(vec + 0x8)
             if not valid_ptr(mBegin) or not valid_ptr(mEnd) or mEnd <= mBegin then return nil, nil end
             if (mEnd - mBegin) > (obj_size * 2500) then return nil, nil end
+            if ((mEnd - mBegin) % obj_size) ~= 0 then return nil, nil end
             return mBegin, mEnd
         end
 
@@ -1707,20 +1742,20 @@ local function export_career_state(trigger_event, full_sync)
             local obj_size = 0xB8
             local cur, mEnd = valid_vec(0x8, obj_size)
             while cur and cur < mEnd do
-                local pid = MEMORY:ReadInt(cur + 0x0)
-                local bt = MEMORY:ReadInt(cur + 0x4)
-                local st = MEMORY:ReadInt(cur + 0x8)
+                local pid = (MEMORY:ReadInt(cur + 0x0) or 0)
+                local bt = (MEMORY:ReadInt(cur + 0x4) or 0)
+                local st = (MEMORY:ReadInt(cur + 0x8) or 0)
                 if pid > 0 and bt > 0 and st > 0 then
-                    local sa = MEMORY:ReadBool(cur + 0x6E)
-                    local ba = MEMORY:ReadBool(cur + 0x6F)
+                    local sa = (MEMORY:ReadBool(cur + 0x6E) or false)
+                    local ba = (MEMORY:ReadBool(cur + 0x6F) or false)
                     if sa or ba then
                         local fee = 0
                         if sa then
                             local p_off = MEMORY:ReadPointer(cur + 0x28)
-                            if p_off and p_off > 0x10000 then fee = MEMORY:ReadInt(p_off - 0xC) end
+                            if p_off and p_off > 0x10000 then fee = (MEMORY:ReadInt(p_off - 0xC) or 0) end
                         else
                             local p_req = MEMORY:ReadPointer(cur + 0x48)
-                            if p_req and p_req > 0x10000 then fee = MEMORY:ReadInt(p_req - 0x14) end
+                            if p_req and p_req > 0x10000 then fee = (MEMORY:ReadInt(p_req - 0x14) or 0) end
                         end
                         club_fees[string.format("T%d-%d-%d", pid, bt, st)] = math.max(0, fee or 0)
                     end
@@ -1734,14 +1769,14 @@ local function export_career_state(trigger_event, full_sync)
             local obj_size = 0xA0
             local cur, mEnd = valid_vec(0x28, obj_size)
             while cur and cur < mEnd do
-                local pid = MEMORY:ReadInt(cur + 0x0)
-                local bt = MEMORY:ReadInt(cur + 0x4)
-                local st = MEMORY:ReadInt(cur + 0x8)
+                local pid = (MEMORY:ReadInt(cur + 0x0) or 0)
+                local bt = (MEMORY:ReadInt(cur + 0x4) or 0)
+                local st = (MEMORY:ReadInt(cur + 0x8) or 0)
                 if pid > 0 and bt > 0 and st > 0 then
                     local aBegin = MEMORY:ReadPointer(cur + 0x58)
                     local aEnd = MEMORY:ReadPointer(cur + 0x60)
                     if valid_ptr(aBegin) and valid_ptr(aEnd) and aEnd > aBegin and (aEnd - aBegin) >= 0xC and (aEnd - aBegin) <= 0x2000 then
-                        local la = MEMORY:ReadChar(aEnd - 0xC + 0x8)
+                        local la = (MEMORY:ReadChar(aEnd - 0xC + 0x8) or 0)
                         if la == 0 or la == 4 then
                             local ptr_arr = (la == 0) and MEMORY:ReadPointer(cur + 0x20) or MEMORY:ReadPointer(cur + 0x40)
                             local fee = valid_ptr(ptr_arr) and MEMORY:ReadInt(ptr_arr - 0x28 + 0xC) or 0
@@ -1771,13 +1806,13 @@ local function export_career_state(trigger_event, full_sync)
             local obj_size = 0xA8
             local cur, mEnd = valid_vec(vec_off, obj_size)
             while cur and cur < mEnd do
-                local pid = MEMORY:ReadInt(cur + 0x0)
-                local bt = MEMORY:ReadInt(cur + 0x4)
-                local st = MEMORY:ReadInt(cur + 0x8)
-                if pid > 0 and bt > 0 and st > 0 and MEMORY:ReadBool(cur + 0x67) then
-                    local idx = MEMORY:ReadChar(cur + 0x6B)
+                local pid = (MEMORY:ReadInt(cur + 0x0) or 0)
+                local bt = (MEMORY:ReadInt(cur + 0x4) or 0)
+                local st = (MEMORY:ReadInt(cur + 0x8) or 0)
+                if pid > 0 and bt > 0 and st > 0 and (MEMORY:ReadBool(cur + 0x67) or false) then
+                    local idx = (MEMORY:ReadChar(cur + 0x6B) or 0)
                     local adj = (vec_off == 0x40) and (idx - 1) or idx
-                    local d = (adj >= 0 and adj < 12) and MEMORY:ReadInt(cur + 0x6C + (0xC * adj)) or 0
+                    local d = (adj >= 0 and adj < 12) and (MEMORY:ReadInt(cur + 0x6C + (0xC * adj) or 0)) or 0
                     add_item(string.format("T%d-%d-%d", pid, bt, st), pid, bt, st, d, "transfer")
                 end
                 cur = cur + obj_size
@@ -1789,16 +1824,16 @@ local function export_career_state(trigger_event, full_sync)
             local obj_size = 0x98
             local cur, mEnd = valid_vec(vec_off, obj_size)
             while cur and cur < mEnd do
-                local pid = MEMORY:ReadInt(cur + 0x0)
-                local bt = MEMORY:ReadInt(cur + 0x4)
-                local st = MEMORY:ReadInt(cur + 0x8)
+                local pid = (MEMORY:ReadInt(cur + 0x0) or 0)
+                local bt = (MEMORY:ReadInt(cur + 0x4) or 0)
+                local st = (MEMORY:ReadInt(cur + 0x8) or 0)
                 if pid > 0 and bt > 0 and st > 0 then
                     local aBegin = MEMORY:ReadPointer(cur + 0x50)
                     local aEnd = MEMORY:ReadPointer(cur + 0x58)
                     if valid_ptr(aBegin) and valid_ptr(aEnd) and aEnd > aBegin and (aEnd - aBegin) >= 0xC and (aEnd - aBegin) <= 0x2000 then
-                        local la = MEMORY:ReadChar(aEnd - 0xC + 0x8)
+                        local la = (MEMORY:ReadChar(aEnd - 0xC + 0x8) or 0)
                         if la == 0 or la == 4 then
-                            local d = MEMORY:ReadInt(aEnd - 0xC + 0x0)
+                            local d = (MEMORY:ReadInt(aEnd - 0xC + 0x0) or 0)
                             add_item(string.format("T%d-%d-%d", pid, bt, st), pid, bt, st, d, "transfer")
                         end
                     end
@@ -1812,12 +1847,12 @@ local function export_career_state(trigger_event, full_sync)
             local obj_size = 0x98
             local cur, mEnd = valid_vec(0x20, obj_size)
             while cur and cur < mEnd do
-                local pid = MEMORY:ReadInt(cur + 0x0)
-                local bt = MEMORY:ReadInt(cur + 0x4)
-                local st = MEMORY:ReadInt(cur + 0x8)
-                if pid > 0 and bt > 0 and st > 0 and MEMORY:ReadBool(cur + 0x52) then
-                    local idx = MEMORY:ReadChar(cur + 0x57)
-                    local d = (idx >= 1 and idx < 12) and MEMORY:ReadInt(cur + 0x58 + (0xC * (idx - 1))) or 0
+                local pid = (MEMORY:ReadInt(cur + 0x0) or 0)
+                local bt = (MEMORY:ReadInt(cur + 0x4) or 0)
+                local st = (MEMORY:ReadInt(cur + 0x8) or 0)
+                if pid > 0 and bt > 0 and st > 0 and (MEMORY:ReadBool(cur + 0x52) or false) then
+                    local idx = (MEMORY:ReadChar(cur + 0x57) or 0)
+                    local d = (idx >= 1 and idx < 12) and (MEMORY:ReadInt(cur + 0x58 + (0xC * (idx - 1) or 0))) or 0
                     add_item(string.format("L%d-%d-%d", pid, bt, st), pid, bt, st, d, "loan")
                 end
                 cur = cur + obj_size
@@ -1905,7 +1940,7 @@ local function export_career_state(trigger_event, full_sync)
         if tpl_all and tpl_all.fields and tpl_all.fields.playerid and tpl_all.fields.teamid then
             local has_jersey = tpl_all.fields.jerseynumber ~= nil
             local get_val = tpl_all.GetRecordFieldValue
-            local seen_pid = {}
+            local seen_pid = {} -- pid -> índice en player_links
             local r = safe_first_record(tpl_all)
             while r > 0 do
                 local ok_p, pid_raw = pcall(get_val, tpl_all, r, "playerid")
@@ -1916,19 +1951,24 @@ local function export_career_state(trigger_event, full_sync)
                     -- Ignorar selecciones nacionales; 111592 = agentes libres
                     if not is_known_national_tid(tid) and not intl_teams[tid] then
                         local norm_tid = (tid == 111592) and 0 or tid
-                        if not seen_pid[pid] or norm_tid > 0 then
-                            seen_pid[pid] = true
-                            local jnum = 0
-                            if has_jersey and norm_tid > 0 then
-                                local ok_j, j_raw = pcall(get_val, tpl_all, r, "jerseynumber")
-                                local j = ok_j and tonumber(j_raw) or nil
-                                if j and j > 0 then jnum = j end
-                            end
+                        local jnum = 0
+                        if has_jersey and norm_tid > 0 then
+                            local ok_j, j_raw = pcall(get_val, tpl_all, r, "jerseynumber")
+                            local j = ok_j and tonumber(j_raw) or nil
+                            if j and j > 0 then jnum = j end
+                        end
+                        local prev_idx = seen_pid[pid]
+                        if not prev_idx then
                             table.insert(player_links, {
                                 ea_player_id = pid,
                                 ea_team_id = norm_tid,
                                 jersey = jnum,
                             })
+                            seen_pid[pid] = #player_links
+                        elseif player_links[prev_idx].ea_team_id == 0 and norm_tid > 0 then
+                            -- Un solo link por jugador: el club manda sobre agente libre
+                            player_links[prev_idx].ea_team_id = norm_tid
+                            player_links[prev_idx].jersey = jnum
                         end
                     end
                 end
@@ -2129,6 +2169,8 @@ local function export_match_result(trigger_event)
 end
 
 local function apply_injury_gameplay_params(freq_scale, sev_scale)
+    freq_scale = clamp_num(freq_scale, 0, 3) or 1
+    sev_scale = clamp_num(sev_scale, 0, 3) or 1
     if not (GameplayAttribulatorSetFloat and GameplayAttribulatorGetVarType and ok_json and json) then
         return false, "GameplayAttribulator no disponible"
     end
@@ -2230,7 +2272,7 @@ local function execute_single_command(cmd)
         msg = ok_exec and "Estado sincronizado con Touchline FC" or "Error al sincronizar"
     elseif cmd.action == "set_budget" then
         local amount = cmd.payload and tonumber(cmd.payload.amount)
-        if amount and SetUserTransferBudget and IsInCM and IsInCM() then
+        if amount and amount >= 0 and SetUserTransferBudget and IsInCM and IsInCM() then
             local ok_b, err_b = pcall(SetUserTransferBudget, math.floor(amount))
             ok_exec = ok_b
             msg = ok_b and ("Presupuesto actualizado a " .. tostring(math.floor(amount))) or tostring(err_b)
@@ -2244,7 +2286,7 @@ local function execute_single_command(cmd)
         if pid and val and SetPlayerFitness and IsInCM and IsInCM() then
             local clamped = math.max(5, math.min(95, math.floor(val)))
             local ok_f, err_f = pcall(SetPlayerFitness, pid, clamped)
-            if ok_f and clamped >= 75 and ok_json and json then
+            if ok_f and clamped >= 80 and ok_json and json then
                 local raw_inj = read_file(ACTIVE_INJURIES_FILE)
                 if raw_inj and raw_inj ~= "" then
                     local ok_i, parsed_i = pcall(json.decode, raw_inj)
@@ -2253,7 +2295,7 @@ local function execute_single_command(cmd)
                         for _, entry in ipairs(parsed_i) do
                             local epid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
                             if epid and epid ~= pid then
-                                table.insert(filtered, (type(entry) == "table") and entry or { ea_player_id = epid, fitness = 5 })
+                                if type(entry) == "table" then table.insert(filtered, entry) end
                             end
                         end
                         write_json_atomic(ACTIVE_INJURIES_FILE, filtered)
@@ -2272,8 +2314,8 @@ local function execute_single_command(cmd)
         if type(updates) == "table" and SetPlayerFitness and IsInCM and IsInCM() then
             local dedup = {}
             for _, item in ipairs(updates) do
-                local pid = tonumber(item.ea_player_id)
-                local val = tonumber(item.fitness)
+                local pid = (type(item) == "table") and tonumber(item.ea_player_id) or nil
+                local val = (type(item) == "table") and tonumber(item.fitness) or nil
                 if pid and val then
                     dedup[pid] = val
                 end
@@ -2292,13 +2334,17 @@ local function execute_single_command(cmd)
                     -- Lista autoritativa completa desde Touchline FC: elimina automáticamente cualquier jugador ya recuperado
                     local list_out = {}
                     for _, entry in ipairs(active_list) do
-                        local epid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
-                        local efit = (type(entry) == "table") and tonumber(entry.fitness) or 5
-                        if epid and epid > 0 then
-                            table.insert(list_out, {
-                                ea_player_id = epid,
-                                fitness = math.max(5, math.min(80, math.floor(efit or 5))),
-                            })
+                        if type(entry) == "table" then
+                            local epid = tonumber(entry.ea_player_id or entry.id)
+                            local efit = tonumber(entry.fitness)
+                            -- Sin fitness no se inventa un 5; >=80 = recuperado, sale de la lista
+                            if epid and epid > 0 and efit and efit < 80 then
+                                table.insert(list_out, {
+                                    ea_player_id = epid,
+                                    fitness = math.max(5, math.min(95, math.floor(efit))),
+                                    return_date_int = tonumber(entry.return_date_int) or nil,
+                                })
+                            end
                         end
                     end
                     write_json_atomic(ACTIVE_INJURIES_FILE, list_out)
@@ -2309,17 +2355,19 @@ local function execute_single_command(cmd)
                         local ok_i, parsed_i = pcall(json.decode, raw_inj)
                         if ok_i and type(parsed_i) == "table" then
                             for _, entry in ipairs(parsed_i) do
-                                local epid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
-                                local efit = (type(entry) == "table") and tonumber(entry.fitness) or 5
-                                if epid then inj_map[epid] = efit or 5 end
+                                if type(entry) == "table" then
+                                    local epid = tonumber(entry.ea_player_id or entry.id)
+                                    local efit = tonumber(entry.fitness)
+                                    if epid and efit and efit < 80 then inj_map[epid] = efit end
+                                end
                             end
                         end
                     end
                     for pid, val in pairs(dedup) do
                         local clamped = math.max(5, math.min(95, math.floor(val)))
-                        if clamped <= 72 then
+                        if clamped < 80 then
                             inj_map[pid] = clamped
-                        elseif clamped >= 80 then
+                        else
                             inj_map[pid] = nil
                         end
                     end
@@ -2444,8 +2492,8 @@ local function execute_single_command(cmd)
         local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
         local b_tid = (cmd.payload and tonumber(cmd.payload.to_team_id)) or 112264
         local from_tid = (cmd.payload and tonumber(cmd.payload.from_team_id)) or 0
-        local wage = (cmd.payload and tonumber(cmd.payload.wage)) or 1500
-        if pid and TransferPlayer and IsInCM and IsInCM() then
+        local wage = math.max(0, (cmd.payload and tonumber(cmd.payload.wage)) or 1500)
+        if pid and pid > 0 and b_tid > 0 and TransferPlayer and IsInCM and IsInCM() then
             local ok_mv, err_mv = pcall(TransferPlayer, pid, b_tid, 0, math.floor(wage), 24, from_tid, -1)
             ok_exec = ok_mv
             msg = ok_mv and ("Jugador movido al equipo filial (#" .. tostring(b_tid) .. ")") or tostring(err_mv)
@@ -2459,10 +2507,12 @@ local function execute_single_command(cmd)
         if type(updates) == "table" and LE and LE.db then
             local by_pid = {}
             for _, u in ipairs(updates) do
-                local pid = tonumber(u.ea_player_id)
-                local num = tonumber(u.jersey)
-                if pid and num then
-                    by_pid[pid] = math.floor(num)
+                if type(u) == "table" then
+                    local pid = tonumber(u.ea_player_id)
+                    local num = clamp_num(u.jersey, 1, 99)
+                    if pid and pid > 0 and num then
+                        by_pid[pid] = math.floor(num)
+                    end
                 end
             end
             local tpl_tbl = LE.db:GetTable("teamplayerlinks")
@@ -2520,10 +2570,10 @@ local function execute_single_command(cmd)
         if cmd.action == "transfer_player" then
             local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
             local to_tid = cmd.payload and tonumber(cmd.payload.to_team_id)
-            local fee = (cmd.payload and tonumber(cmd.payload.fee)) or 0
-            local signing_bonus = (cmd.payload and tonumber(cmd.payload.signing_bonus)) or 0
-            local wage = (cmd.payload and tonumber(cmd.payload.wage)) or 10000
-            local years = (cmd.payload and tonumber(cmd.payload.contract_years)) or 3
+            local fee = nonneg_int(cmd.payload and cmd.payload.fee, 0)
+            local signing_bonus = nonneg_int(cmd.payload and cmd.payload.signing_bonus, 0)
+            local wage = nonneg_int(cmd.payload and cmd.payload.wage, 10000)
+            local years = clamp_num(cmd.payload and cmd.payload.contract_years, 1, 10) or 3
             local from_tid = resolve_live_player_team(pid, (cmd.payload and tonumber(cmd.payload.from_team_id)) or 0)
             local release_clause = (cmd.payload and tonumber(cmd.payload.release_clause)) or -1
             if release_clause <= 0 then release_clause = -1 end
@@ -2531,7 +2581,7 @@ local function execute_single_command(cmd)
             if is_nat(to_tid) or is_nat(from_tid) then
                 ok_exec = false
                 msg = "Las selecciones nacionales no participan en traspasos ni cesiones."
-            elseif pid and to_tid and TransferPlayer and IsInCM and IsInCM() then
+            elseif pid and pid > 0 and to_tid and to_tid > 0 and TransferPlayer and IsInCM and IsInCM() then
                 local total_cost = math.max(0, math.floor(fee + signing_bonus))
                 local cur_budget = nil
                 if GetUserTransferBudget then
@@ -2559,12 +2609,12 @@ local function execute_single_command(cmd)
         elseif cmd.action == "loan_player" then
             local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
             local to_tid = cmd.payload and tonumber(cmd.payload.to_team_id)
-            local months = (cmd.payload and tonumber(cmd.payload.loan_months)) or 12
+            local months = clamp_num(cmd.payload and cmd.payload.loan_months, 1, 36) or 12
             local from_tid = resolve_live_player_team(pid, (cmd.payload and tonumber(cmd.payload.from_team_id)) or 0)
             if is_nat(to_tid) or is_nat(from_tid) then
                 ok_exec = false
                 msg = "Las selecciones nacionales no participan en cesiones."
-            elseif pid and to_tid and LoanPlayer and IsInCM and IsInCM() then
+            elseif pid and pid > 0 and to_tid and to_tid > 0 and LoanPlayer and IsInCM and IsInCM() then
                 prepare_player_for_move(pid)
                 local ok_ln, err_ln = pcall(LoanPlayer, pid, to_tid, math.floor(months), -1, from_tid)
                 ok_exec = ok_ln
@@ -2577,13 +2627,13 @@ local function execute_single_command(cmd)
             local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
             local to_tid = cmd.payload and tonumber(cmd.payload.to_team_id)
             local from_tid = resolve_live_player_team(pid, (cmd.payload and tonumber(cmd.payload.from_team_id)) or 0)
-            local fee = (cmd.payload and tonumber(cmd.payload.fee)) or 0
-            local wage = (cmd.payload and tonumber(cmd.payload.wage)) or 25000
-            local years = (cmd.payload and tonumber(cmd.payload.contract_years)) or 4
+            local fee = nonneg_int(cmd.payload and cmd.payload.fee, 0)
+            local wage = nonneg_int(cmd.payload and cmd.payload.wage, 25000)
+            local years = clamp_num(cmd.payload and cmd.payload.contract_years, 1, 10) or 4
             if is_nat(to_tid) or is_nat(from_tid) then
                 ok_exec = false
                 msg = "Las selecciones nacionales no participan en traspasos."
-            elseif pid and to_tid and TransferPlayer and IsInCM and IsInCM() then
+            elseif pid and pid > 0 and to_tid and to_tid > 0 and TransferPlayer and IsInCM and IsInCM() then
                 local cur_budget = nil
                 if GetUserTransferBudget then
                     local ok_gb, gb = pcall(GetUserTransferBudget)
@@ -2611,9 +2661,9 @@ local function execute_single_command(cmd)
             pcall(PlayerCaptureSetCamera, 1)
             local added = 0
             for _, item in ipairs(list) do
-                local pid = tonumber(item.ea_player_id)
-                local tid = tonumber(item.ea_team_id) or 0
-                local is_gk = (item.is_gk == true)
+                local pid = (type(item) == "table") and tonumber(item.ea_player_id) or nil
+                local tid = (type(item) == "table") and (tonumber(item.ea_team_id) or 0) or 0
+                local is_gk = (type(item) == "table" and item.is_gk == true)
                 if pid then
                     pcall(PlayerCaptureAddPlayer, pid, tid, is_gk)
                     added = added + 1
@@ -2641,6 +2691,7 @@ local function execute_single_command(cmd)
         local names = cmd.payload and cmd.payload.names
         local jersey = cmd.payload and tonumber(cmd.payload.jersey)
         local wage = cmd.payload and tonumber(cmd.payload.wage)
+        if wage and wage < 0 then wage = nil end
         local function safe_set_string_field(tbl, record_addr, field_name, new_value)
             if not (tbl and tbl.fields and MEMORY and MEMORY.WriteString and MEMORY.WriteBytes) then return false end
             local fld = tbl.fields[field_name]
@@ -2694,9 +2745,30 @@ local function execute_single_command(cmd)
                 while r > 0 do
                     local ok_p, cur_pid = pcall(function() return tonumber(pl_tbl:GetRecordFieldValue(r, "playerid")) end)
                     if ok_p and cur_pid == pid then
+                        local ATTR_1_99 = {
+                            overallrating = true, potential = true,
+                            crossing = true, finishing = true, headingaccuracy = true, shortpassing = true, volleys = true,
+                            defensiveawareness = true, standingtackle = true, slidingtackle = true,
+                            dribbling = true, curve = true, freekickaccuracy = true, longpassing = true, ballcontrol = true,
+                            shotpower = true, jumping = true, stamina = true, strength = true, longshots = true,
+                            acceleration = true, sprintspeed = true, agility = true, reactions = true, balance = true,
+                            aggression = true, interceptions = true, positioning = true, vision = true, penalties = true, composure = true,
+                            gkdiving = true, gkhandling = true, gkkicking = true, gkpositioning = true, gkreflexes = true,
+                        }
                         for k, v in pairs(fields) do
                             local num_v = tonumber(v)
                             if ALLOWED_PLAYER_NUM_FIELDS[k] and pl_tbl.fields[k] and num_v ~= nil then
+                                if ATTR_1_99[k] then
+                                    num_v = clamp_num(num_v, 1, 99)
+                                elseif k:sub(1, 17) == "preferredposition" then
+                                    num_v = clamp_num(num_v, 0, 27)
+                                elseif k == "skillmoves" or k == "weakfootabilitytypecode" then
+                                    num_v = clamp_num(num_v, 1, 5)
+                                elseif k == "preferredfoot" then
+                                    num_v = clamp_num(num_v, 1, 2)
+                                elseif num_v < 0 then
+                                    num_v = 0
+                                end
                                 local ok_s = pcall(function() pl_tbl:SetRecordFieldValue(r, k, math.floor(num_v)) end)
                                 if ok_s then applied_fields = applied_fields + 1 end
                             end
@@ -2831,12 +2903,17 @@ local function execute_single_command(cmd)
         end
     end
 
+    -- Ack compatible con el lector Rust (un objeto); incluye los ids ya
+    -- procesados en esta cola para que un ack sobrescrito no pierda el rastro.
+    TOUCHLINE_ACK_IDS = TOUCHLINE_ACK_IDS or {}
+    table.insert(TOUCHLINE_ACK_IDS, tostring(cmd.id or ""))
     write_json_atomic(COMMAND_ACK_FILE, {
         id = tostring(cmd.id or ""),
         action = tostring(cmd.action),
         ok = ok_exec,
         message = msg,
         executed_at = safe_time(),
+        processed_ids = TOUCHLINE_ACK_IDS,
     })
 
     return true
@@ -2860,13 +2937,42 @@ local function process_pending_command()
         write_file(COMMAND_FILE, "{}", "w")
     end
 
+    TOUCHLINE_ACK_IDS = {}
+    local function run_one(item)
+        if type(item) ~= "table" or not item.action then
+            write_json_atomic(COMMAND_ACK_FILE, {
+                id = tostring((type(item) == "table" and item.id) or ""),
+                action = "invalid",
+                ok = false,
+                message = "Comando mal formado en la cola",
+                executed_at = safe_time(),
+                processed_ids = TOUCHLINE_ACK_IDS,
+            })
+            return false
+        end
+        local ok_cmd, err_cmd = pcall(execute_single_command, item)
+        if not ok_cmd then
+            table.insert(TOUCHLINE_ACK_IDS, tostring(item.id or ""))
+            write_json_atomic(COMMAND_ACK_FILE, {
+                id = tostring(item.id or ""),
+                action = tostring(item.action),
+                ok = false,
+                message = "Error interno ejecutando comando: " .. tostring(err_cmd),
+                executed_at = safe_time(),
+                processed_ids = TOUCHLINE_ACK_IDS,
+            })
+            log("Error ejecutando comando " .. tostring(item.action) .. ": " .. tostring(err_cmd))
+            return false
+        end
+        return true
+    end
     if type(decoded.queue) == "table" and #decoded.queue > 0 then
         for _, item in ipairs(decoded.queue) do
-            execute_single_command(item)
+            run_one(item)
         end
         return true
     elseif decoded.action then
-        return execute_single_command(decoded)
+        return run_one(decoded)
     end
     return false
 end
@@ -2877,12 +2983,40 @@ local function apply_active_injuries_fitness()
     if not raw_inj or raw_inj == "" or raw_inj == "[]" then return end
     local ok_i, parsed_i = pcall(json.decode, raw_inj)
     if not ok_i or type(parsed_i) ~= "table" then return end
+    local cdate = get_current_cdate()
+    local cur_int = 0
+    if cdate and cdate.year and cdate.month and cdate.day then
+        cur_int = (tonumber(cdate.year) or 0) * 10000 + (tonumber(cdate.month) or 0) * 100 + (tonumber(cdate.day) or 0)
+    end
+    local kept = {}
+    local changed = false
     for _, entry in ipairs(parsed_i) do
-        local pid = (type(entry) == "table") and tonumber(entry.ea_player_id or entry.id) or tonumber(entry)
-        local fit = (type(entry) == "table") and tonumber(entry.fitness) or 5
-        if pid then
-            pcall(SetPlayerFitness, pid, math.max(5, math.min(80, math.floor(fit or 5))))
+        if type(entry) == "table" then
+            local pid = tonumber(entry.ea_player_id or entry.id)
+            local fit = tonumber(entry.fitness)
+            local ret = tonumber(entry.return_date_int)
+            if pid and pid > 0 and fit then
+                if fit >= 80 or (ret and cur_int > 0 and ret < cur_int) then
+                    -- Recuperado o lesión caducada: restaurar a 95 y salir de la lista.
+                    -- (La lista la genera Touchline desde sus lesiones activas; las
+                    -- lesiones simuladas no constan como isinjured en EA, así que no
+                    -- se usa ese campo para retirar a nadie.)
+                    pcall(SetPlayerFitness, pid, 95)
+                    changed = true
+                else
+                    pcall(SetPlayerFitness, pid, math.max(5, math.min(95, math.floor(fit))))
+                    table.insert(kept, entry)
+                end
+            else
+                -- Entrada sin fitness válido: no tocar al jugador y retirarla
+                changed = true
+            end
+        else
+            changed = true
         end
+    end
+    if changed then
+        write_json_atomic(ACTIVE_INJURIES_FILE, kept)
     end
 end
 
@@ -2909,12 +3043,14 @@ function TOUCHLINE_RUN(mode, ev_name)
         export_career_state(ev_name, false)
     else
         -- Modo completo ("sync", "manual", "autorun_init", etc.)
-        if ev_name ~= "POST_LOAD_PREPARE" and ev_name ~= "autorun_init" then
+        if ev_name ~= "autorun_init" then
             process_pending_command()
         end
         if (ev_name == "ENTERED_HUB_FIRST_TIME" or ev_name == "DAY_PASSED") and not TOUCHLINE_INJURY_TUNED then
-            TOUCHLINE_INJURY_TUNED = true
-            pcall(apply_injury_gameplay_params, 1.15, 0.50)
+            local ok_tune, tuned = pcall(apply_injury_gameplay_params, 1.15, 0.50)
+            if ok_tune and tuned then
+                TOUCHLINE_INJURY_TUNED = true
+            end
         end
         if ev_name == "DAY_PASSED" or ev_name == "ABOUT_TO_ENTER_PREMATCH" then
             apply_active_injuries_fitness()

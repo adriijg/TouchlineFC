@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { AssetsStatus, LiveSquadPlayer } from "../types/career";
-import { getFaceUrl, getInitials } from "../utils/media";
+import { getFaceUrl, getInitials, posIdToLabel } from "../utils/media";
 
 interface TacticalPitchProps {
   formation: string;
@@ -64,11 +64,24 @@ function slotCoords(slots: string[]): { x: number; y: number }[] {
   });
 }
 
+const IDEA_OPTIONS: Record<keyof TacticalIdea, string[]> = {
+  mentality: ["Muy defensiva", "Defensiva", "Equilibrada", "Ofensiva", "Muy ofensiva"],
+  pressing: ["Replegar", "Bloque medio", "Tras pérdida", "Presión alta", "Presión constante"],
+  defensiveLine: ["Baja", "Media-baja", "Media", "Alta", "Muy alta"],
+  passing: ["Directo", "Combinativo", "Posesión", "Por bandas", "Contraataque"],
+  tempo: ["Lento", "Normal", "Alto", "Muy alto"],
+};
+
 function loadIdea(storageKey: string): TacticalIdea {
   try {
     const raw = localStorage.getItem(storageKey);
     if (!raw) return DEFAULT_IDEA;
-    return { ...DEFAULT_IDEA, ...(JSON.parse(raw) as Partial<TacticalIdea>) };
+    const parsed = JSON.parse(raw) as Partial<TacticalIdea>;
+    const out = { ...DEFAULT_IDEA };
+    (Object.keys(IDEA_OPTIONS) as (keyof TacticalIdea)[]).forEach((k) => {
+      if (parsed[k] && IDEA_OPTIONS[k].includes(parsed[k] as string)) out[k] = parsed[k] as string;
+    });
+    return out;
   } catch {
     return DEFAULT_IDEA;
   }
@@ -91,16 +104,16 @@ export function TacticalPitch({
     setIdea(loadIdea(storageKey));
   }, [storageKey]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(idea));
+    } catch {
+      // La idea sigue visible aunque el almacenamiento local no esté disponible.
+    }
+  }, [idea, storageKey]);
+
   function updateIdea(patch: Partial<TacticalIdea>) {
-    setIdea((current) => {
-      const next = { ...current, ...patch };
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {
-        // La idea sigue visible aunque el almacenamiento local no esté disponible.
-      }
-      return next;
-    });
+    setIdea((current) => ({ ...current, ...patch }));
   }
 
   const controls: {
@@ -152,7 +165,7 @@ export function TacticalPitch({
                   {face ? <img src={face} alt="" /> : getInitials(player.name)}
                 </span>
                 <span className="fm-pitch-name">{player.name ?? `#${player.playerid}`}</span>
-                <small>{slots[index]} · {player.ovr ?? "—"}</small>
+                <small>{slots[index]} · {player.ovr ?? "—"}{posIdToLabel(player.position_id) !== slots[index] ? ` · fuera de posición (${posIdToLabel(player.position_id)})` : ""}</small>
               </button>
             );
           })}
@@ -193,6 +206,9 @@ export function TacticalPitch({
                 </li>
               ))}
             </ol>
+          )}
+          {players.length > 20 && (
+            <p className="muted">+{players.length - 20} más en plantilla (no caben en el banquillo de la pizarra).</p>
           )}
         </div>
       </div>

@@ -447,18 +447,6 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             UNIQUE(ea_league_id, season_label)
         );
 
-        INSERT OR IGNORE INTO league_champions (ea_league_id, season_label, ea_team_id, team_name) VALUES
-            (53, '2031/32', 243, 'Real Madrid'),
-            (53, '2032/33', 240, 'Atlético de Madrid'),
-            (53, '2033/34', 240, 'Atlético de Madrid'),
-            (53, '2034/35', 241, 'FC Barcelona'),
-            (53, '2035/36', 240, 'Atlético de Madrid'),
-            (53, '2036/37', 240, 'Atlético de Madrid'),
-            (53, '2037/38', 240, 'Atlético de Madrid'),
-            (53, '2038/39', 241, 'FC Barcelona'),
-            (53, '2039/40', 241, 'FC Barcelona'),
-            (53, '2040/41', 243, 'Real Madrid');
-
         CREATE INDEX IF NOT EXISTS idx_teams_league ON teams(league_id);
         CREATE INDEX IF NOT EXISTS idx_players_team ON players(team_id);
         CREATE INDEX IF NOT EXISTS idx_players_ea_id ON players(ea_player_id);
@@ -466,6 +454,57 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         CREATE INDEX IF NOT EXISTS idx_pms_match ON player_match_stats(match_id);
         CREATE INDEX IF NOT EXISTS idx_pms_player ON player_match_stats(player_id);
         CREATE INDEX IF NOT EXISTS idx_pss_season_player ON player_season_stats(season_id, player_id);
+
+        -- Detalle de acta: posesión/tiros y eventos (gol/asistencia/parada/MVP)
+        -- capturados en vivo si el bridge los expone; si no, quedan a NULL.
+        CREATE TABLE IF NOT EXISTS match_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            match_date_int INTEGER NOT NULL,
+            comp_name TEXT NOT NULL DEFAULT '',
+            home_team_name TEXT NOT NULL DEFAULT '',
+            away_team_name TEXT NOT NULL DEFAULT '',
+            minute INTEGER,
+            event_type TEXT NOT NULL,
+            ea_player_id INTEGER,
+            player_name TEXT NOT NULL DEFAULT '',
+            team_name TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT '',
+            UNIQUE(season_label, match_date_int, home_team_name, away_team_name, event_type, minute, ea_player_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_match_events_match
+            ON match_events(season_label, match_date_int);
+
+        -- Archivo automático de fin de temporada (una fila por temporada/club)
+        CREATE TABLE IF NOT EXISTS season_archive (
+            season_label TEXT NOT NULL,
+            user_team_name TEXT NOT NULL DEFAULT '',
+            league_name TEXT NOT NULL DEFAULT '',
+            league_pos INTEGER,
+            played INTEGER NOT NULL DEFAULT 0,
+            won INTEGER NOT NULL DEFAULT 0,
+            drawn INTEGER NOT NULL DEFAULT 0,
+            lost INTEGER NOT NULL DEFAULT 0,
+            gf INTEGER NOT NULL DEFAULT 0,
+            ga INTEGER NOT NULL DEFAULT 0,
+            pts INTEGER NOT NULL DEFAULT 0,
+            trophies TEXT NOT NULL DEFAULT '',
+            archived_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (season_label, user_team_name)
+        );
+
+        -- Registro de conversaciones con jugadores (hablar/motivar/advertir)
+        CREATE TABLE IF NOT EXISTS player_talks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL DEFAULT '',
+            talk_type TEXT NOT NULL,
+            in_game_date TEXT NOT NULL DEFAULT '',
+            morale_delta INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_player_talks_player ON player_talks(ea_player_id, id DESC);
         ",
     )?;
 
@@ -530,11 +569,25 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         "ALTER TABLE player_match_minutes ADD COLUMN position_id INTEGER",
         "ALTER TABLE players ADD COLUMN common_name TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE players ADD COLUMN jersey_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE played_matches ADD COLUMN possession_home REAL",
+        "ALTER TABLE played_matches ADD COLUMN shots_home INTEGER",
+        "ALTER TABLE played_matches ADD COLUMN shots_away INTEGER",
+        "ALTER TABLE played_matches ADD COLUMN shots_on_target_home INTEGER",
+        "ALTER TABLE played_matches ADD COLUMN shots_on_target_away INTEGER",
+        "ALTER TABLE played_matches ADD COLUMN home_team_id INTEGER",
+        "ALTER TABLE played_matches ADD COLUMN away_team_id INTEGER",
     ] {
         let _ = conn.execute(col_sql, []);
     }
 
-    // Marcar explícitamente selecciones nacionales en bases existentes y limpiar ofertas inválidas de selecciones
+    // Migraciones destructivas/backfills: solo una vez (PRAGMA user_version).
+    // Antes corrían en cada apertura: borraban ofertas del buzón y resucitaban
+    // movimientos borrados por el usuario.
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if user_version < 1 {
+    // Marcar selecciones nacionales en bases existentes y limpiar ofertas inválidas
     let _ = conn.execute(
         "UPDATE teams
          SET is_national_team = 1
@@ -641,6 +694,16 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
            )",
         [],
     );
+
+    // Campeones ficticios sembrados por versiones anteriores (2031/32-2040/41)
+    let _ = conn.execute(
+        "DELETE FROM league_champions
+         WHERE ea_league_id = 53 AND season_label IN
+           ('2031/32','2032/33','2033/34','2034/35','2035/36','2036/37','2037/38','2038/39','2039/40','2040/41')",
+        [],
+    );
+    let _ = conn.execute("PRAGMA user_version = 1", []);
+    }
 
     Ok(())
 }

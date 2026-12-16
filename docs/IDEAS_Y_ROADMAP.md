@@ -41,10 +41,10 @@ Primera pantalla al abrir el Modo Carrera, pensada como centro de mando rápido 
 
 ### 🏟️ Módulo B — Club: Identidad, Directiva, Afición y Objetivos *(P1)*
 Apartado propio para consultar la realidad institucional del club que diriges:
-- [ ] **Perfil e identidad del club:**
+- [~] **Perfil e identidad del club:** presupuesto, masa salarial semanal/anual, competiciones, trofeos y últimas temporadas archivadas; estadio/capacidad «sin datos del bridge» (no expuesto por Lua). Pendiente de probar en el juego.
   - Resumen de las últimas temporadas del club, presupuesto de traspasos y masa salarial.
   - Estadio donde juega (nombre, capacidad), palmarés/trofeos ganados y competiciones que disputa esta temporada.
-- [ ] **Triángulo de confianza (Directiva · Afición · Plantilla):**
+- [~] **Triángulo de confianza (Directiva · Afición · Plantilla):**
   - [~] **Ánimo de la Directiva + Objetivos mínimos:** metas obligatorias de liga, copa/Europa y economía. Si la confianza de la directiva cae demasiado, **tu puesto corre peligro** (aviso de cese).
   - [~] **Ánimo de la Afición + Objetivos de la grada:** metas secundarias (juego ofensivo, canteranos, resultados ante rivales históricos). Tienen menor peso directo sobre el despido, pero **si la afición está descontenta los jugadores rinden peor** (penalización en moral/gameplay).
   - [~] **Ánimo de la Plantilla:** cohesión general del vestuario. Si el vestuario se rompe, **los jugadores rinden por debajo de su nivel y la directiva cuestiona tu continuidad**.
@@ -66,7 +66,7 @@ Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil 
 - [x] **Histórico por Temporada e Histórico de Clubes:** temporadas anteriores (`player_season_history`) e historial completo de movimientos con clubes de origen/destino, tipo de operación y precio (`player_movements`).
 - [x] **Estado físico y anímico visible:** indicador claro de **estado de forma** y **ánimo/motivación**, y si está lesionado mostrar **tipo de lesión y fecha exacta hasta cuándo estará de baja**.
 - [x] **Acciones rápidas existentes:** declarar transferible, declarar cedible, renovar contrato, cambiar dorsal, fichar o pedir cesión.
-- [ ] **Hablar con el jugador:** botón en la ficha para conversar directamente (motivar, felicitar por rendimiento, advertir por entrenamientos/actitud, gestionar promesas de minutos o salidas).
+- [x] **Hablar con el jugador:** motivar/felicitar/advertir/prometer minutos/hablar de salida desde la ficha, con respuesta en Buzón, delta moral y promesa de minutos. Pendiente de probar en el juego. botón en la ficha para conversar directamente (motivar, felicitar por rendimiento, advertir por entrenamientos/actitud, gestionar promesas de minutos o salidas).
 - [x] **Editor de jugadores (`P2`):** modificar atributos, posiciones, edad, dorsal, pie hábil, filigranas, pierna mala, contrato y PlayStyles con sincronización hacia EA FC 25 y SQLite.
 
 ---
@@ -85,18 +85,18 @@ Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil 
 - [x] **Lectura completa de partidos de la temporada:** todos los partidos de **LaLiga** (380 partidos, J1–J38) y **UEFA Champions League** (144 partidos, 8 jornadas) leídos desde `MainHubManager` y persistidos en SQLite (`career_fixtures_cache`); lectura automática de **Copa del Rey** y **Supercopas** conforme avanzan en la partida, más creación/edición manual desde el menú contextual del calendario.
 - [x] **Vista de lista con los próximos partidos** (priorizada arriba junto al calendario mensual) y actualización de marcadores en tiempo real al completar partidos.
 - [~] **Ficha detallada de partido disputado:** al hacer clic o clic derecho (**Ver acta del partido**) en un encuentro ya jugado, mostrar:
-  - [ ] **Captura automática de posesión, tiros a puerta y minuto exacto de cada gol** al finalizar partidos nuevos en vivo.
-  - [ ] **Guardar goles, asistencias, paradas del portero y MVP por partido en todos los encuentros históricos** (actualmente los partidos de jornadas pasadas reconstruidos sin captura en vivo solo guardan minutos y notas).
+  - [~] **Captura automática de posesión, tiros a puerta y minuto exacto de cada gol:** estructura SQLite/Rust/UI preparada (`match_detail`, `match_events`); el bridge no expone API conocida, queda pendiente de probar/descubrir en el juego. al finalizar partidos nuevos en vivo.
+  - [~] **Guardar goles, asistencias, paradas del portero y MVP por partido en todos los encuentros históricos** (actualmente los partidos de jornadas pasadas reconstruidos sin captura en vivo solo guardan minutos y notas).
   - Onces titulares y sustituciones de ambos equipos.
-- [ ] **Simulación de días desde Touchline FC (`P2`):** avanzar fechas hacia EA FC 25 deteniéndose automáticamente ante mensajes críticos, ofertas o día de partido.
+- [~] **Simulación de días desde Touchline FC (`P2`):** no aplicada al juego sin API segura; preparada/documentada, pendiente de probar en casa. avanzar fechas hacia EA FC 25 deteniéndose automáticamente ante mensajes críticos, ofertas o día de partido.
 
 ---
 
 ### 🏆 Módulo G — Competiciones (Clasificación y Partidos) *(P2 · Ampliación de `Ligas y Equipos`)*
 - [x] **Clasificaciones de ligas en vivo**, jornadas (`‹ Jornada N ›`) y líderes estadísticos (`Goleadores`, `Asistentes`, `P. a Cero`, `Amarillas`, `Rojas`, `Mejor Nota`) con caché persistente en SQLite (`live_standings_cache`).
 - [x] **Filtro "Mis competiciones" vs "Otras competiciones" y botones clicables:** separación por defecto de las competiciones que disputa tu club (**LaLiga**, **UEFA Champions League**, etc.) frente a **Otras competiciones**, con selector horizontal por botones.
-- [ ] **Visor completo de Copas y Competiciones Europeas:** cuadros de eliminatorias, fase liga/grupos de **UEFA Champions League** / Europa League, Copa del Rey y Supercopas.
-- [ ] **Archivado automático al cierre de temporada** (sin depender solo del botón manual actual).
+- [~] **Visor completo de Copas y Competiciones Europeas:** eliminatorias desde fixtures sincronizados sin inventar cruces. Pendiente de probar en el juego. cuadros de eliminatorias, fase liga/grupos de **UEFA Champions League** / Europa League, Copa del Rey y Supercopas.
+- [~] **Archivado automático al cierre de temporada:** backend `season_archive` + botón/tabla en Carrera; autodetección de cambio de temporada pendiente de probar en el juego. (sin depender solo del botón manual actual).
 
 ---
 
@@ -110,13 +110,13 @@ Sección dedicada al legado completo de tu partida:
 ## 3. Motor de Simulación Realista y Bugs Conocidos
 
 ### ⚙️ Motores de Simulación Pendientes *(P2)*
-- [ ] **Simulación de estadísticas de otras ligas (`Rust + rayon`):** generar `PJ`, `MIN`, `G`, `A`, `xG` y `Nota` coherentes para jugadores de ligas que EA FC 25 no detalla en vivo, archivándolas también por temporada.
-- [ ] **Sistema realista de Overall (OVR) basado en rendimiento:** reducir el peso del **POT estático** para que los jóvenes no alcancen medias 88–94 automáticamente; hacer que el crecimiento y el declive dependan de minutos jugados, titularidad, nota media, goles/asistencias/porterías a cero y edad.
+- [~] **Simulación de estadísticas de otras ligas:** lógica pura Rust testeable + UI experimental apagable (sin rayon ni aplicación automática). Pendiente de probar en el juego. generar `PJ`, `MIN`, `G`, `A`, `xG` y `Nota` coherentes para jugadores de ligas que EA FC 25 no detalla en vivo, archivándolas también por temporada.
+- [~] **Sistema realista de Overall (OVR) basado en rendimiento:** vista previa experimental apagable, no se aplica al juego/BD. Pendiente de probar en el juego. reducir el peso del **POT estático** para que los jóvenes no alcancen medias 88–94 automáticamente; hacer que el crecimiento y el declive dependan de minutos jugados, titularidad, nota media, goles/asistencias/porterías a cero y edad.
 
 ### 🐛 Bugs y Ajustes de Jugabilidad Pendientes *(P1)*
-- [ ] **Velocidad / ritmo del equipo frente a la CPU:** investigar por qué los jugadores del usuario se sienten más lentos que los rivales de la CPU durante los partidos (revisar `GameplayAttribulator` / fitness / parámetros de sprint o aceleración en el bridge Lua).
+- [~] **Velocidad / ritmo del equipo frente a la CPU:** fitness ya no se capa a 80 (clamp 5–95, recuperados ≥80 salen de `active_injuries`); pendiente de probar en el juego. investigar por qué los jugadores del usuario se sienten más lentos que los rivales de la CPU durante los partidos (revisar `GameplayAttribulator` / fitness / parámetros de sprint o aceleración en el bridge Lua).
 - [x] **Lectura robusta del calendario completo de EA FC 25:** resuelto sin bloqueos/crashes mediante lectura segura de `MainHubManager` + `StandingsViewManager` + caché SQLite (`career_fixtures_cache`).
-- [ ] **Avisos automáticos extra en Buzón:** sanciones por acumulación de tarjetas y resúmenes automáticos post-partido.
+- [x] **Avisos automáticos extra en Buzón:** sanciones por acumulación y resumen post-partido. Pendiente de probar en el juego. sanciones por acumulación de tarjetas y resúmenes automáticos post-partido.
 
 ---
 

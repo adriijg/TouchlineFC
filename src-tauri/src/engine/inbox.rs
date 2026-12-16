@@ -228,7 +228,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub fn civil_from_days_pub(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -250,7 +250,11 @@ fn parse_dd_mm_yyyy(date_str: &str) -> Option<(i64, i64, i64)> {
     let d = parts[0].parse::<i64>().ok()?;
     let m = parts[1].parse::<i64>().ok()?;
     let y = parts[2].parse::<i64>().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1900..=2200).contains(&y) {
+        return None;
+    }
+    // Rechaza fechas imposibles (31/02) comprobando el viaje de ida y vuelta
+    if civil_from_days_pub(days_from_civil(y, m, d)) != (y, m, d) {
         return None;
     }
     Some((y, m, d))
@@ -261,7 +265,7 @@ pub fn add_days_dd_mm_yyyy(date_str: &str, days: i64) -> String {
     let Some((y, m, d)) = parse_dd_mm_yyyy(date_str) else {
         return date_str.to_string();
     };
-    let (ny, nm, nd) = civil_from_days(days_from_civil(y, m, d) + days);
+    let (ny, nm, nd) = civil_from_days_pub(days_from_civil(y, m, d) + days);
     format!("{nd}/{nm}/{ny}")
 }
 
@@ -291,7 +295,12 @@ pub struct IncomingTransferReply {
 }
 
 /// Evalúa la contraoferta del mánager ante una oferta entrante de traspaso.
-pub fn negotiate_incoming_transfer(input: IncomingTransferOfferInput) -> IncomingTransferReply {
+pub fn negotiate_incoming_transfer(mut input: IncomingTransferOfferInput) -> IncomingTransferReply {
+    input.initial_offer = input.initial_offer.max(0);
+    input.max_fee = input.max_fee.max(input.initial_offer);
+    input.asked_fee = input.asked_fee.max(0);
+    input.sell_on_pct = input.sell_on_pct.clamp(0, 50);
+    input.patience_left = input.patience_left.max(0);
     let sell_on_penalty = (input.sell_on_pct.clamp(0, 25) as f64) * 0.0045;
     let effective_max = ((input.max_fee as f64) * (1.0 - sell_on_penalty))
         .round()
@@ -366,7 +375,14 @@ pub struct IncomingLoanReply {
 }
 
 /// Evalúa la contraoferta del mánager en una negociación de cesión (por defecto más dura).
-pub fn negotiate_incoming_loan(input: IncomingLoanOfferInput) -> IncomingLoanReply {
+pub fn negotiate_incoming_loan(mut input: IncomingLoanOfferInput) -> IncomingLoanReply {
+    input.current_wage_split_pct = input.current_wage_split_pct.clamp(0, 100);
+    input.asked_wage_split_pct = input.asked_wage_split_pct.clamp(0, 100);
+    input.max_wage_split_pct = input.max_wage_split_pct.clamp(0, 100);
+    input.loan_months = input.loan_months.clamp(1, 36);
+    input.buy_option_fee = input.buy_option_fee.max(0);
+    input.estimated_value = input.estimated_value.max(0);
+    input.patience_left = input.patience_left.max(0);
     let mut resistance_pct = 0_i64;
     if input.buy_option_type == "mandatory" {
         resistance_pct += 14;
@@ -387,7 +403,7 @@ pub fn negotiate_incoming_loan(input: IncomingLoanOfferInput) -> IncomingLoanRep
         resistance_pct -= 5; // 2 años les da estabilidad y ceden algo más en salario
     }
 
-    let effective_max_split = (input.max_wage_split_pct - resistance_pct).clamp(25, 100);
+    let effective_max_split = (input.max_wage_split_pct.clamp(0, 100) - resistance_pct).clamp(0, 100);
     if input.asked_wage_split_pct <= effective_max_split {
         return IncomingLoanReply {
             outcome: "accepted".to_string(),
@@ -766,6 +782,9 @@ mod tests {
             squad_role: Some(1),
             morale: None::<LivePlayerMorale>,
             comp_stats: vec![],
+            game_injured: false,
+            game_injury_type: None,
+            game_recovery_days: None,
         }
     }
 

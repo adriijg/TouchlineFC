@@ -295,6 +295,13 @@ const ALLOWED_ATTR_KEYS: [&str; 34] = [
     "gkreflexes",
 ];
 
+fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<PlayerRow>, AppError> {
     let ref_year = filter.reference_year.unwrap_or(2025);
 
@@ -326,7 +333,7 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
 
     if filter.only_free_agents == Some(true) {
         sql.push_str(
-            " AND (t.id IS NULL OR t.league_id IS NULL OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383))",
+            " AND (t.id IS NULL OR t.league_id IS NULL OR t.is_national_team = 1 OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383))",
         );
     } else if let Some(tid) = filter.team_id {
         sql.push_str(" AND p.team_id = ?");
@@ -345,9 +352,9 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
         for pos in positions {
             let trimmed = pos.trim();
             if !trimmed.is_empty() {
-                parts.push("p.position = ? OR (',' || p.secondary_positions || ',') LIKE ?");
+                parts.push("p.position = ? OR (',' || p.secondary_positions || ',') LIKE ? ESCAPE '\\'");
                 bind_values.push(Value::Text(trimmed.to_string()));
-                bind_values.push(Value::Text(format!("%,{trimmed},%")));
+                bind_values.push(Value::Text(format!("%,{},%", escape_like(trimmed))));
             }
         }
         if !parts.is_empty() {
@@ -423,14 +430,14 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
             if ALLOWED_ATTR_KEYS.contains(&af.key.as_str()) {
                 if let Some(min_v) = af.min {
                     sql.push_str(&format!(
-                        " AND COALESCE(json_extract(p.attributes_json, '$.{}'), 0) >= ?",
+                        " AND COALESCE(CASE WHEN json_valid(p.attributes_json) THEN json_extract(p.attributes_json, '$.{}') END, 0) >= ?",
                         af.key
                     ));
                     bind_values.push(Value::Integer(min_v));
                 }
                 if let Some(max_v) = af.max {
                     sql.push_str(&format!(
-                        " AND COALESCE(json_extract(p.attributes_json, '$.{}'), 0) <= ?",
+                        " AND COALESCE(CASE WHEN json_valid(p.attributes_json) THEN json_extract(p.attributes_json, '$.{}') END, 0) <= ?",
                         af.key
                     ));
                     bind_values.push(Value::Integer(max_v));
@@ -439,8 +446,8 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
         }
     }
     if let Some(search) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        sql.push_str(" AND p.full_name LIKE ?");
-        bind_values.push(Value::Text(format!("%{search}%")));
+        sql.push_str(" AND p.full_name LIKE ? ESCAPE '\\'");
+        bind_values.push(Value::Text(format!("%{}%", escape_like(search))));
     }
 
     let order_clause = match filter.sort_by.as_deref() {
@@ -519,12 +526,12 @@ pub fn get_player_by_ea_id(
     let mut stmt = conn.prepare(
         "SELECT p.id, p.ea_player_id,
                 CASE
-                    WHEN t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383) OR t.league_id IS NULL THEN NULL
+                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.is_national_team = 1 OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383) THEN NULL
                     ELSE t.ea_team_id
                 END AS club_ea_team_id,
                 p.full_name,
                 CASE
-                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383) THEN 'Agente Libre'
+                    WHEN t.id IS NULL OR t.league_id IS NULL OR t.is_national_team = 1 OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383) THEN 'Agente Libre'
                     ELSE t.name
                 END AS team_name,
                 p.position, p.secondary_positions, p.nationality_id, p.nationality, p.birth_date,
@@ -592,7 +599,7 @@ pub fn get_player_by_ea_id(
 }
 
 pub fn get_career_rules(conn: &Connection) -> Result<CareerRules, AppError> {
-    conn.query_row(
+    let row = conn.query_row(
         "SELECT salary_cap_enabled, dynamic_difficulty_enabled, realism_preset, fatigue_multiplier, growth_multiplier
          FROM career_rules WHERE id = 1",
         [],
@@ -605,25 +612,46 @@ pub fn get_career_rules(conn: &Connection) -> Result<CareerRules, AppError> {
                 growth_multiplier: r.get(4)?,
             })
         },
-    )
-    .map_err(AppError::from)
+    );
+    match row {
+        Ok(rules) => Ok(rules),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(CareerRules {
+            salary_cap_enabled: true,
+            dynamic_difficulty_enabled: true,
+            realism_preset: "simulador".to_string(),
+            fatigue_multiplier: 1.0,
+            growth_multiplier: 1.0,
+        }),
+        Err(e) => Err(AppError::from(e)),
+    }
 }
 
 pub fn update_career_rules(conn: &Connection, rules: &CareerRules) -> Result<(), AppError> {
+    let fatigue = if rules.fatigue_multiplier.is_finite() {
+        rules.fatigue_multiplier.clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
+    let growth = if rules.growth_multiplier.is_finite() {
+        rules.growth_multiplier.clamp(0.0, 3.0)
+    } else {
+        1.0
+    };
     conn.execute(
-        "UPDATE career_rules
-         SET salary_cap_enabled = ?1,
-             dynamic_difficulty_enabled = ?2,
-             realism_preset = ?3,
-             fatigue_multiplier = ?4,
-             growth_multiplier = ?5
-         WHERE id = 1",
+        "INSERT INTO career_rules (id, salary_cap_enabled, dynamic_difficulty_enabled, realism_preset, fatigue_multiplier, growth_multiplier)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+             salary_cap_enabled = excluded.salary_cap_enabled,
+             dynamic_difficulty_enabled = excluded.dynamic_difficulty_enabled,
+             realism_preset = excluded.realism_preset,
+             fatigue_multiplier = excluded.fatigue_multiplier,
+             growth_multiplier = excluded.growth_multiplier",
         params![
             i64::from(rules.salary_cap_enabled),
             i64::from(rules.dynamic_difficulty_enabled),
             rules.realism_preset,
-            rules.fatigue_multiplier,
-            rules.growth_multiplier,
+            fatigue,
+            growth,
         ],
     )?;
     Ok(())

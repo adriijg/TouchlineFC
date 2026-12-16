@@ -90,6 +90,12 @@ pub fn run() {
             commands::record_match_result_payload,
             commands::list_played_matches,
             commands::get_player_match_minutes_history,
+            commands::talk_to_player,
+            commands::archive_season,
+            commands::list_season_archive,
+            commands::generate_sanction_alerts,
+            commands::simulate_other_league_stats,
+            commands::preview_performance_ovr,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

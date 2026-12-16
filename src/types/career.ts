@@ -531,6 +531,7 @@ export interface CommandAckPayload {
   ok: boolean;
   message: string | null;
   executed_at: number | null;
+  processed_ids?: string[];
 }
 
 export interface BridgeStatus {
@@ -619,6 +620,7 @@ export interface PlayedMatchRow {
   away_red_cards?: number | null;
   home_xg?: number | null;
   away_xg?: number | null;
+  events?: MatchEventRow[];
   players: PlayedMatchPlayerRow[];
 }
 
@@ -631,4 +633,57 @@ export interface PlayerMatchMinuteRecord {
   comp_id: number | null;
   comp_name: string | null;
   score_label: string | null;
+}
+
+export interface MatchEventRow {
+  minute: number | null;
+  event_type: string;
+  ea_player_id: number | null;
+  player_name: string;
+  team_name: string;
+  detail: string;
+}
+
+export interface TalkResult {
+  message: string;
+  morale_delta: number;
+  reply: string;
+}
+
+export interface SeasonArchiveRow {
+  season_label: string;
+  user_team_name: string;
+  league_name: string;
+  league_pos: number | null;
+  played: number;
+  won: number;
+  drawn: number;
+  lost: number;
+  gf: number;
+  ga: number;
+  pts: number;
+  trophies: string;
+}
+
+export interface SimPlayerStats {
+  ea_player_id: number;
+  name: string;
+  team_name: string;
+  position: string;
+  apps: number;
+  minutes: number;
+  goals: number;
+  assists: number;
+  xg: number;
+  avg_rating: number;
+  clean_sheets: number;
+}
+
+export interface PerformanceOvrResult {
+  ea_player_id: number;
+  name: string;
+  current_ovr: number;
+  suggested_ovr: number;
+  delta: number;
+  reason: string;
 }

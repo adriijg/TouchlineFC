@@ -40,7 +40,9 @@ export function getUpcomingFixtures(
   currentDate: CareerDate | null | undefined,
   limit = 5
 ): LiveFixture[] {
-  const today = currentDate ? careerDateToUtc(currentDate) : Number.NEGATIVE_INFINITY;
+  // Sin fecha actual no se puede saber qué es "próximo": no devolver pasados.
+  if (!currentDate) return [];
+  const today = careerDateToUtc(currentDate);
   return fixtures
     .filter((fixture) => !fixture.played && fixtureDateToUtc(fixture) >= today)
     .sort((a, b) => fixtureDateToUtc(a) - fixtureDateToUtc(b))
@@ -103,12 +105,21 @@ export function getTransferWindowStatus(
   };
 }
 
-function parseSpanishDate(value: string): number | null {
+export function parseSpanishDate(value: string): number | null {
   const parts = value.trim().split(/[/-]/).map(Number);
   if (parts.length !== 3 || parts.some((part) => !Number.isFinite(part))) return null;
   const [day, month, year] = parts;
   if (day < 1 || day > 31 || month < 1 || month > 12 || year < 2000) return null;
-  return Date.UTC(year, month - 1, day);
+  const utc = Date.UTC(year, month - 1, day);
+  const check = new Date(utc);
+  if (
+    check.getUTCDate() !== day ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCFullYear() !== year
+  ) {
+    return null; // fecha imposible (31/02)
+  }
+  return utc;
 }
 
 function moraleScore(player: LiveSquadPlayer): number | null {
@@ -160,7 +171,12 @@ export function buildSquadAlerts(args: {
     }
   }
 
-  for (const injury of injuries.filter((item) => item.status === "active")) {
+  for (const injury of injuries.filter((item) => {
+    if (item.status !== "active") return false;
+    if (!currentDate) return true;
+    const ret = parseSpanishDate(item.expected_return_date);
+    return ret === null || daysBetween(currentDate, ret) > 0;
+  })) {
     alerts.push({
       id: `injury-${injury.id}`,
       tone: injury.severity === "severe" ? "danger" : "warning",
@@ -180,8 +196,10 @@ export function buildSquadAlerts(args: {
         title: `${promise.player_name}: promesa por vencer`,
         detail:
           remaining < 0
-            ? `Venció hace ${Math.abs(remaining)} días.`
-            : `Quedan ${remaining} días para cumplirla.`,
+            ? `Venció hace ${Math.abs(remaining)} día${Math.abs(remaining) === 1 ? "" : "s"}.`
+            : remaining === 0
+              ? "Vence hoy."
+              : `Quedan ${remaining} día${remaining === 1 ? "" : "s"} para cumplirla.`,
         playerId: promise.ea_player_id,
       });
     }
@@ -206,7 +224,7 @@ export function estimatePlayerCondition(
     return { score: 100, label: "Infiltrado", tone: "warn", detail: "Disponible para el partido; recuperación posterior más larga." };
   }
   if (activeInjury) {
-    const score = Math.max(5, Math.min(80, activeInjury.fitness_impact || 5));
+    const score = Math.max(5, Math.min(95, activeInjury.fitness_impact || 5));
     return {
       score,
       label: activeInjury.severity === "knock" ? "Tocado" : "Lesionado",

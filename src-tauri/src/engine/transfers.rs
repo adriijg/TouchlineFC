@@ -57,7 +57,12 @@ fn round_to_500(v: f64) -> i64 {
 }
 
 /// Evalúa la oferta Club ↔ Club teniendo en cuenta contrato restante, potencial y % de futura venta.
-pub fn evaluate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
+pub fn evaluate_club_offer(mut input: ClubOfferInput) -> ClubNegotiationReply {
+    input.offered_fee = input.offered_fee.max(0);
+    input.market_value_est = input.market_value_est.max(0);
+    input.sell_on_pct = input.sell_on_pct.clamp(0, 50);
+    input.patience = input.patience.clamp(0, 100);
+    input.player_age = input.player_age.clamp(15, 50);
     let years_left = (input.contract_until - input.current_year).max(0);
     let contract_factor = match years_left {
         0 => 0.55,
@@ -142,7 +147,13 @@ pub fn evaluate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
 }
 
 /// Evalúa la oferta contractual Jugador ↔ Club (salario semanal, prima, años y cláusula).
-pub fn evaluate_player_contract(input: ContractOfferInput) -> ContractNegotiationReply {
+pub fn evaluate_player_contract(mut input: ContractOfferInput) -> ContractNegotiationReply {
+    input.offered_wage = input.offered_wage.max(0);
+    input.base_wage_est = input.base_wage_est.max(0);
+    input.signing_bonus = input.signing_bonus.max(0);
+    input.release_clause = input.release_clause.map(|c| c.max(0));
+    input.patience = input.patience.clamp(0, 100);
+    input.player_age = input.player_age.clamp(15, 50);
     let preferred_years = if input.player_age >= 32 {
         2
     } else if input.player_age >= 29 {
@@ -159,7 +170,7 @@ pub fn evaluate_player_contract(input: ContractOfferInput) -> ContractNegotiatio
     let effective_wage = (input.offered_wage as f64) + weekly_bonus_equiv;
 
     let clause_factor = match input.release_clause {
-        Some(c) if c < input.base_wage_est * 400 => 0.94,
+        Some(c) if c < input.base_wage_est.saturating_mul(400) => 0.94,
         Some(_) => 1.0,
         None => 1.05,
     };
@@ -213,7 +224,7 @@ pub fn evaluate_player_contract(input: ContractOfferInput) -> ContractNegotiatio
     }
 
     let counter_wage = round_to_500(required_wage as f64);
-    let counter_bonus = round_to_50k((counter_wage * 10) as f64);
+    let counter_bonus = round_to_50k(counter_wage.saturating_mul(10) as f64);
     ContractNegotiationReply {
         status: "counter".to_string(),
         counter_wage: Some(counter_wage),

@@ -801,6 +801,8 @@ th {
 .modal {
   width: 420px;
   max-width: 92vw;
+  max-height: 92vh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -3152,3 +3154,14 @@ tr.drag-over-row {
 .fm-records-grid small { color: #cbd5e1; line-height: 1.35; }
 @media (max-width: 1000px) { .fm-records-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 620px) { .fm-records-grid { grid-template-columns: 1fr; } }
+
+.badge-soft {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}

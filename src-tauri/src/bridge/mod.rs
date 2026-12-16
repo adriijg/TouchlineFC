@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -324,6 +325,8 @@ pub struct CommandAckPayload {
     pub ok: bool,
     pub message: Option<String>,
     pub executed_at: Option<i64>,
+    #[serde(default)]
+    pub processed_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -443,15 +446,28 @@ pub fn read_pending_command(bridge_dir: &Path) -> Option<BridgeCommand> {
     serde_json::from_str(&raw).ok()
 }
 
+static COMMAND_SEQ: AtomicU64 = AtomicU64::new(0);
+static COMMAND_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn write_command(
     bridge_dir: &Path,
     action: &str,
     payload: serde_json::Value,
 ) -> Result<BridgeCommand, AppError> {
+    // Serializa el read-modify-write de la cola: dos comandos en el mismo
+    // segundo no deben pisarse ni compartir id/tmp.
+    let _lock = COMMAND_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     std::fs::create_dir_all(bridge_dir)?;
     let ts = now_unix_secs();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let seq = COMMAND_SEQ.fetch_add(1, Ordering::SeqCst);
     let cmd = BridgeCommand {
-        id: format!("cmd-{ts}"),
+        id: format!("cmd-{ts}-{nanos:09}-{seq}"),
         action: action.to_string(),
         payload,
         created_at: ts,
@@ -486,7 +502,7 @@ pub fn write_command(
     let json = serde_json::to_string_pretty(&out_val)
         .map_err(|e| AppError::Message(format!("Error serializando comando: {e}")))?;
 
-    let tmp_path = bridge_dir.join("command.json.tmp");
+    let tmp_path = bridge_dir.join(format!("command.json.{seq}.tmp"));
     std::fs::write(&tmp_path, json)?;
     std::fs::rename(&tmp_path, &final_path)?;
     Ok(cmd)
