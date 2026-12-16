@@ -32,7 +32,7 @@ Primera pantalla al abrir el Modo Carrera, pensada como centro de mando rápido 
 - [x] **Tarjetas resumen del club:** próximo partido (rival, competición, fecha y localía), posición actual en liga y presupuesto disponible.
 - [x] **Calendario compacto en portada:** próximos 3–5 encuentros y cuenta atrás hacia cierres de ventana de mercado.
 - [x] **Buzón rápido:** últimas conversaciones con jugadores/representantes y **ofertas entrantes** de traspaso o cesión pendientes de respuesta.
-- [ ] **Panel de alertas y problemas de plantilla:**
+- [x] **Panel de alertas y problemas de plantilla:**
   - [x] **Apercibidos de sanción:** recuento de tarjetas amarillas acumuladas y aviso cuando a un futbolista le quede 1 tarjeta para cumplir ciclo.
   - [x] **Enfermería activa:** bajas médicas actuales con días restantes y fecha prevista de alta.
   - [x] **Alertas de contrato y vestuario:** jugadores en último año de contrato, promesas activas a punto de vencer y futbolistas descontentos.
@@ -54,7 +54,7 @@ Apartado propio para consultar la realidad institucional del club que diriges:
 ### 👥 Módulo C — Plantilla y Táctica *(P1 · Ampliación de la vista actual)*
 - [x] **Listado completo con estadísticas:** `PJ`, `MIN`, `G`, `A`, `xG`, `Nota media`, `TA/TR`, salario, fin de contrato y badges (`TRANSF.`, `CEDIBLE`, `ACORDADO`, lesión `+Xd`).
 - [x] **Columnas de estado FM en tabla:** columnas ordenables **Forma** (estimada desde parte médico y minutos de los últimos 14 días) y **Moral** en Plantilla.
-- [ ] **Pizarra táctica e idea de juego:**
+- [~] **Pizarra táctica e idea de juego:**
   - [~] Selección de formación y reordenación drag-and-drop del XI y suplentes.
   - [~] Poder probar distintos **sistemas/formaciones** sobre un campo táctico visual (4-3-3, 4-2-3-1, 3-5-2, etc.) y ajustar la **idea de juego / mentalidad** (presión, línea defensiva, estilo de pase) aplicando cambios al puente de EA FC 25 cuando sea compatible.
 
@@ -64,10 +64,10 @@ Apartado propio para consultar la realidad institucional del club que diriges:
 Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil completo:
 - [x] **Datos, atributos y rendimiento actual:** estadísticas de la temporada actual desglosadas por club.
 - [x] **Histórico por Temporada e Histórico de Clubes:** temporadas anteriores (`player_season_history`) e historial completo de movimientos con clubes de origen/destino, tipo de operación y precio (`player_movements`).
-- [ ] **Estado físico y anímico visible:** indicador claro de **estado de forma** y **ánimo/motivación**, y si está lesionado mostrar **tipo de lesión y fecha exacta hasta cuándo estará de baja**.
+- [x] **Estado físico y anímico visible:** indicador claro de **estado de forma** y **ánimo/motivación**, y si está lesionado mostrar **tipo de lesión y fecha exacta hasta cuándo estará de baja**.
 - [x] **Acciones rápidas existentes:** declarar transferible, declarar cedible, renovar contrato, cambiar dorsal, fichar o pedir cesión.
 - [ ] **Hablar con el jugador:** botón en la ficha para conversar directamente (motivar, felicitar por rendimiento, advertir por entrenamientos/actitud, gestionar promesas de minutos o salidas).
-- [ ] **Editor de jugadores (`P2`):** modificar atributos, posiciones, edad, dorsal, pie hábil, filigranas, pierna mala, contrato y PlayStyles con sincronización hacia EA FC 25 y SQLite.
+- [x] **Editor de jugadores (`P2`):** modificar atributos, posiciones, edad, dorsal, pie hábil, filigranas, pierna mala, contrato y PlayStyles con sincronización hacia EA FC 25 y SQLite.
 
 ---
 
