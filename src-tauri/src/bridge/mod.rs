@@ -280,6 +280,100 @@ pub struct LivePlayerLink {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveYouthPlayer {
+    pub playerid: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub ovr: Option<i64>,
+    #[serde(default)]
+    pub pot: Option<i64>,
+    #[serde(default)]
+    pub position_id: Option<i64>,
+    #[serde(default)]
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub age: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+    #[serde(default)]
+    pub weight: Option<i64>,
+    #[serde(default)]
+    pub preferred_foot: Option<i64>,
+    #[serde(default)]
+    pub skill_moves: Option<i64>,
+    #[serde(default)]
+    pub weak_foot: Option<i64>,
+    #[serde(default)]
+    pub months_in_squad: i64,
+    #[serde(default)]
+    pub player_tier: Option<i64>,
+    #[serde(default)]
+    pub player_type: Option<i64>,
+    #[serde(default)]
+    pub potential_variance: Option<i64>,
+    #[serde(default)]
+    pub swing_low_potential: Option<i64>,
+    #[serde(default)]
+    pub appearances: i64,
+    #[serde(default)]
+    pub goals: i64,
+    #[serde(default)]
+    pub attributes: std::collections::HashMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveYouthScout {
+    pub scoutid: i64,
+    #[serde(default)]
+    pub experience: i64,
+    #[serde(default)]
+    pub knowledge: i64,
+    #[serde(default)]
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub region_id: Option<i64>,
+    #[serde(default)]
+    pub state: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveYouthMission {
+    pub scoutid: i64,
+    #[serde(default)]
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub player_position: Option<i64>,
+    #[serde(default)]
+    pub player_type: Option<i64>,
+    #[serde(default)]
+    pub duration_id: Option<i64>,
+    #[serde(default)]
+    pub mission_cost: Option<i64>,
+    #[serde(default)]
+    pub returning_date: Option<i64>,
+    #[serde(default)]
+    pub preferred_position1: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePlayerAward {
+    pub playerid: i64,
+    #[serde(default)]
+    pub player_name: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<i64>,
+    #[serde(default)]
+    pub team_name: Option<String>,
+    #[serde(default)]
+    pub season: Option<i64>,
+    #[serde(default)]
+    pub typeid: i64,
+    #[serde(default)]
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerStatePayload {
     pub schema_version: Option<i64>,
     pub in_cm: bool,
@@ -311,6 +405,14 @@ pub struct CareerStatePayload {
     pub all_player_stats: Vec<LiveSeasonStatEntry>,
     #[serde(default)]
     pub player_links: Vec<LivePlayerLink>,
+    #[serde(default)]
+    pub youth_academy: Vec<LiveYouthPlayer>,
+    #[serde(default)]
+    pub youth_scouts: Vec<LiveYouthScout>,
+    #[serde(default)]
+    pub youth_missions: Vec<LiveYouthMission>,
+    #[serde(default)]
+    pub player_awards: Vec<LivePlayerAward>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

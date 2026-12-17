@@ -38,3 +38,7 @@
   - Escritura (solo campos numéricos): `t:SetRecordFieldValue(r, campo, valor)`, `t:AddRecord()`
 - Eventos del DLL: únicamente `pre__CareerModeEvent`, `post__CareerModeEvent`, `pre__LEInitDoneEvent`, `post__LEInitDoneEvent` mediante `AddEventHandler(nombre, fn(events_manager, event_id, event))`.
 - Eventos CM relevantes: `ENUM_CM_EVENT_MSG_ABOUT_TO_ENTER_PREMATCH`, `ENUM_CM_EVENT_MSG_DAY_PASSED`, `ENUM_CM_EVENT_MSG_POST_LOAD_PREPARE`, `USER_MATCH_COMPLETED_IN_TOURNAMENT`.
+
+## Lectura externa segura de memoria RAM (sin crashes)
+- Nunca ejecutar sondas Lua ciegas con `MEMORY:ReadQword` / `MEMORY:ReadInt` sobre punteros no verificados dentro de `FC25.exe` (un Access Violation nativo tumba el juego).
+- Usar siempre `tools/mem_scan.py` (Python + `ctypes` + `VirtualQueryEx` / `ReadProcessMemory` sobre `FC25.exe`), que lee la memoria desde fuera del proceso con 0 % riesgo de crash para localizar offsets/structs antes de integrarlos en `touchline_bridge.lua`.

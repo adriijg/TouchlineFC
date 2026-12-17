@@ -529,6 +529,46 @@ pub fn clause_stay_news(
     }
 }
 
+pub fn award_news(
+    season_label: &str,
+    in_game_date: &str,
+    ea_player_id: i64,
+    player_name: &str,
+    team_id: Option<i64>,
+    team_name: &str,
+    award_type_id: i64,
+) -> NewsDraft {
+    let award_label = match award_type_id {
+        1 | 2 => "Balón de Oro / Mejor Jugador del Año",
+        3 | 4 => "Bota de Oro / Máximo Goleador",
+        5 | 6 => "Mejor Jugador Joven",
+        _ => "Premio individual de la temporada",
+    };
+    let dedupe_key = format!("award:{season_label}:{ea_player_id}:{award_type_id}");
+    let club_txt = if team_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" ({team_name})")
+    };
+    NewsDraft {
+        dedupe_key,
+        season_label: season_label.to_string(),
+        in_game_date: in_game_date.to_string(),
+        date_int: date_int_from_es(in_game_date),
+        category: "hito".to_string(),
+        importance: 3,
+        source_type: "award".to_string(),
+        source_id: Some(ea_player_id),
+        headline: format!("{player_name}{club_txt} conquista el {award_label}"),
+        body: format!(
+            "{player_name}{club_txt} ha sido galardonado con el {award_label} en la temporada {season_label}."
+        ),
+        payload_json: serde_json::json!({ "nav": "news", "ea_player_id": ea_player_id }).to_string(),
+        ea_player_id: Some(ea_player_id),
+        ea_team_id: team_id,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +613,13 @@ mod tests {
         let ea = injury_news("2025/26", "14/12/2025", 3, "Central", "Lesión EA", "severe", 60, "12/2/2026", true, Some(6));
         assert!(ea.body.contains("EA FC 25"));
         assert_eq!(ea.importance, 3);
+    }
+
+    #[test]
+    fn award_news_ballon_dor() {
+        let n = award_news("2041/42", "15/12/2041", 99, "Valentino Fuchs", Some(240), "Atlético de Madrid", 1);
+        assert!(n.headline.contains("Valentino Fuchs"));
+        assert!(n.headline.contains("Balón de Oro"));
+        assert_eq!(n.importance, 3);
     }
 }

@@ -655,6 +655,28 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             note TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_academy_events_player ON academy_events(academy_player_id, id DESC);
+        CREATE TABLE IF NOT EXISTS academy_scout_missions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scout_label TEXT NOT NULL DEFAULT 'Ojeador Juvenil',
+            country_name TEXT NOT NULL DEFAULT 'Cualquiera',
+            position_focus TEXT NOT NULL DEFAULT 'Cualquiera',
+            duration_months INTEGER NOT NULL DEFAULT 3,
+            start_date TEXT NOT NULL DEFAULT '',
+            next_report_date TEXT NOT NULL DEFAULT '',
+            end_date TEXT NOT NULL DEFAULT '',
+            reports_done INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active'
+        );
+        CREATE TABLE IF NOT EXISTS player_awards_cache (
+            season_label TEXT NOT NULL,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            team_id INTEGER,
+            team_name TEXT NOT NULL DEFAULT '',
+            award_type_id INTEGER NOT NULL DEFAULT 0,
+            award_count INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (season_label, ea_player_id, award_type_id)
+        );
         ",
     )?;
 
@@ -736,6 +758,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         // Conversaciones con decisiones: estado+transcripción JSON de la
         // sesión (outcome='in_progress' hasta resolver; sin reroll).
         "ALTER TABLE player_talks ADD COLUMN transcript_json TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE academy_players ADD COLUMN training_focus TEXT NOT NULL DEFAULT 'balanced'",
     ] {
         let _ = conn.execute(col_sql, []);
     }

@@ -531,7 +531,9 @@ export function ScoutingView({
     });
 
   const counts = useMemo(() => {
-    const byStatus: Record<string, number> = { all: reports.length };
+    const byStatus: Record<string, number> = {
+      all: reports.filter((r) => r.status !== "dismissed").length,
+    };
     for (const r of reports) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
     return byStatus;
   }, [reports]);
@@ -539,7 +541,9 @@ export function ScoutingView({
   const visibleReports = useMemo(
     () =>
       reports
-        .filter((r) => filter === "all" || r.status === filter)
+        .filter((r) =>
+          filter === "all" ? r.status !== "dismissed" : r.status === filter
+        )
         .sort((a, b) => b.score - a.score || b.id - a.id),
     [reports, filter],
   );

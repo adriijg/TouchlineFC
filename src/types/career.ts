@@ -477,6 +477,59 @@ export interface LiveSquadPlayer {
   comp_stats?: LiveCompStat[];
 }
 
+export interface LiveYouthPlayer {
+  playerid: number;
+  name?: string | null;
+  ovr?: number | null;
+  pot?: number | null;
+  position_id?: number | null;
+  nationality_id?: number | null;
+  age?: number | null;
+  height?: number | null;
+  weight?: number | null;
+  preferred_foot?: number | null;
+  skill_moves?: number | null;
+  weak_foot?: number | null;
+  months_in_squad: number;
+  player_tier?: number | null;
+  player_type?: number | null;
+  potential_variance?: number | null;
+  swing_low_potential?: number | null;
+  appearances: number;
+  goals: number;
+  attributes?: Record<string, number>;
+}
+
+export interface LiveYouthScout {
+  scoutid: number;
+  experience: number;
+  knowledge: number;
+  nationality_id?: number | null;
+  region_id?: number | null;
+  state: number;
+}
+
+export interface LiveYouthMission {
+  scoutid: number;
+  nationality_id?: number | null;
+  player_position?: number | null;
+  player_type?: number | null;
+  duration_id?: number | null;
+  mission_cost?: number | null;
+  returning_date?: number | null;
+  preferred_position1?: number | null;
+}
+
+export interface LivePlayerAward {
+  playerid: number;
+  player_name?: string | null;
+  team_id?: number | null;
+  team_name?: string | null;
+  season?: number | null;
+  typeid: number;
+  count: number;
+}
+
 export interface CareerStatePayload {
   schema_version: number | null;
   in_cm: boolean;
@@ -497,6 +550,10 @@ export interface CareerStatePayload {
   transfer_history?: LiveTransferHistoryItem[];
   all_player_stats?: LiveSeasonStatEntry[];
   player_links?: LivePlayerLink[];
+  youth_academy?: LiveYouthPlayer[];
+  youth_scouts?: LiveYouthScout[];
+  youth_missions?: LiveYouthMission[];
+  player_awards?: LivePlayerAward[];
 }
 
 export interface LivePlayerLink {
@@ -890,7 +947,7 @@ export interface AcademyPlayer {
   pot: number;
   attributes_json: string;
   trait_label: string;
-  status: string; // academy|promoted|released
+  status: string; // academy|scouted|promoted|released
   intake_season: string;
   joined_date: string;
   last_evaluated_date: string;
@@ -899,6 +956,20 @@ export interface AcademyPlayer {
   coach_grade: string;
   coach_recommendation: string;
   progress_note: string;
+  training_focus: string;
+}
+
+export interface AcademyScoutMission {
+  id: number;
+  scout_label: string;
+  country_name: string;
+  position_focus: string;
+  duration_months: number;
+  start_date: string;
+  next_report_date: string;
+  end_date: string;
+  reports_done: number;
+  status: string; // active|completed
 }
 
 export interface AcademyEvent {

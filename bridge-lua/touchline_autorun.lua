@@ -8,6 +8,7 @@ local USERPROFILE = (os and os.getenv and os.getenv("USERPROFILE")) or "C:\\User
 local BRIDGE_DIR = USERPROFILE .. "\\Documents\\TouchlineFC\\bridge"
 local COMMAND_FILE = BRIDGE_DIR .. "\\command.json"
 local PATH_HINT_FILE = BRIDGE_DIR .. "\\bridge_script_path.txt"
+local RELOAD_FLAG_FILE = BRIDGE_DIR .. "\\reload_bridge.flag"
 
 local cached_script_path = nil
 
@@ -40,7 +41,14 @@ local function resolve_bridge_script()
 end
 
 local function ensure_bridge_loaded()
-    if type(TOUCHLINE_RUN) == "function" then return true end
+    local need_reload = false
+    local ok_rf, rf = pcall(io.open, RELOAD_FLAG_FILE, "r")
+    if ok_rf and rf then
+        pcall(rf.close, rf)
+        pcall(os.remove, RELOAD_FLAG_FILE)
+        need_reload = true
+    end
+    if not need_reload and type(TOUCHLINE_RUN) == "function" then return true end
     local script_path = resolve_bridge_script()
     TOUCHLINE_SILENT = true
     TOUCHLINE_AUTORUN_LOAD_ONLY = true

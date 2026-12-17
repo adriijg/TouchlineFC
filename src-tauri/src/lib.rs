@@ -98,6 +98,7 @@ pub fn run() {
             commands::list_news,
             commands::mark_news_read,
             commands::generate_news_backfill,
+            commands::sync_player_awards_cache,
             commands::archive_season,
             commands::list_season_archive,
             commands::generate_sanction_alerts,
@@ -119,6 +120,11 @@ pub fn run() {
             commands::release_academy_player,
             commands::mark_academy_promoted,
             commands::list_academy_events,
+            commands::list_academy_missions,
+            commands::start_academy_mission,
+            commands::tick_academy_missions,
+            commands::recruit_academy_prospect,
+            commands::set_academy_training_focus,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

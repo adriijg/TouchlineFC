@@ -652,6 +652,220 @@ local function collect_user_squad(user_team_id, cdate)
     return squad
 end
 
+local function collect_youth_academy(cdate)
+    local out = {}
+    if not (LE and LE.db) then return out end
+    local y_tbl = LE.db:GetTable("career_youthplayers")
+    if not (y_tbl and y_tbl.fields and y_tbl.fields.playerid) then return out end
+
+    local youth_map = {}
+    local yr = safe_first_record(y_tbl)
+    while yr > 0 do
+        local ok_p, pid_raw = pcall(y_tbl.GetRecordFieldValue, y_tbl, yr, "playerid")
+        local pid = ok_p and tonumber(pid_raw) or nil
+        if pid and pid > 0 then
+            local function rd_num(fname)
+                if not y_tbl.fields[fname] then return nil end
+                local ok_v, v = pcall(y_tbl.GetRecordFieldValue, y_tbl, yr, fname)
+                return ok_v and tonumber(v) or nil
+            end
+            youth_map[pid] = {
+                playerid = pid,
+                months_in_squad = rd_num("monthsinsquad") or 0,
+                player_tier = rd_num("playertier"),
+                player_type = rd_num("playertype"),
+                potential_variance = rd_num("potentialvariance"),
+                swing_low_potential = rd_num("swinglowpotential"),
+                appearances = 0,
+                goals = 0,
+            }
+        end
+        yr = y_tbl:GetNextValidRecord()
+    end
+
+    if not next(youth_map) then return out end
+
+    -- Historial juvenil (partidos y goles en academia)
+    local yh_tbl = LE.db:GetTable("career_youthplayerhistory")
+    if yh_tbl and yh_tbl.fields and yh_tbl.fields.playerid then
+        local hr = safe_first_record(yh_tbl)
+        while hr > 0 do
+            local ok_p, pid_raw = pcall(yh_tbl.GetRecordFieldValue, yh_tbl, hr, "playerid")
+            local pid = ok_p and tonumber(pid_raw) or nil
+            if pid and youth_map[pid] then
+                local ok_a, a_raw = pcall(yh_tbl.GetRecordFieldValue, yh_tbl, hr, "appearances")
+                local ok_g, g_raw = pcall(yh_tbl.GetRecordFieldValue, yh_tbl, hr, "goals")
+                if ok_a and tonumber(a_raw) then youth_map[pid].appearances = tonumber(a_raw) end
+                if ok_g and tonumber(g_raw) then youth_map[pid].goals = tonumber(g_raw) end
+            end
+            hr = yh_tbl:GetNextValidRecord()
+        end
+    end
+
+    -- Datos base desde tabla players + GetPlayerName
+    local p_tbl = LE.db:GetTable("players")
+    if p_tbl and p_tbl.fields and p_tbl.fields.playerid then
+        local ref_year = (cdate and tonumber(cdate.year)) or 2025
+        local pr = safe_first_record(p_tbl)
+        while pr > 0 do
+            local ok_p, pid_raw = pcall(p_tbl.GetRecordFieldValue, p_tbl, pr, "playerid")
+            local pid = ok_p and tonumber(pid_raw) or nil
+            if pid and youth_map[pid] then
+                local item = youth_map[pid]
+                local function rdp(fname)
+                    if not p_tbl.fields[fname] then return nil end
+                    local ok_v, v = pcall(p_tbl.GetRecordFieldValue, p_tbl, pr, fname)
+                    return ok_v and tonumber(v) or nil
+                end
+                item.ovr = rdp("overallrating")
+                item.pot = rdp("potential")
+                item.position_id = rdp("preferredposition1")
+                item.nationality_id = rdp("nationality")
+                item.height = rdp("height")
+                item.weight = rdp("weight")
+                item.preferred_foot = rdp("preferredfoot")
+                item.skill_moves = rdp("skillmoves")
+                item.weak_foot = rdp("weakfootabilitytypecode")
+                local bd = rdp("birthdate")
+                if bd and bd > 0 then
+                    -- EA days desde 1582-10-15 -> aproximación segura de año nacimiento
+                    local birth_year = 1582 + math.floor((bd + 288) / 365.2425)
+                    local est_age = ref_year - birth_year
+                    if est_age >= 13 and est_age <= 22 then
+                        item.age = est_age
+                    end
+                end
+                local YOUTH_ATTR_KEYS = {
+                    "acceleration","sprintspeed","agility","balance","reactions","stamina","strength","jumping",
+                    "finishing","shotpower","longshots","volleys","penalties","positioning","headingaccuracy",
+                    "shortpassing","longpassing","vision","crossing","curve","dribbling","ballcontrol","freekickaccuracy",
+                    "interceptions","defensiveawareness","standingtackle","slidingtackle","aggression","composure",
+                    "gkdiving","gkhandling","gkkicking","gkpositioning","gkreflexes",
+                }
+                local attrs = {}
+                for _, ak in ipairs(YOUTH_ATTR_KEYS) do
+                    local av = rdp(ak)
+                    if av ~= nil then attrs[ak] = av end
+                end
+                item.attributes = attrs
+            end
+            pr = p_tbl:GetNextValidRecord()
+        end
+    end
+
+    for pid, item in pairs(youth_map) do
+        if GetPlayerName then
+            local ok_n, pn = pcall(GetPlayerName, pid)
+            if ok_n and type(pn) == "string" and pn ~= "" then
+                item.name = pn
+            end
+        end
+        table.insert(out, item)
+    end
+    table.sort(out, function(a, b)
+        return (a.pot or 0) > (b.pot or 0) or ((a.pot or 0) == (b.pot or 0) and (a.ovr or 0) > (b.ovr or 0))
+    end)
+    return out
+end
+
+local function collect_youth_scouts()
+    local out = {}
+    if not (LE and LE.db) then return out end
+    local s_tbl = LE.db:GetTable("career_scouts")
+    if not (s_tbl and s_tbl.fields and s_tbl.fields.scoutid) then return out end
+    local sr = safe_first_record(s_tbl)
+    while sr > 0 do
+        local function rds(fname)
+            if not s_tbl.fields[fname] then return nil end
+            local ok_v, v = pcall(s_tbl.GetRecordFieldValue, s_tbl, sr, fname)
+            return ok_v and tonumber(v) or nil
+        end
+        local sid = rds("scoutid")
+        if sid then
+            table.insert(out, {
+                scoutid = sid,
+                experience = rds("experience") or 0,
+                knowledge = rds("knowledge") or 0,
+                nationality_id = rds("nationality"),
+                region_id = rds("regionid"),
+                state = rds("state") or 0,
+            })
+        end
+        sr = s_tbl:GetNextValidRecord()
+    end
+    return out
+end
+
+local function collect_youth_missions()
+    local out = {}
+    if not (LE and LE.db) then return out end
+    local m_tbl = LE.db:GetTable("career_scoutmission")
+    if not (m_tbl and m_tbl.fields and m_tbl.fields.scoutid) then return out end
+    local mr = safe_first_record(m_tbl)
+    while mr > 0 do
+        local function rdm(fname)
+            if not m_tbl.fields[fname] then return nil end
+            local ok_v, v = pcall(m_tbl.GetRecordFieldValue, m_tbl, mr, fname)
+            return ok_v and tonumber(v) or nil
+        end
+        local sid = rdm("scoutid")
+        if sid then
+            table.insert(out, {
+                scoutid = sid,
+                nationality_id = rdm("nationality"),
+                player_position = rdm("playerposition"),
+                player_type = rdm("playertype"),
+                duration_id = rdm("durationid"),
+                mission_cost = rdm("missioncost"),
+                returning_date = rdm("returningdate"),
+                preferred_position1 = rdm("preferredposition1"),
+            })
+        end
+        mr = m_tbl:GetNextValidRecord()
+    end
+    return out
+end
+
+local function collect_player_awards()
+    local out = {}
+    if not (LE and LE.db) then return out end
+    local a_tbl = LE.db:GetTable("career_playerawards")
+    if not (a_tbl and a_tbl.fields and a_tbl.fields.playerid) then return out end
+    local ar = safe_first_record(a_tbl)
+    while ar > 0 do
+        local function rda(fname)
+            if not a_tbl.fields[fname] then return nil end
+            local ok_v, v = pcall(a_tbl.GetRecordFieldValue, a_tbl, ar, fname)
+            return ok_v and tonumber(v) or nil
+        end
+        local pid = rda("playerid")
+        if pid and pid > 0 then
+            local tid = rda("teamid")
+            local pname = nil
+            if GetPlayerName then
+                local ok_n, pn = pcall(GetPlayerName, pid)
+                if ok_n and type(pn) == "string" and pn ~= "" then pname = pn end
+            end
+            local tname = nil
+            if tid and tid > 0 and GetTeamName then
+                local ok_t, tn = pcall(GetTeamName, tid)
+                if ok_t and type(tn) == "string" and tn ~= "" then tname = tn end
+            end
+            table.insert(out, {
+                playerid = pid,
+                player_name = pname,
+                team_id = tid,
+                team_name = tname,
+                season = rda("season"),
+                typeid = rda("typeid") or 0,
+                count = rda("count") or 1,
+            })
+        end
+        ar = a_tbl:GetNextValidRecord()
+    end
+    return out
+end
+
 local function export_career_state(trigger_event, full_sync)
     local in_cm = false
     if IsInCM then
@@ -872,14 +1086,19 @@ local function export_career_state(trigger_event, full_sync)
         end
 
         pcall(function()
+            -- No leer StandingsViewManager durante transiciones de menú (ui_command / SCREEN_HAS_DONE_LOADING)
+            -- para evitar punteros en reconstrucción al cambiar entre ligas y Champions League.
+            if trigger_event == "ui_command" or trigger_event == "SCREEN_HAS_DONE_LOADING" then return end
+            local function valid_ptr(p)
+                return type(p) == "number" and p >= 0x10000000 and p <= 0x7FFFFFFFFFFF and (p % 8) == 0
+            end
             local ok_st, st_mgr = pcall(GetManagerObjByTypeId, 108)
-            if not ok_st or type(st_mgr) ~= "number" or st_mgr <= 0x10000 then return end
+            if not ok_st or not valid_ptr(st_mgr) then return end
             local st_p = MEMORY:ReadQword(st_mgr + 0x30) or 0
-            if type(st_p) ~= "number" or st_p <= 0x10000 then return end
+            if not valid_ptr(st_p) then return end
             local p28 = MEMORY:ReadQword(st_p + 0x28) or 0
-            if type(p28) ~= "number" or p28 <= 0x10000 then return end
+            if not valid_ptr(p28) then return end
 
-            local invalid_streak = 0
             local max_scan = 2400
         for i = 0, max_scan - 1 do
             local rec = p28 + (i * 0x140)
@@ -887,7 +1106,6 @@ local function export_career_state(trigger_event, full_sync)
             local compobjid = MEMORY:ReadInt(rec + 0x2C) or 0
             local time_raw = MEMORY:ReadInt(rec + 0x3C) or -1
             if date_int >= 20200101 and date_int <= 20991231 and compobjid > 0 and compobjid < 100000 and time_raw >= 0 and time_raw <= 2400 then
-                invalid_streak = 0
                 local hid = MEMORY:ReadInt(rec + 0x138) or 0
                 local aid = MEMORY:ReadInt(rec + 0x13C) or 0
                 if hid > 0 and aid > 0 and hid < 500000 and aid < 500000 then
@@ -983,8 +1201,7 @@ local function export_career_state(trigger_event, full_sync)
                     end
                 end
             else
-                invalid_streak = invalid_streak + 1
-                if invalid_streak >= 3 then break end
+                break
             end
         end
         end)
@@ -993,7 +1210,7 @@ local function export_career_state(trigger_event, full_sync)
         -- desde MainHubManager (59) -> +0xE8 -> +0x18 -> (+0x40 = count, +0x48 = array stride 0x140)
         pcall(function()
             local function valid_ptr(p)
-                return type(p) == "number" and p >= 0x1000000 and p <= 0x7FFFFFFFFFFF and (p % 8) == 0
+                return type(p) == "number" and p >= 0x10000000 and p <= 0x7FFFFFFFFFFF and (p % 8) == 0
             end
             local ok_mh, mh_mgr = pcall(GetManagerObjByTypeId, 59)
             if not ok_mh or not valid_ptr(mh_mgr) then return end
@@ -1121,7 +1338,7 @@ local function export_career_state(trigger_event, full_sync)
         -- Leer UEFA Champions League (y fase liga europea) desde MainHubManager (59) + 0x160 -> +0xC0 -> +0x98 -> +0x20
         pcall(function()
             local function valid_ptr(p)
-                return type(p) == "number" and p >= 0x1000000 and p <= 0x7FFFFFFFFFFF and (p % 8) == 0
+                return type(p) == "number" and p >= 0x10000000 and p <= 0x7FFFFFFFFFFF and (p % 8) == 0
             end
             local ok_mh, mh_mgr = pcall(GetManagerObjByTypeId, 59)
             if not ok_mh or not valid_ptr(mh_mgr) then return end
@@ -1198,31 +1415,35 @@ local function export_career_state(trigger_event, full_sync)
                                 away_goals = is_played and ag or nil,
                                 played = is_played,
                             })
-                            mem_league_table[lid] = mem_league_table[lid] or {}
-                            local tbl = mem_league_table[lid]
-                            if not tbl[hid] then tbl[hid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
-                            if not tbl[aid] then tbl[aid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
-                            if is_played then
-                                local ht, at = tbl[hid], tbl[aid]
-                                ht.played = ht.played + 1
-                                at.played = at.played + 1
-                                ht.gf = ht.gf + hg
-                                ht.ga = ht.ga + ag
-                                at.gf = at.gf + ag
-                                at.ga = at.ga + hg
-                                if hg > ag then
-                                    ht.won = ht.won + 1
-                                    ht.pts = ht.pts + 3
-                                    at.lost = at.lost + 1
-                                elseif ag > hg then
-                                    at.won = at.won + 1
-                                    at.pts = at.pts + 3
-                                    ht.lost = ht.lost + 1
-                                else
-                                    ht.drawn = ht.drawn + 1
-                                    at.drawn = at.drawn + 1
-                                    ht.pts = ht.pts + 1
-                                    at.pts = at.pts + 1
+                            local is_euro_league_phase = not (lid == 223 or lid == 224 or lid == 225)
+                                or (fm >= 9 or fm == 1)
+                            if is_euro_league_phase then
+                                mem_league_table[lid] = mem_league_table[lid] or {}
+                                local tbl = mem_league_table[lid]
+                                if not tbl[hid] then tbl[hid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
+                                if not tbl[aid] then tbl[aid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
+                                if is_played then
+                                    local ht, at = tbl[hid], tbl[aid]
+                                    ht.played = ht.played + 1
+                                    at.played = at.played + 1
+                                    ht.gf = ht.gf + hg
+                                    ht.ga = ht.ga + ag
+                                    at.gf = at.gf + ag
+                                    at.ga = at.ga + hg
+                                    if hg > ag then
+                                        ht.won = ht.won + 1
+                                        ht.pts = ht.pts + 3
+                                        at.lost = at.lost + 1
+                                    elseif ag > hg then
+                                        at.won = at.won + 1
+                                        at.pts = at.pts + 3
+                                        ht.lost = ht.lost + 1
+                                    else
+                                        ht.drawn = ht.drawn + 1
+                                        at.drawn = at.drawn + 1
+                                        ht.pts = ht.pts + 1
+                                        at.pts = at.pts + 1
+                                    end
                                 end
                             end
                         end
@@ -1458,20 +1679,60 @@ local function export_career_state(trigger_event, full_sync)
                     return team_names_cache[tid]
                 end
 
+                for euro_lid, mem_teams in pairs(mem_league_table) do
+                    if (euro_lid == 223 or euro_lid == 224 or euro_lid == 225) and not standings_by_lid[euro_lid] then
+                        local cname_e = (GetCompetitionNameByID and pcall(GetCompetitionNameByID, euro_lid)) and GetCompetitionNameByID(euro_lid) or nil
+                        if not cname_e or cname_e == "" or cname_e:match("^C%d+$") then
+                            cname_e = (euro_lid == 223 and "UEFA Champions League")
+                                or (euro_lid == 224 and "UEFA Europa League")
+                                or "UEFA Conference League"
+                        end
+                        local built_teams = {}
+                        for etid, _ in pairs(mem_teams) do
+                            table.insert(built_teams, {
+                                team_id = etid,
+                                name = get_tname(etid),
+                                pos = 0, played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, gd = 0, pts = 0,
+                            })
+                        end
+                        standings_by_lid[euro_lid] = {
+                            league_id = euro_lid,
+                            league_name = cname_e,
+                            is_women = false,
+                            teams = built_teams,
+                            leaders = nil,
+                            fixtures = {},
+                        }
+                    end
+                end
+
                 for _, st in ipairs(all_ps) do
                     local tid = tonumber(st.teamid)
                     local pid = tonumber(st.playerid)
-                    local lid = tid and team_to_lid[tid] or nil
+                    local cid = tonumber(st.compobjid or st.competitionid or st.tournamentid)
+                    local cname = nil
+                    if cid and cid > 0 and GetCompetitionNameByObjID then
+                        local ok_cn, cn = pcall(GetCompetitionNameByObjID, cid)
+                        if ok_cn and type(cn) == "string" and cn ~= "" then cname = cn end
+                    end
+                    local lid = nil
+                    local is_euro = false
+                    if cid == 91 or cid == 223 or (cname and cname:find("Champions League", 1, true)) then
+                        lid = 223
+                        is_euro = true
+                    elseif cid == 92 or cid == 224 or (cname and cname:find("Europa League", 1, true)) then
+                        lid = 224
+                        is_euro = true
+                    elseif cid == 93 or cid == 225 or (cname and cname:find("Conference League", 1, true)) then
+                        lid = 225
+                        is_euro = true
+                    else
+                        lid = tid and team_to_lid[tid] or nil
+                    end
                     if lid and pid and standings_by_lid[lid] then
                         local lg = standings_by_lid[lid]
-                        local cid = tonumber(st.compobjid or st.competitionid or st.tournamentid)
-                        local cname = nil
-                        if cid and cid > 0 and GetCompetitionNameByObjID then
-                            local ok_cn, cn = pcall(GetCompetitionNameByObjID, cid)
-                            if ok_cn and type(cn) == "string" and cn ~= "" then cname = cn end
-                        end
-                        -- Si conocemos el nombre de competición y no coincide con el de la liga (ej. Champions/Copa), omitir de la tabla liguera
-                        local is_same_league = (not cname) or (cname == lg.league_name) or cname:match("^C%d+$")
+                        -- Si conocemos el nombre de competición y no coincide con el de la liga (ej. Copa), omitir de la tabla liguera
+                        local is_same_league = is_euro or (not cname) or (cname == lg.league_name) or cname:match("^C%d+$")
                         if is_same_league then
                             local apps = tonumber(st.app) or 0
                             local goals = tonumber(st.goals) or 0
@@ -1999,6 +2260,10 @@ local function export_career_state(trigger_event, full_sync)
         payload.transfer_history = transfer_history
         payload.all_player_stats = all_player_stats
         payload.player_links = player_links
+        payload.youth_academy = collect_youth_academy(cdate)
+        payload.youth_scouts = collect_youth_scouts()
+        payload.youth_missions = collect_youth_missions()
+        payload.player_awards = collect_player_awards()
     end
     local ok_w, err_w = write_json_atomic(STATE_FILE, payload)
 
@@ -2685,6 +2950,147 @@ local function execute_single_command(cmd)
         local ok_inj, msg_inj = apply_injury_gameplay_params(freq_scale, sev_scale)
         ok_exec = ok_inj
         msg = msg_inj
+    elseif cmd.action == "upgrade_youth_scout" then
+        local sid = cmd.payload and tonumber(cmd.payload.scoutid)
+        local field = tostring((cmd.payload and cmd.payload.field) or "experience")
+        if sid and (field == "experience" or field == "knowledge") and LE and LE.db then
+            local s_tbl = LE.db:GetTable("career_scouts")
+            if s_tbl and s_tbl.fields and s_tbl.fields.scoutid and s_tbl.fields[field] then
+                local sr = safe_first_record(s_tbl)
+                while sr > 0 do
+                    local ok_s, cur_sid = pcall(s_tbl.GetRecordFieldValue, s_tbl, sr, "scoutid")
+                    if ok_s and tonumber(cur_sid) == sid then
+                        local ok_v, cur_v = pcall(s_tbl.GetRecordFieldValue, s_tbl, sr, field)
+                        local nv = tonumber(cur_v) or 1
+                        local next_v = math.min(5, nv + 1)
+                        ok_exec = pcall(s_tbl.SetRecordFieldValue, s_tbl, sr, field, next_v)
+                        msg = ok_exec and ("Ojeador #" .. tostring(sid) .. " mejorado (" .. field .. " = " .. tostring(next_v) .. "★)") or "No se pudo actualizar el ojeador"
+                        break
+                    end
+                    sr = s_tbl:GetNextValidRecord()
+                end
+            end
+            if ok_exec then pcall(export_career_state, "upgrade_youth_scout") end
+        else
+            msg = "Ojeador o campo no válido"
+        end
+    elseif cmd.action == "launch_game_scout_mission" then
+        local sid = cmd.payload and tonumber(cmd.payload.scoutid)
+        local nat_id = (cmd.payload and tonumber(cmd.payload.nationality_id)) or 45
+        local ptype = (cmd.payload and tonumber(cmd.payload.player_type)) or 0
+        local ppos = (cmd.payload and tonumber(cmd.payload.player_position)) or 0
+        local dur_id = (cmd.payload and tonumber(cmd.payload.duration_id)) or 0
+        local ret_date = (cmd.payload and tonumber(cmd.payload.returning_date)) or 0
+        if sid and LE and LE.db then
+            local m_tbl = LE.db:GetTable("career_scoutmission")
+            if m_tbl and m_tbl.fields and m_tbl.fields.scoutid then
+                local target_rec = 0
+                local mr = safe_first_record(m_tbl)
+                while mr > 0 do
+                    local ok_s, cur_sid = pcall(m_tbl.GetRecordFieldValue, m_tbl, mr, "scoutid")
+                    if ok_s and tonumber(cur_sid) == sid then
+                        target_rec = mr
+                        break
+                    end
+                    mr = m_tbl:GetNextValidRecord()
+                end
+                if target_rec == 0 and m_tbl.AddRecord then
+                    local ok_add, new_r = pcall(m_tbl.AddRecord, m_tbl)
+                    if ok_add and tonumber(new_r) and tonumber(new_r) > 0 then
+                        target_rec = tonumber(new_r)
+                    end
+                end
+                if target_rec > 0 then
+                    local function setm(fname, val)
+                        if m_tbl.fields[fname] and val ~= nil then
+                            pcall(m_tbl.SetRecordFieldValue, m_tbl, target_rec, fname, val)
+                        end
+                    end
+                    setm("scoutid", sid)
+                    setm("nationality", nat_id)
+                    setm("playertype", ptype)
+                    setm("playerposition", ppos)
+                    setm("durationid", dur_id)
+                    setm("missioncost", 0)
+                    if ret_date > 0 then setm("returningdate", ret_date) end
+                    setm("preferredposition1", ppos)
+                    -- Actualizar state = 1 en career_scouts
+                    local s_tbl = LE.db:GetTable("career_scouts")
+                    if s_tbl and s_tbl.fields and s_tbl.fields.scoutid and s_tbl.fields.state then
+                        local sr = safe_first_record(s_tbl)
+                        while sr > 0 do
+                            local ok_cs, cur_cs = pcall(s_tbl.GetRecordFieldValue, s_tbl, sr, "scoutid")
+                            if ok_cs and tonumber(cur_cs) == sid then
+                                pcall(s_tbl.SetRecordFieldValue, s_tbl, sr, "state", 1)
+                                break
+                            end
+                            sr = s_tbl:GetNextValidRecord()
+                        end
+                    end
+                    ok_exec = true
+                    msg = "Misión inyectada en career_scoutmission para Ojeador #" .. tostring(sid)
+                else
+                    msg = "No se pudo crear o localizar registro en career_scoutmission"
+                end
+            else
+                msg = "Tabla career_scoutmission no disponible"
+            end
+            if ok_exec then pcall(export_career_state, "launch_game_scout_mission") end
+        else
+            msg = "Ojeador no válido"
+        end
+    elseif cmd.action == "train_youth_player" then
+        local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
+        local plan = tostring((cmd.payload and cmd.payload.plan) or "balanced")
+        local PLAN_ATTRS = {
+            attack = { "finishing", "shotpower", "positioning", "volleys", "longshots", "headingaccuracy" },
+            playmaking = { "shortpassing", "longpassing", "vision", "ballcontrol", "dribbling", "crossing" },
+            physical = { "acceleration", "sprintspeed", "agility", "stamina", "strength", "jumping" },
+            defense = { "defensiveawareness", "standingtackle", "slidingtackle", "interceptions", "aggression", "composure" },
+            goalkeeper = { "gkdiving", "gkhandling", "gkkicking", "gkpositioning", "gkreflexes", "reactions" },
+            balanced = { "reactions", "composure", "ballcontrol", "shortpassing", "stamina", "dribbling" },
+        }
+        local targets = PLAN_ATTRS[plan] or PLAN_ATTRS.balanced
+        if pid and pid > 0 and LE and LE.db then
+            local p_tbl = LE.db:GetTable("players")
+            if p_tbl and p_tbl.fields and p_tbl.fields.playerid then
+                local r = safe_first_record(p_tbl)
+                while r > 0 do
+                    local ok_p, cur_pid = pcall(p_tbl.GetRecordFieldValue, p_tbl, r, "playerid")
+                    if ok_p and tonumber(cur_pid) == pid then
+                        local boosted = 0
+                        for _, fname in ipairs(targets) do
+                            if p_tbl.fields[fname] then
+                                local ok_v, cur_v = pcall(p_tbl.GetRecordFieldValue, p_tbl, r, fname)
+                                local nv = tonumber(cur_v)
+                                if ok_v and nv then
+                                    local next_v = math.min(99, nv + 2)
+                                    if pcall(p_tbl.SetRecordFieldValue, p_tbl, r, fname, next_v) then
+                                        boosted = boosted + 1
+                                    end
+                                end
+                            end
+                        end
+                        if p_tbl.fields.overallrating and p_tbl.fields.potential then
+                            local ok_o, cur_o = pcall(p_tbl.GetRecordFieldValue, p_tbl, r, "overallrating")
+                            local ok_pot, cur_pot = pcall(p_tbl.GetRecordFieldValue, p_tbl, r, "potential")
+                            local no = tonumber(cur_o)
+                            local np = tonumber(cur_pot) or 99
+                            if ok_o and no and no < np then
+                                pcall(p_tbl.SetRecordFieldValue, p_tbl, r, "overallrating", math.min(np, no + 1))
+                            end
+                        end
+                        ok_exec = (boosted > 0)
+                        msg = ok_exec and ("Entrenamiento aplicado en EA FC 25 (" .. plan .. ")") or "No se pudieron actualizar atributos"
+                        break
+                    end
+                    r = p_tbl:GetNextValidRecord()
+                end
+            end
+            if ok_exec then pcall(export_career_state, "train_youth_player") end
+        else
+            msg = "Jugador no válido o base de datos no disponible"
+        end
     elseif cmd.action == "edit_player" then
         local pid = cmd.payload and tonumber(cmd.payload.ea_player_id)
         local fields = cmd.payload and cmd.payload.fields

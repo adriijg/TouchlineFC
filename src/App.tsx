@@ -487,6 +487,120 @@ export function App() {
   const [cachedFixtures, setCachedFixtures] = useState<LiveFixture[]>([]);
   const [cachedStandings, setCachedStandings] = useState<LiveLeagueStanding[]>([]);
   const [selectedPlayedMatch, setSelectedPlayedMatch] = useState<PlayedMatchRow | null>(null);
+  const [clubProfile, setClubProfile] = useState<{
+    eaTeamId: number;
+    name: string;
+    leagueName?: string;
+    pos?: number;
+    pts?: number;
+    played?: number;
+    players: PlayerRow[];
+    loading: boolean;
+  } | null>(null);
+
+  type NavSnap = {
+    tab: typeof activeTab;
+    player: PlayerRow | null;
+    club: typeof clubProfile;
+    match: PlayedMatchRow | null;
+  };
+  const navHistoryRef = useRef<NavSnap[]>([]);
+  const navIdxRef = useRef<number>(-1);
+  const isRestoringNavRef = useRef<boolean>(false);
+  const [navCanGo, setNavCanGo] = useState<{ back: boolean; forward: boolean }>({
+    back: false,
+    forward: false,
+  });
+
+  function syncNavFlags() {
+    setNavCanGo({
+      back: navIdxRef.current > 0,
+      forward: navIdxRef.current >= 0 && navIdxRef.current < navHistoryRef.current.length - 1,
+    });
+  }
+
+  function applyNavSnap(snap: NavSnap) {
+    isRestoringNavRef.current = true;
+    setActiveTab(snap.tab);
+    setDetailPlayer(snap.player);
+    setClubProfile(snap.club);
+    setSelectedPlayedMatch(snap.match);
+    syncNavFlags();
+  }
+
+  function goNavBack() {
+    if (navIdxRef.current <= 0) return;
+    navIdxRef.current -= 1;
+    applyNavSnap(navHistoryRef.current[navIdxRef.current]);
+  }
+
+  function goNavForward() {
+    if (navIdxRef.current >= navHistoryRef.current.length - 1) return;
+    navIdxRef.current += 1;
+    applyNavSnap(navHistoryRef.current[navIdxRef.current]);
+  }
+
+  useEffect(() => {
+    if (!overview) {
+      navHistoryRef.current = [];
+      navIdxRef.current = -1;
+      setNavCanGo({ back: false, forward: false });
+      return;
+    }
+    if (isRestoringNavRef.current) {
+      isRestoringNavRef.current = false;
+      return;
+    }
+    const snap: NavSnap = {
+      tab: activeTab,
+      player: detailPlayer,
+      club: clubProfile,
+      match: selectedPlayedMatch,
+    };
+    const cur = navHistoryRef.current[navIdxRef.current];
+    if (
+      cur &&
+      cur.tab === snap.tab &&
+      (cur.player?.id ?? null) === (snap.player?.id ?? null) &&
+      (cur.club?.eaTeamId ?? null) === (snap.club?.eaTeamId ?? null) &&
+      (cur.match?.id ?? null) === (snap.match?.id ?? null)
+    ) {
+      return;
+    }
+    const nextList = navHistoryRef.current.slice(0, navIdxRef.current + 1);
+    nextList.push(snap);
+    if (nextList.length > 60) nextList.shift();
+    navHistoryRef.current = nextList;
+    navIdxRef.current = nextList.length - 1;
+    syncNavFlags();
+  }, [overview, activeTab, detailPlayer, clubProfile, selectedPlayedMatch]);
+
+  useEffect(() => {
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        goNavBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        goNavForward();
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        goNavBack();
+      } else if (e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        goNavForward();
+      }
+    };
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
   const [seasonArchive, setSeasonArchive] = useState<SeasonArchiveRow[]>([]);
   const [talkBusy, setTalkBusy] = useState(false);
   const [conversation, setConversation] = useState<{
@@ -931,7 +1045,7 @@ export function App() {
     }
   }
 
-  async function refreshNews() {
+  async function refreshNews(gender: 0 | 1 = genderMode) {
     if (!overview) return;
     try {
       const cd = liveState?.career_date;
@@ -939,11 +1053,12 @@ export function App() {
         seasonLabel: getCurrentSeasonLabel(),
         inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
         userTeamName: liveState?.user_team_name ?? overview.career_name ?? "Mi Club",
+        gender,
       });
       setNewsItems(items);
     } catch {
       try {
-        setNewsItems(await invoke<NewsItem[]>("list_news", { seasonLabel: null, limit: 120 }));
+        setNewsItems(await invoke<NewsItem[]>("list_news", { seasonLabel: null, limit: 120, gender }));
       } catch {
         // ignore
       }
@@ -1256,6 +1371,22 @@ export function App() {
             }
           } catch {
             // ignore
+          }
+          if (liveState.player_awards?.length) {
+            try {
+              const newsUpdated = await invoke<NewsItem[]>("sync_player_awards_cache", {
+                seasonLabel,
+                inGameDate: liveState.career_date
+                  ? `${liveState.career_date.day}/${liveState.career_date.month}/${liveState.career_date.year}`
+                  : `1/8/${refYear}`,
+                userTeamName: liveState.user_team_name ?? overview.career_name ?? "Mi Club",
+                awards: liveState.player_awards,
+                gender: genderMode,
+              });
+              if (!cancelled) setNewsItems(newsUpdated);
+            } catch {
+              // ignore
+            }
           }
         }
         try {
@@ -1734,6 +1865,9 @@ export function App() {
             user_league_id: next.user_league_id ?? prev.user_league_id,
             standings: next.standings?.length ? next.standings : prev.standings,
             comp_progress: next.comp_progress?.length ? next.comp_progress : prev.comp_progress,
+            youth_academy: next.youth_academy?.length ? next.youth_academy : prev.youth_academy,
+            youth_scouts: next.youth_scouts?.length ? next.youth_scouts : prev.youth_scouts,
+            youth_missions: next.youth_missions?.length ? next.youth_missions : prev.youth_missions,
             transfer_history: next.transfer_history?.length
               ? next.transfer_history
               : prev.transfer_history,
@@ -2346,6 +2480,76 @@ export function App() {
       title: "Dorsales 1–25: orden enviada",
       message: `Orden enviada a EA FC 25 con ${updates.length} dorsales (25 fichas sin duplicados, resto desde el 26). Haz clic o navega en el juego para aplicarla; el aviso del bridge confirmará el resultado.`,
     });
+  }
+
+  async function openPlayerProfileByEaId(eaPlayerId: number, fallbackName?: string) {
+    try {
+      const row = await invoke<PlayerRow | null>("get_player_by_ea_id", {
+        eaPlayerId,
+        refYear,
+      });
+      if (row) {
+        setDetailPlayer(row);
+        return;
+      }
+    } catch {
+      // ignore
+    }
+    if (fallbackName) {
+      setSearch(fallbackName);
+      setActiveTab("market");
+    }
+  }
+
+  async function openClubProfile(eaTeamId: number, name: string, leagueHint?: string) {
+    if (!eaTeamId || eaTeamId === 111592 || eaTeamId === 131368) return;
+    const baseSt = selectStandings(cachedStandings, liveState?.standings);
+    let foundLeague = leagueHint;
+    let pos: number | undefined;
+    let pts: number | undefined;
+    let played: number | undefined;
+    for (const lg of baseSt) {
+      if ((lg.is_women ? 1 : 0) !== genderMode) continue;
+      const row = lg.teams.find((t) => t.team_id === eaTeamId);
+      if (row) {
+        if (!foundLeague) foundLeague = lg.league_name;
+        pos = row.pos;
+        pts = row.pts;
+        played = row.played;
+        break;
+      }
+    }
+    const dbTeam = teams.find((t) => t.ea_team_id === eaTeamId);
+    setClubProfile({
+      eaTeamId,
+      name,
+      leagueName: foundLeague,
+      pos,
+      pts,
+      played,
+      players: [],
+      loading: true,
+    });
+    if (!dbTeam) {
+      setClubProfile((prev) => (prev ? { ...prev, loading: false } : prev));
+      return;
+    }
+    try {
+      const roster = await invoke<PlayerRow[]>("list_players", {
+        filter: {
+          team_id: dbTeam.id,
+          gender: genderMode,
+          sort_by: "ovr",
+          reference_year: refYear,
+          limit: 100,
+        },
+      });
+      setClubProfile((prev) =>
+        prev && prev.eaTeamId === eaTeamId ? { ...prev, players: roster, loading: false } : prev
+      );
+    } catch {
+      setClubProfile((prev) => (prev ? { ...prev, loading: false } : prev));
+    }
   }
 
   async function openSquadPlayerProfile(p: LiveSquadPlayer) {
@@ -3053,6 +3257,35 @@ export function App() {
       </aside>
 
       <main className="hub-main">
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "6px 14px 0",
+          }}
+        >
+          <button
+            type="button"
+            className="btn-secondary"
+            style={{ padding: "3px 9px", fontSize: "0.78rem" }}
+            disabled={!navCanGo.back}
+            title="Atrás (Alt + ← o botón lateral del ratón)"
+            onClick={goNavBack}
+          >
+            ← Atrás
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            style={{ padding: "3px 9px", fontSize: "0.78rem" }}
+            disabled={!navCanGo.forward}
+            title="Adelante (Alt + → o botón lateral del ratón)"
+            onClick={goNavForward}
+          >
+            →
+          </button>
+        </div>
         {error && <div className="alert-error">{error}</div>}
 
         {detailPlayer ? (
@@ -3368,11 +3601,24 @@ export function App() {
                             className="club-crest-xs"
                           />
                         )}
-                        <strong>
+                        <button
+                          type="button"
+                          className="entity-link"
+                          style={{ fontWeight: 700 }}
+                          onClick={() => {
+                            const tid = liveDetail
+                              ? liveState?.user_team_id
+                              : detailPlayer.ea_team_id;
+                            const tname = liveDetail
+                              ? (liveState?.user_team_name ?? detailPlayer.team_name)
+                              : detailPlayer.team_name;
+                            if (tid) void openClubProfile(tid, tname);
+                          }}
+                        >
                           {liveDetail
                             ? (liveState?.user_team_name ?? detailPlayer.team_name)
                             : detailPlayer.team_name}
-                        </strong>
+                        </button>
                         <span className={`pos-pill pos-${getPosLine(detailPlayer.position)}`}>
                           {detailPlayer.position}
                         </span>
@@ -4052,7 +4298,6 @@ export function App() {
                 </div>
 
                 <div className="card">
-                  <h3 className="profile-section-title">Histórico por Temporada</h3>
                   {(() => {
                     const curSeason = getCurrentSeasonLabel();
                     const curTeamId = liveDetail
@@ -4093,72 +4338,178 @@ export function App() {
 
                     if (historyRows.length === 0) {
                       return (
-                        <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
-                          Aún no hay temporadas archivadas para este jugador. Se registran automáticamente al sincronizar tu Modo Carrera.
-                        </p>
+                        <>
+                          <h3 className="profile-section-title">Histórico por Temporada</h3>
+                          <p className="muted" style={{ margin: 0, fontSize: "0.85rem" }}>
+                            Aún no hay temporadas archivadas para este jugador. Se registran automáticamente al sincronizar tu Modo Carrera.
+                          </p>
+                        </>
                       );
                     }
+
+                    const isNtRow = (r: PlayerSeasonHistoryRow): boolean => {
+                      const tid = r.ea_team_id ?? 0;
+                      if ((tid >= 1300 && tid <= 1499) || (tid >= 113000 && tid <= 113999)) {
+                        return true;
+                      }
+                      return [110081, 111111, 111462, 111473, 111527, 115682, 116428, 131124].includes(
+                        tid
+                      );
+                    };
+
+                    const clubRows = historyRows.filter((r) => !isNtRow(r));
+                    const ntRows = historyRows.filter((r) => isNtRow(r));
 
                     const isGk =
                       detailPlayer.position === "POR" ||
                       detailPlayer.position === "GK" ||
                       liveDetail?.position_id === 0;
-                    return (
-                      <div className="table-wrap">
-                        <table className="compact-table">
-                          <thead>
-                            <tr>
-                              <th>Temp.</th>
-                              <th>Club</th>
-                              <th className="num">OVR</th>
-                              <th className="num">PJ</th>
-                              <th className="num">MIN</th>
-                              <th className="num">G</th>
-                              <th className="num">A</th>
-                              <th className="num">xG</th>
-                              <th className="num">Nota</th>
-                              <th className="num">TA/TR</th>
-                              {isGk && <th className="num">P.0</th>}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {historyRows.map((row) => {
-                              const crest = getCrestUrl(assets, row.ea_team_id);
-                              return (
-                                <tr key={row.id}>
-                                  <td><strong>{row.season_label}</strong></td>
-                                  <td>
-                                    <div className="team-cell">
-                                      {crest && (
-                                        <img src={crest} alt="" className="club-crest-xs" />
-                                      )}
-                                      <span>{row.team_name || "Club"}</span>
-                                    </div>
-                                  </td>
-                                  <td className="num">{row.ovr || "—"}</td>
-                                  <td className="num">{row.apps > 0 ? row.apps : "—"}</td>
-                                  <td className="num muted">
-                                    {row.apps > 0 ? `${row.minutes_played}'` : "—"}
-                                  </td>
-                                  <td className="num">{row.apps > 0 ? row.goals : "—"}</td>
-                                  <td className="num">{row.apps > 0 ? row.assists : "—"}</td>
-                                  <td className="num">{row.apps > 0 ? row.xg.toFixed(2) : "—"}</td>
-                                  <td className="num">
-                                    {row.apps > 0 ? formatMatchRating(row.avg_rating) : "—"}
-                                  </td>
-                                  <td className="num muted">
-                                    {row.apps > 0 ? `${row.yellow_cards}/${row.red_cards}` : "—"}
-                                  </td>
-                                  {isGk && (
-                                    <td className="num muted">
-                                      {row.apps > 0 ? row.clean_sheets : "—"}
-                                    </td>
-                                  )}
+
+                    const normRating = (val: number): number => {
+                      let v = val;
+                      while (v > 10.5) v = v / 10;
+                      return v;
+                    };
+
+                    const renderHistoryTable = (
+                      title: string,
+                      colLabel: string,
+                      totalLabel: string,
+                      rows: PlayerSeasonHistoryRow[]
+                    ) => {
+                      const totApps = rows.reduce((s, r) => s + (r.apps || 0), 0);
+                      const totMins = rows.reduce((s, r) => s + (r.minutes_played || 0), 0);
+                      const totGoals = rows.reduce((s, r) => s + (r.goals || 0), 0);
+                      const totAssists = rows.reduce((s, r) => s + (r.assists || 0), 0);
+                      const totXg = rows.reduce((s, r) => s + (r.xg || 0), 0);
+                      const totYc = rows.reduce((s, r) => s + (r.yellow_cards || 0), 0);
+                      const totRc = rows.reduce((s, r) => s + (r.red_cards || 0), 0);
+                      const totCs = rows.reduce((s, r) => s + (r.clean_sheets || 0), 0);
+                      const ratedRows = rows.filter((r) => r.apps > 0 && r.avg_rating > 0);
+                      const ratedApps = ratedRows.reduce((s, r) => s + r.apps, 0);
+                      const weightedRating =
+                        ratedApps > 0
+                          ? ratedRows.reduce(
+                              (s, r) => s + normRating(r.avg_rating) * r.apps,
+                              0
+                            ) / ratedApps
+                          : 0;
+
+                      return (
+                        <div>
+                          <h3 className="profile-section-title">{title}</h3>
+                          <div className="table-wrap">
+                            <table className="compact-table">
+                              <thead>
+                                <tr>
+                                  <th>Temp.</th>
+                                  <th>{colLabel}</th>
+                                  <th className="num">OVR</th>
+                                  <th className="num">PJ</th>
+                                  <th className="num">MIN</th>
+                                  <th className="num">G</th>
+                                  <th className="num">A</th>
+                                  <th className="num">xG</th>
+                                  <th className="num">Nota</th>
+                                  <th className="num">TA/TR</th>
+                                  {isGk && <th className="num">P.0</th>}
                                 </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
+                              </thead>
+                              <tbody>
+                                {rows.map((row) => {
+                                  const crest = getCrestUrl(assets, row.ea_team_id);
+                                  const rNorm = row.avg_rating > 0 ? normRating(row.avg_rating) : 0;
+                                  return (
+                                    <tr key={row.id}>
+                                      <td><strong>{row.season_label}</strong></td>
+                                      <td>
+                                        <button
+                                          type="button"
+                                          className="team-cell entity-link"
+                                          onClick={() => {
+                                            if (row.ea_team_id > 0) {
+                                              setDetailPlayer(null);
+                                              void openClubProfile(
+                                                row.ea_team_id,
+                                                row.team_name || colLabel
+                                              );
+                                            }
+                                          }}
+                                        >
+                                          {crest && (
+                                            <img src={crest} alt="" className="club-crest-xs" />
+                                          )}
+                                          <span>{row.team_name || colLabel}</span>
+                                        </button>
+                                      </td>
+                                      <td className="num">{row.ovr || "—"}</td>
+                                      <td className="num">{row.apps > 0 ? row.apps : "—"}</td>
+                                      <td className="num muted">
+                                        {row.apps > 0 ? `${row.minutes_played}'` : "—"}
+                                      </td>
+                                      <td className="num">{row.apps > 0 ? row.goals : "—"}</td>
+                                      <td className="num">{row.apps > 0 ? row.assists : "—"}</td>
+                                      <td className="num">{row.apps > 0 ? row.xg.toFixed(2) : "—"}</td>
+                                      <td className="num">
+                                        {row.apps > 0 && rNorm > 0 ? formatMatchRating(rNorm) : "—"}
+                                      </td>
+                                      <td className="num muted">
+                                        {row.apps > 0 ? `${row.yellow_cards}/${row.red_cards}` : "—"}
+                                      </td>
+                                      {isGk && (
+                                        <td className="num muted">
+                                          {row.apps > 0 ? row.clean_sheets : "—"}
+                                        </td>
+                                      )}
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                              {totApps > 0 && (
+                                <tfoot>
+                                  <tr style={{ borderTop: "1px solid var(--border)", fontWeight: 700 }}>
+                                    <td colSpan={3}>{totalLabel}</td>
+                                    <td className="num">{totApps}</td>
+                                    <td className="num muted">{totMins}'</td>
+                                    <td className="num">{totGoals}</td>
+                                    <td className="num">{totAssists}</td>
+                                    <td className="num">{totXg.toFixed(2)}</td>
+                                    <td className="num">
+                                      {weightedRating > 0 ? formatMatchRating(weightedRating) : "—"}
+                                    </td>
+                                    <td className="num muted">{totYc}/{totRc}</td>
+                                    {isGk && <td className="num muted">{totCs}</td>}
+                                  </tr>
+                                </tfoot>
+                              )}
+                            </table>
+                          </div>
+                        </div>
+                      );
+                    };
+
+                    return (
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: ntRows.length > 0 ? "1fr 1fr" : "1fr",
+                          gap: 16,
+                          alignItems: "start",
+                        }}
+                      >
+                        {renderHistoryTable(
+                          "Histórico en Clubes",
+                          "Club",
+                          "Total Clubes",
+                          clubRows
+                        )}
+                        {ntRows.length > 0 &&
+                          renderHistoryTable(
+                            "Histórico con Selección",
+                            "Selección",
+                            "Total Selección",
+                            ntRows
+                          )}
                       </div>
                     );
                   })()}
@@ -4207,7 +4558,16 @@ export function App() {
                                 {mv.in_game_date ? ` · ${mv.in_game_date}` : ""}
                               </td>
                               <td>
-                                <div className="team-cell">
+                                <button
+                                  type="button"
+                                  className="team-cell entity-link"
+                                  onClick={() => {
+                                    if (mv.from_team_id && mv.from_team_id > 0) {
+                                      setDetailPlayer(null);
+                                      void openClubProfile(mv.from_team_id, mv.from_team_name);
+                                    }
+                                  }}
+                                >
                                   {getCrestUrl(assets, mv.from_team_id) && (
                                     <img
                                       src={getCrestUrl(assets, mv.from_team_id)!}
@@ -4216,10 +4576,19 @@ export function App() {
                                     />
                                   )}
                                   <span>{mv.from_team_name || "Agente libre"}</span>
-                                </div>
+                                </button>
                               </td>
                               <td>
-                                <div className="team-cell">
+                                <button
+                                  type="button"
+                                  className="team-cell entity-link"
+                                  onClick={() => {
+                                    if (mv.to_team_id && mv.to_team_id > 0) {
+                                      setDetailPlayer(null);
+                                      void openClubProfile(mv.to_team_id, mv.to_team_name);
+                                    }
+                                  }}
+                                >
                                   {getCrestUrl(assets, mv.to_team_id) && (
                                     <img
                                       src={getCrestUrl(assets, mv.to_team_id)!}
@@ -4228,7 +4597,7 @@ export function App() {
                                     />
                                   )}
                                   <span>{mv.to_team_name || "Agente libre"}</span>
-                                </div>
+                                </button>
                               </td>
                               <td>
                                 <span className="inbox-cat-pill">
@@ -4265,6 +4634,367 @@ export function App() {
                             </tr>
                             );
                           })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </section>
+            );
+          })()
+        ) : clubProfile ? (
+          (() => {
+            const dbTeam = teams.find((t) => t.ea_team_id === clubProfile.eaTeamId);
+            const dbLeague = dbTeam?.league_id
+              ? leagues.find((l) => l.id === dbTeam.league_id)
+              : undefined;
+            const baseSt = selectStandings(cachedStandings, liveState?.standings).filter(
+              (l) => (l.is_women ? 1 : 0) === genderMode
+            );
+            const clubLeagueObj =
+              baseSt.find(
+                (l) =>
+                  (!clubProfile.leagueName || l.league_name === clubProfile.leagueName) &&
+                  l.teams.some((t) => t.team_id === clubProfile.eaTeamId)
+              ) ?? baseSt.find((l) => l.teams.some((t) => t.team_id === clubProfile.eaTeamId));
+            const clubStRow = clubLeagueObj?.teams.find(
+              (t) => t.team_id === clubProfile.eaTeamId
+            );
+            const clubFixtures = (clubLeagueObj?.fixtures ?? []).filter(
+              (fx) =>
+                fx.home_team_id === clubProfile.eaTeamId ||
+                fx.away_team_id === clubProfile.eaTeamId
+            );
+            const playedFx = clubFixtures.filter((fx) => fx.played).slice(-6).reverse();
+            const upcomingFx = clubFixtures.filter((fx) => !fx.played).slice(0, 5);
+            const totalSquadVal = clubProfile.players.reduce(
+              (acc, pl) => acc + (pl.market_value_est || 0),
+              0
+            );
+            const avgOvr =
+              clubProfile.players.length > 0
+                ? (
+                    clubProfile.players.reduce((acc, pl) => acc + pl.ovr, 0) /
+                    clubProfile.players.length
+                  ).toFixed(1)
+                : dbTeam?.ovr
+                  ? String(dbTeam.ovr)
+                  : "—";
+            const clubTitles = leagueChampions.filter(
+              (c) =>
+                c.ea_team_id === clubProfile.eaTeamId ||
+                c.team_name.toLowerCase() === clubProfile.name.toLowerCase()
+            );
+            const isUserClub = clubProfile.eaTeamId === liveState?.user_team_id;
+
+            return (
+              <section className="player-profile-page panel-scroll">
+                <div className="profile-topbar">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setClubProfile(null)}
+                  >
+                    ← Volver
+                  </button>
+                </div>
+
+                <div className="card detail-header">
+                  <div className="detail-identity">
+                    {getCrestUrl(assets, clubProfile.eaTeamId) ? (
+                      <img
+                        src={getCrestUrl(assets, clubProfile.eaTeamId)!}
+                        alt=""
+                        className="club-crest-lg"
+                      />
+                    ) : (
+                      <div className="crest-placeholder">FC</div>
+                    )}
+                    <div className="detail-main-info">
+                      <div className="detail-title-row">
+                        <h2 style={{ margin: 0, fontSize: "1.3rem" }}>{clubProfile.name}</h2>
+                        {clubStRow && (
+                          <span className="badge">
+                            #{clubStRow.pos} · {clubStRow.pts} pts
+                          </span>
+                        )}
+                        {isUserClub && <span className="badge-soft">Tu Club</span>}
+                      </div>
+                      <div className="detail-club-row">
+                        <strong>
+                          {clubLeagueObj?.league_name ??
+                            dbLeague?.name ??
+                            clubProfile.leagueName ??
+                            "Club"}
+                        </strong>
+                        {dbLeague?.country && (
+                          <span className="muted">· {dbLeague.country}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="detail-meta-grid">
+                    <div className="detail-chip">
+                      <span>Estadio</span>
+                      <strong>
+                        {(dbTeam as { stadium_name?: string } | undefined)?.stadium_name || "—"}
+                      </strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>País</span>
+                      <strong>{dbLeague?.country || "—"}</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Ciudad</span>
+                      <strong>—</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Año fundación</span>
+                      <strong>—</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Presidente</span>
+                      <strong>—</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Entrenador</span>
+                      <strong>{isUserClub ? "Mánager (Tú)" : "—"}</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>OVR medio</span>
+                      <strong>{avgOvr}</strong>
+                    </div>
+                    <div className="detail-chip">
+                      <span>Valor plantilla</span>
+                      <strong>{totalSquadVal > 0 ? formatMoney(totalSquadVal) : "—"}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                {clubTitles.length > 0 && (
+                  <div className="card">
+                    <h3 className="profile-section-title">Títulos registrados en la carrera</h3>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {clubTitles.map((t, i) => (
+                        <span key={`ct-${i}`} className="badge-soft">
+                          🏆 {t.season_label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: clubLeagueObj ? "1.1fr 0.9fr" : "1fr",
+                    gap: 16,
+                    alignItems: "start",
+                  }}
+                >
+                  {clubLeagueObj && (
+                    <div className="card">
+                      <h3 className="profile-section-title">
+                        Clasificación · {clubLeagueObj.league_name}
+                      </h3>
+                      <div className="table-wrap" style={{ maxHeight: 340, overflowY: "auto" }}>
+                        <table className="compact-table">
+                          <thead>
+                            <tr>
+                              <th style={{ width: 34 }}>#</th>
+                              <th>Club</th>
+                              <th className="num">PJ</th>
+                              <th className="num">DG</th>
+                              <th className="num">Pts</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {[...clubLeagueObj.teams]
+                              .sort((a, b) => (a.pos || 999) - (b.pos || 999) || b.pts - a.pts)
+                              .map((tm, idx) => {
+                                const crest = getCrestUrl(assets, tm.team_id);
+                                const isSelf = tm.team_id === clubProfile.eaTeamId;
+                                return (
+                                  <tr
+                                    key={`cp-st-${tm.team_id}`}
+                                    className={isSelf ? "user-club-row" : undefined}
+                                  >
+                                    <td className="num">{idx + 1}</td>
+                                    <td>
+                                      <button
+                                        type="button"
+                                        className="team-cell entity-link"
+                                        onClick={() =>
+                                          void openClubProfile(
+                                            tm.team_id,
+                                            tm.name,
+                                            clubLeagueObj.league_name
+                                          )
+                                        }
+                                      >
+                                        {crest && (
+                                          <img src={crest} alt="" className="club-crest-xs" />
+                                        )}
+                                        <strong>{tm.name}</strong>
+                                      </button>
+                                    </td>
+                                    <td className="num">{tm.played}</td>
+                                    <td className="num">
+                                      {tm.gd > 0 ? `+${tm.gd}` : tm.gd}
+                                    </td>
+                                    <td className="num standings-pts">{tm.pts}</td>
+                                  </tr>
+                                );
+                              })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="card form-stack" style={{ gap: 10 }}>
+                    <h3 className="profile-section-title" style={{ margin: 0 }}>
+                      Resultados y Próximos partidos
+                    </h3>
+                    {playedFx.length === 0 && upcomingFx.length === 0 ? (
+                      <p className="muted" style={{ margin: 0, fontSize: "0.84rem" }}>
+                        Sin partidos registrados en caché para este club.
+                      </p>
+                    ) : (
+                      <>
+                        {playedFx.length > 0 && (
+                          <div className="league-round-list">
+                            {playedFx.map((fx, fi) => (
+                              <div
+                                key={`cp-pf-${fx.date_int}-${fi}`}
+                                className="league-round-row"
+                              >
+                                <div className="lr-team lr-home">
+                                  <button
+                                    type="button"
+                                    className="entity-link lr-name"
+                                    onClick={() =>
+                                      void openClubProfile(fx.home_team_id, fx.home_name)
+                                    }
+                                  >
+                                    {fx.home_name}
+                                  </button>
+                                </div>
+                                <span className="lr-score">
+                                  {fx.home_goals} - {fx.away_goals}
+                                </span>
+                                <div className="lr-team lr-away">
+                                  <button
+                                    type="button"
+                                    className="entity-link lr-name"
+                                    onClick={() =>
+                                      void openClubProfile(fx.away_team_id, fx.away_name)
+                                    }
+                                  >
+                                    {fx.away_name}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {upcomingFx.length > 0 && (
+                          <div className="league-round-list">
+                            {upcomingFx.map((fx, fi) => (
+                              <div
+                                key={`cp-uf-${fx.date_int}-${fi}`}
+                                className="league-round-row"
+                              >
+                                <div className="lr-team lr-home">
+                                  <button
+                                    type="button"
+                                    className="entity-link lr-name"
+                                    onClick={() =>
+                                      void openClubProfile(fx.home_team_id, fx.home_name)
+                                    }
+                                  >
+                                    {fx.home_name}
+                                  </button>
+                                </div>
+                                <span className="lr-score">
+                                  {fx.day}/{fx.month}
+                                </span>
+                                <div className="lr-team lr-away">
+                                  <button
+                                    type="button"
+                                    className="entity-link lr-name"
+                                    onClick={() =>
+                                      void openClubProfile(fx.away_team_id, fx.away_name)
+                                    }
+                                  >
+                                    {fx.away_name}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                <div className="card">
+                  <h3 className="profile-section-title">
+                    Plantilla ({clubProfile.players.length})
+                  </h3>
+                  {clubProfile.loading ? (
+                    <p className="muted" style={{ margin: 0 }}>
+                      Cargando plantilla del club…
+                    </p>
+                  ) : clubProfile.players.length === 0 ? (
+                    <p className="muted" style={{ margin: 0 }}>
+                      No se encontraron futbolistas registrados para este club en la base de datos.
+                    </p>
+                  ) : (
+                    <div className="table-wrap">
+                      <table className="compact-table">
+                        <thead>
+                          <tr>
+                            <th>Jugador</th>
+                            <th>Pos</th>
+                            <th className="num">Edad</th>
+                            <th className="num">OVR</th>
+                            <th className="num">POT</th>
+                            <th className="num">Valor</th>
+                            <th className="num">Salario</th>
+                            <th className="num">Contrato</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {clubProfile.players.map((pl) => (
+                            <tr key={`cp-pl-${pl.id}`}>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="entity-link"
+                                  style={{ fontWeight: 700 }}
+                                  onClick={() => setDetailPlayer(pl)}
+                                >
+                                  {pl.full_name}
+                                </button>
+                              </td>
+                              <td>
+                                <span className={`pos-pill pos-${getPosLine(pl.position)}`}>
+                                  {pl.position}
+                                </span>
+                              </td>
+                              <td className="num">{pl.age ?? "—"}</td>
+                              <td className="num">
+                                <strong>{pl.ovr}</strong>
+                              </td>
+                              <td className="num pot">{pl.pot}</td>
+                              <td className="num">{formatMoney(pl.market_value_est)}</td>
+                              <td className="num muted">{formatMoney(pl.wage_est)}/sem</td>
+                              <td className="num muted">{pl.contract_until}</td>
+                            </tr>
+                          ))}
                         </tbody>
                       </table>
                     </div>
@@ -5846,7 +6576,19 @@ export function App() {
               userTeamId={liveState?.user_team_id ?? null}
               referenceYear={refYear}
               leagues={leagues}
-              onOpenPlayer={(_eaPlayerId, playerName) => {
+              onOpenPlayer={async (eaPlayerId, playerName) => {
+                try {
+                  const row = await invoke<PlayerRow | null>("get_player_by_ea_id", {
+                    eaPlayerId,
+                    refYear,
+                  });
+                  if (row) {
+                    setDetailPlayer(row);
+                    return;
+                  }
+                } catch {
+                  // fallback al buscador de mercado si no está en la BD local
+                }
                 setSearch(playerName);
                 setActiveTab("market");
               }}
@@ -5860,9 +6602,7 @@ export function App() {
               <div>
                 <h2>Academia</h2>
                 <p className="muted">
-                  Hornadas de cantera que progresan en Touchline FC. EA no permite crear
-                  futbolistas desde el bridge: al promocionar se reutiliza un jugador
-                  existente del juego (agente libre/regen) editando su identidad.
+                  Cantera real en EA FC 25, ojeadores juveniles e informes.
                 </p>
               </div>
             </header>
@@ -5876,6 +6616,9 @@ export function App() {
               userTeamId={liveState?.user_team_id ?? null}
               userTeamName={liveState?.user_team_name ?? overview.career_name ?? "Mi Club"}
               referenceYear={refYear}
+              youthAcademy={liveState?.youth_academy ?? []}
+              youthScouts={liveState?.youth_scouts ?? []}
+              youthMissions={liveState?.youth_missions ?? []}
               sendBridgeAction={sendBridgeAction}
             />
           </section>
@@ -6581,10 +7324,26 @@ export function App() {
                                 <span className={`inbox-cat-pill ${tl.cls}`}>{tl.text}</span>
                               </td>
                               <td>
-                                <strong>{pt.player_name}</strong>
+                                <button
+                                  type="button"
+                                  className="entity-link"
+                                  style={{ fontWeight: 700 }}
+                                  onClick={() =>
+                                    void openPlayerProfileByEaId(pt.ea_player_id, pt.player_name)
+                                  }
+                                >
+                                  {pt.player_name}
+                                </button>
                               </td>
                               <td>
-                                <div className="team-cell">
+                                <button
+                                  type="button"
+                                  className="team-cell entity-link"
+                                  onClick={() =>
+                                    pt.from_team_id &&
+                                    void openClubProfile(pt.from_team_id, pt.from_team_name)
+                                  }
+                                >
                                   {getCrestUrl(assets, pt.from_team_id) && (
                                     <img
                                       src={getCrestUrl(assets, pt.from_team_id)!}
@@ -6593,10 +7352,17 @@ export function App() {
                                     />
                                   )}
                                   <span>{pt.from_team_name || "—"}</span>
-                                </div>
+                                </button>
                               </td>
                               <td>
-                                <div className="team-cell">
+                                <button
+                                  type="button"
+                                  className="team-cell entity-link"
+                                  onClick={() =>
+                                    pt.to_team_id &&
+                                    void openClubProfile(pt.to_team_id, pt.to_team_name)
+                                  }
+                                >
                                   {getCrestUrl(assets, pt.to_team_id) && (
                                     <img
                                       src={getCrestUrl(assets, pt.to_team_id)!}
@@ -6605,7 +7371,7 @@ export function App() {
                                     />
                                   )}
                                   <span>{pt.to_team_name || "—"}</span>
-                                </div>
+                                </button>
                               </td>
                               <td className="num">
                                 {pt.fee > 0 ? (
@@ -6681,10 +7447,26 @@ export function App() {
                               <span className={`inbox-cat-pill ${tl.cls}`}>{tl.text}</span>
                             </td>
                             <td>
-                              <strong>{t.player_name}</strong>
+                              <button
+                                type="button"
+                                className="entity-link"
+                                style={{ fontWeight: 700 }}
+                                onClick={() =>
+                                  void openPlayerProfileByEaId(t.ea_player_id, t.player_name)
+                                }
+                              >
+                                {t.player_name}
+                              </button>
                             </td>
                             <td>
-                              <div className="team-cell">
+                              <button
+                                type="button"
+                                className="team-cell entity-link"
+                                onClick={() =>
+                                  t.from_team_id &&
+                                  void openClubProfile(t.from_team_id, t.from_team_name)
+                                }
+                              >
                                 {getCrestUrl(assets, t.from_team_id) && (
                                   <img
                                     src={getCrestUrl(assets, t.from_team_id)!}
@@ -6693,10 +7475,17 @@ export function App() {
                                   />
                                 )}
                                 <span>{t.from_team_name || "Agente libre"}</span>
-                              </div>
+                              </button>
                             </td>
                             <td>
-                              <div className="team-cell">
+                              <button
+                                type="button"
+                                className="team-cell entity-link"
+                                onClick={() =>
+                                  t.to_team_id &&
+                                  void openClubProfile(t.to_team_id, t.to_team_name)
+                                }
+                              >
                                 {getCrestUrl(assets, t.to_team_id) && (
                                   <img
                                     src={getCrestUrl(assets, t.to_team_id)!}
@@ -6705,7 +7494,7 @@ export function App() {
                                   />
                                 )}
                                 <span>{t.to_team_name || "Agente libre"}</span>
-                              </div>
+                              </button>
                             </td>
                             <td className="num">
                               {t.fee > 0 ? (
@@ -6847,10 +7636,17 @@ export function App() {
                             </div>
                           </td>
                           <td>
-                            <div className="team-cell compact-cell">
+                            <button
+                              type="button"
+                              className="team-cell compact-cell entity-link"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (p.ea_team_id) void openClubProfile(p.ea_team_id, p.team_name);
+                              }}
+                            >
                               {crest && <img src={crest} alt="" className="club-crest-xs" />}
                               <span className="ellipsis">{p.team_name}</span>
-                            </div>
+                            </button>
                           </td>
                           <td>
                             <span className={`pos-pill pos-${line}`}>{p.position}</span>
@@ -7530,12 +8326,22 @@ export function App() {
                                 >
                                   <td className="num standings-pos">{idx + 1}</td>
                                   <td>
-                                    <div className="team-cell">
+                                    <button
+                                      type="button"
+                                      className="team-cell entity-link"
+                                      onClick={() =>
+                                        void openClubProfile(
+                                          tm.team_id,
+                                          tm.name,
+                                          activeStanding.league_name
+                                        )
+                                      }
+                                    >
                                       {crest && (
                                         <img src={crest} alt="" className="club-crest-xs" />
                                       )}
                                       <strong>{tm.name}</strong>
-                                    </div>
+                                    </button>
                                   </td>
                                   <td className="num">{tm.played}</td>
                                   <td className="num">{tm.won}</td>
@@ -7645,7 +8451,19 @@ export function App() {
                                           }
                                         >
                                           <div className="lr-team lr-home">
-                                            <span className="lr-name">{fx.home_name}</span>
+                                            <button
+                                              type="button"
+                                              className="entity-link lr-name"
+                                              onClick={() =>
+                                                void openClubProfile(
+                                                  fx.home_team_id,
+                                                  fx.home_name,
+                                                  activeStanding.league_name
+                                                )
+                                              }
+                                            >
+                                              {fx.home_name}
+                                            </button>
                                             {hCrest && (
                                               <img src={hCrest} alt="" className="club-crest-xs" />
                                             )}
@@ -7663,7 +8481,19 @@ export function App() {
                                             {aCrest && (
                                               <img src={aCrest} alt="" className="club-crest-xs" />
                                             )}
-                                            <span className="lr-name">{fx.away_name}</span>
+                                            <button
+                                              type="button"
+                                              className="entity-link lr-name"
+                                              onClick={() =>
+                                                void openClubProfile(
+                                                  fx.away_team_id,
+                                                  fx.away_name,
+                                                  activeStanding.league_name
+                                                )
+                                              }
+                                            >
+                                              {fx.away_name}
+                                            </button>
                                           </div>
                                         </div>
                                       );
@@ -7746,10 +8576,29 @@ export function App() {
                                         >
                                           <td className="num muted">{rIdx + 1}</td>
                                           <td>
-                                            <strong>{it.name}</strong>
+                                            <button
+                                              type="button"
+                                              className="entity-link"
+                                              style={{ fontWeight: 700 }}
+                                              onClick={() =>
+                                                void openPlayerProfileByEaId(it.player_id, it.name)
+                                              }
+                                            >
+                                              {it.name}
+                                            </button>
                                           </td>
                                           <td>
-                                            <div className="team-cell">
+                                            <button
+                                              type="button"
+                                              className="team-cell entity-link"
+                                              onClick={() =>
+                                                void openClubProfile(
+                                                  it.team_id,
+                                                  it.team_name,
+                                                  activeStanding.league_name
+                                                )
+                                              }
+                                            >
                                               {crest && (
                                                 <img
                                                   src={crest}
@@ -7758,7 +8607,7 @@ export function App() {
                                                 />
                                               )}
                                               <span className="muted">{it.team_name}</span>
-                                            </div>
+                                            </button>
                                           </td>
                                           <td className="num muted">{it.apps}</td>
                                           <td className="num leader-val">
@@ -8597,6 +9446,7 @@ export function App() {
                       setGenderMode(0);
                       setSelectedLeague(null);
                       setSelectedTeam(null);
+                      void refreshNews(0);
                     }}
                   >
                     ♂ Fútbol Masculino
@@ -8608,6 +9458,7 @@ export function App() {
                       setGenderMode(1);
                       setSelectedLeague(null);
                       setSelectedTeam(null);
+                      void refreshNews(1);
                     }}
                   >
                     ♀ Fútbol Femenino
@@ -11618,7 +12469,17 @@ export function App() {
           list.map((pl) => (
             <tr key={pl.ea_player_id}>
               <td>
-                <strong>{pl.player_name}</strong>
+                <button
+                  type="button"
+                  className="entity-link"
+                  style={{ fontWeight: 700 }}
+                  onClick={() => {
+                    setSelectedPlayedMatch(null);
+                    void openPlayerProfileByEaId(pl.ea_player_id, pl.player_name);
+                  }}
+                >
+                  {pl.player_name}
+                </button>
                 {pl.is_motm && (
                   <span className="badge-soft" style={{ marginLeft: 6 }}>
                     MVP
