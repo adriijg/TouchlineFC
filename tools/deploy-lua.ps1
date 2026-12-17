@@ -57,7 +57,8 @@ if (Test-Path "C:\FC 25 Live Editor") {
     Write-Host "Copiado: touchline_autorun.lua -> $leDataAutorunDest"
 }
 
-Set-Content -Path (Join-Path $BridgeDir "bridge_script_path.txt") -Value $mainBridgeDest -NoNewline -Encoding UTF8
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $BridgeDir "bridge_script_path.txt"), $mainBridgeDest, $utf8NoBom)
 
 # 2. Scripts de sonda / utilidades
 $luaFiles = Get-ChildItem -Path $ProbesSrc -Filter "touchline_*.lua"

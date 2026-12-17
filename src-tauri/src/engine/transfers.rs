@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+use crate::engine::rng::Rng;
+use crate::engine::valuation;
+
 #[derive(Debug, Deserialize)]
 pub struct ClubOfferInput {
     pub player_ovr: i64,
@@ -13,6 +16,13 @@ pub struct ClubOfferInput {
     pub sell_on_pct: i64,
     pub round: u8,
     pub patience: i64,
+    /// Cláusula de rescisión: ofrecerla o superarla = aceptación automática.
+    #[serde(default)]
+    pub release_clause: Option<i64>,
+    #[serde(default)]
+    pub seller_team_id: Option<i64>,
+    #[serde(default)]
+    pub ea_player_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,15 +67,28 @@ fn round_to_500(v: f64) -> i64 {
 }
 
 /// Evalúa la oferta Club ↔ Club teniendo en cuenta contrato restante, potencial y % de futura venta.
-pub fn evaluate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
+pub fn evaluate_club_offer(mut input: ClubOfferInput) -> ClubNegotiationReply {
+    input.offered_fee = input.offered_fee.max(0);
+    input.market_value_est = input.market_value_est.max(0);
+    input.sell_on_pct = input.sell_on_pct.clamp(0, 50);
+    input.patience = input.patience.clamp(0, 100);
+    input.player_age = input.player_age.clamp(15, 50);
+    // Cláusula pagada: el club vendedor no puede negarse.
+    if let Some(clause) = input.release_clause.filter(|c| *c > 0) {
+        if input.offered_fee >= clause {
+            return ClubNegotiationReply {
+                status: "accepted".to_string(),
+                counter_fee: None,
+                patience_left: input.patience,
+                message: format!(
+                    "Has pagado la cláusula de rescisión ({} €): {} no puede bloquear la salida.",
+                    clause, input.seller_team_name
+                ),
+            };
+        }
+    }
     let years_left = (input.contract_until - input.current_year).max(0);
-    let contract_factor = match years_left {
-        0 => 0.55,
-        1 => 0.78,
-        2 => 0.98,
-        3 => 1.12,
-        _ => 1.26,
-    };
+    let contract_factor = valuation::contract_factor(years_left);
 
     let pot_gap = (input.player_pot - input.player_ovr).max(0);
     let youth_premium = if input.player_age <= 22 && pot_gap >= 4 {
@@ -85,7 +108,15 @@ pub fn evaluate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
         3 => 0.93,
         _ => 0.91,
     };
-    let min_acceptable = round_to_50k(fair_asking * round_flex);
+    // Ruido de umbral por club/jugador (±8%): no hay un precio exacto
+    // deducible de la contraoferta.
+    let noise_seed = crate::engine::rng::hash_str(&format!(
+        "clubneg:{}:{}",
+        input.seller_team_id.unwrap_or(0),
+        input.ea_player_id.unwrap_or(0)
+    ));
+    let noise = 0.92 + Rng::new(noise_seed).next_f64() * 0.16;
+    let min_acceptable = round_to_50k(fair_asking * round_flex * noise);
 
     if input.offered_fee >= min_acceptable {
         return ClubNegotiationReply {
@@ -122,14 +153,15 @@ pub fn evaluate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
         };
     }
 
-    let counter = round_to_50k((min_acceptable as f64) * 1.04);
+    // Contraoferta por encima del umbral real (con margen), sin revelarlo.
+    let counter = round_to_50k((min_acceptable as f64) * 1.12);
     ClubNegotiationReply {
         status: "counter".to_string(),
         counter_fee: Some(counter),
         patience_left: next_patience,
         message: if ratio < 0.65 {
             format!(
-                "{} considera la oferta muy baja y exige al menos {} €.",
+                "{} considera la oferta muy baja; su precio de salida ronda los {} €.",
                 input.seller_team_name, counter
             )
         } else {
@@ -142,7 +174,13 @@ pub fn evaluate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
 }
 
 /// Evalúa la oferta contractual Jugador ↔ Club (salario semanal, prima, años y cláusula).
-pub fn evaluate_player_contract(input: ContractOfferInput) -> ContractNegotiationReply {
+pub fn evaluate_player_contract(mut input: ContractOfferInput) -> ContractNegotiationReply {
+    input.offered_wage = input.offered_wage.max(0);
+    input.base_wage_est = input.base_wage_est.max(0);
+    input.signing_bonus = input.signing_bonus.max(0);
+    input.release_clause = input.release_clause.map(|c| c.max(0));
+    input.patience = input.patience.clamp(0, 100);
+    input.player_age = input.player_age.clamp(15, 50);
     let preferred_years = if input.player_age >= 32 {
         2
     } else if input.player_age >= 29 {
@@ -159,7 +197,7 @@ pub fn evaluate_player_contract(input: ContractOfferInput) -> ContractNegotiatio
     let effective_wage = (input.offered_wage as f64) + weekly_bonus_equiv;
 
     let clause_factor = match input.release_clause {
-        Some(c) if c < input.base_wage_est * 400 => 0.94,
+        Some(c) if c < input.base_wage_est.saturating_mul(400) => 0.94,
         Some(_) => 1.0,
         None => 1.05,
     };
@@ -213,7 +251,7 @@ pub fn evaluate_player_contract(input: ContractOfferInput) -> ContractNegotiatio
     }
 
     let counter_wage = round_to_500(required_wage as f64);
-    let counter_bonus = round_to_50k((counter_wage * 10) as f64);
+    let counter_bonus = round_to_50k(counter_wage.saturating_mul(10) as f64);
     ContractNegotiationReply {
         status: "counter".to_string(),
         counter_wage: Some(counter_wage),
@@ -245,6 +283,9 @@ mod tests {
             sell_on_pct: 0,
             round: 1,
             patience: 100,
+            release_clause: None,
+            seller_team_id: Some(244),
+            ea_player_id: Some(101),
         });
         assert_eq!(low.status, "counter");
         assert!(low.counter_fee.unwrap() > 50_000_000);
@@ -261,8 +302,32 @@ mod tests {
             sell_on_pct: 10,
             round: 1,
             patience: 100,
+            release_clause: None,
+            seller_team_id: Some(244),
+            ea_player_id: Some(101),
         });
         assert_eq!(accepted.status, "accepted");
+    }
+
+    #[test]
+    fn test_release_clause_auto_accepts() {
+        let res = evaluate_club_offer(ClubOfferInput {
+            player_ovr: 85,
+            player_pot: 85,
+            player_age: 27,
+            contract_until: 2029,
+            current_year: 2025,
+            market_value_est: 90_000_000,
+            seller_team_name: "FC Porto".to_string(),
+            offered_fee: 50_000_000,
+            sell_on_pct: 0,
+            round: 1,
+            patience: 100,
+            release_clause: Some(50_000_000),
+            seller_team_id: Some(244),
+            ea_player_id: Some(101),
+        });
+        assert_eq!(res.status, "accepted");
     }
 
     #[test]

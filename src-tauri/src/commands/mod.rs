@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::bridge::{self, AppUserConfig, BridgeCommand, BridgeStatus, LiveEditorInfo};
@@ -19,6 +19,17 @@ use crate::error::AppError;
 /// `Mutex<Option<Connection>>` garantiza acceso exclusivo y seguro entre hilos a SQLite.
 pub struct AppState {
     pub db: Mutex<Option<Connection>>,
+}
+
+/// Bloqueo de BD tolerante a mutex envenenado: un panic en un comando no
+/// debe dejar la app sin poder acceder a la carrera el resto de la sesión.
+fn lock_db<'a>(
+    state: &'a State<'_, AppState>,
+) -> Result<std::sync::MutexGuard<'a, Option<Connection>>, AppError> {
+    Ok(state
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
 
 impl Default for AppState {
@@ -135,17 +146,40 @@ pub fn list_careers() -> Result<Vec<CareerFileInfo>, AppError> {
 }
 
 #[tauri::command]
-pub fn delete_career(db_path: String) -> Result<(), AppError> {
-    let path = PathBuf::from(&db_path);
+pub fn delete_career(state: State<'_, AppState>, db_path: String) -> Result<(), AppError> {
     let careers_dir = user_touchline_dir().join("careers");
-    if !path.starts_with(&careers_dir) || path.extension().and_then(|e| e.to_str()) != Some("db") {
+    let canon_dir = careers_dir
+        .canonicalize()
+        .map_err(|_| AppError::Message("No existe la carpeta de carreras".to_string()))?;
+    let path = PathBuf::from(&db_path);
+    let canon_path = path
+        .canonicalize()
+        .map_err(|_| AppError::Message("Ruta de carrera no válida".to_string()))?;
+    if canon_path.parent() != Some(canon_dir.as_path())
+        || canon_path.extension().and_then(|e| e.to_str()) != Some("db")
+    {
         return Err(AppError::Message("Ruta de carrera no válida".to_string()));
     }
-    if path.exists() {
-        std::fs::remove_file(&path)?;
+    {
+        let guard = lock_db(&state)?;
+        if let Some(conn) = guard.as_ref() {
+            if let Some(open_path) = conn.path() {
+                if PathBuf::from(open_path)
+                    .canonicalize()
+                    .map(|c| c == canon_path)
+                    .unwrap_or(false)
+                {
+                    return Err(AppError::Message(
+                        "Esa carrera está abierta; ciérrala o abre otra antes de borrarla."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
     }
+    std::fs::remove_file(&canon_path)?;
     for suffix in ["-wal", "-shm"] {
-        let aux = PathBuf::from(format!("{}{}", db_path, suffix));
+        let aux = PathBuf::from(format!("{}{}", canon_path.to_string_lossy(), suffix));
         if aux.exists() {
             let _ = std::fs::remove_file(aux);
         }
@@ -182,13 +216,20 @@ pub fn create_career(
     }
 
     let mut conn = db::open_connection(&db_path)?;
-    db::run_migrations(&conn)?;
-    let summary = importer::import_seed_csvs(&mut conn, trimmed, &seed_path, &db_path)?;
+    let import_result = db::run_migrations(&conn)
+        .and_then(|_| importer::import_seed_csvs(&mut conn, trimmed, &seed_path, &db_path));
+    let summary = match import_result {
+        Ok(summary) => summary,
+        Err(e) => {
+            drop(conn);
+            let _ = std::fs::remove_file(&db_path);
+            let _ = std::fs::remove_file(format!("{}-wal", db_path.to_string_lossy()));
+            let _ = std::fs::remove_file(format!("{}-shm", db_path.to_string_lossy()));
+            return Err(e);
+        }
+    };
 
-    let mut guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let mut guard = lock_db(&state)?;
     *guard = Some(conn);
 
     Ok(summary)
@@ -211,10 +252,7 @@ pub fn open_career(
     db::run_migrations(&conn)?;
     let overview = queries::get_career_overview(&conn)?;
 
-    let mut guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let mut guard = lock_db(&state)?;
     *guard = Some(conn);
 
     Ok(overview)
@@ -222,10 +260,7 @@ pub fn open_career(
 
 #[tauri::command]
 pub fn get_career_overview(state: State<'_, AppState>) -> Result<CareerOverview, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::get_career_overview(conn)
 }
@@ -235,10 +270,7 @@ pub fn list_leagues(
     state: State<'_, AppState>,
     gender: Option<i64>,
 ) -> Result<Vec<LeagueSummary>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::list_leagues(conn, gender)
 }
@@ -249,10 +281,7 @@ pub fn list_teams(
     league_id: Option<i64>,
     gender: Option<i64>,
 ) -> Result<Vec<TeamSummary>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::list_teams(conn, league_id, gender)
 }
@@ -262,20 +291,14 @@ pub fn list_players(
     state: State<'_, AppState>,
     filter: PlayerFilter,
 ) -> Result<Vec<PlayerRow>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::list_players(conn, filter)
 }
 
 #[tauri::command]
 pub fn list_nationalities(state: State<'_, AppState>) -> Result<Vec<String>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::list_nationalities(conn)
 }
@@ -296,10 +319,22 @@ pub fn send_bridge_command(
     action: String,
     payload: Option<serde_json::Value>,
 ) -> Result<BridgeCommand, AppError> {
+    const ALLOWED_ACTIONS: [&str; 16] = [
+        "sync_state", "set_budget", "set_fitness", "set_fitness_batch",
+        "transfer_list", "loan_list", "release_player", "renew_contract",
+        "move_to_b_team", "set_jersey_number", "transfer_player", "loan_player",
+        "sell_player", "capture_faces", "apply_injury_gameplay", "edit_player",
+    ];
+    let action = action.trim();
+    if !ALLOWED_ACTIONS.contains(&action) {
+        return Err(AppError::Message(format!(
+            "Acción de bridge no permitida: {action}"
+        )));
+    }
     let bridge_dir = default_bridge_dir();
     bridge::write_command(
         &bridge_dir,
-        action.trim(),
+        action,
         payload.unwrap_or_else(|| serde_json::json!({})),
     )
 }
@@ -571,10 +606,7 @@ pub fn sync_game_renders(game_dir: Option<String>) -> Result<usize, AppError> {
 
 #[tauri::command]
 pub fn get_career_rules(state: State<'_, AppState>) -> Result<CareerRules, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::get_career_rules(conn)
 }
@@ -584,10 +616,7 @@ pub fn update_career_rules(
     state: State<'_, AppState>,
     rules: CareerRules,
 ) -> Result<(), AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::update_career_rules(conn, &rules)
 }
@@ -603,7 +632,14 @@ pub fn negotiate_player_contract(input: ContractOfferInput) -> ContractNegotiati
 }
 
 fn ymd_to_days(year: i64, month: i64, day: i64) -> i64 {
-    year * 365 + month * 30 + day
+    // Días civiles reales (Hinnant); antes year*365+month*30+day fallaba al cruzar meses.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[tauri::command]
@@ -614,10 +650,7 @@ pub fn check_negotiation_cooldown(
     month: i64,
     day: i64,
 ) -> Result<i64, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     let today = ymd_to_days(year, month, day);
     let blocked_until: Option<i64> = conn
@@ -642,12 +675,9 @@ pub fn set_negotiation_cooldown(
     day: i64,
     days_blocked: i64,
 ) -> Result<(), AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
-    let until = ymd_to_days(year, month, day) + days_blocked.max(1);
+    let until = ymd_to_days(year, month, day) + days_blocked.clamp(1, 365);
     conn.execute(
         "INSERT OR REPLACE INTO negotiation_cooldowns (player_id, blocked_until_day) VALUES (?1, ?2)",
         rusqlite::params![player_id, until],
@@ -663,11 +693,17 @@ pub fn record_transfer_in_db(
     fee: i64,
     wage: i64,
     contract_until: i64,
+    season_label: Option<String>,
 ) -> Result<(), AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    if fee < 0 || wage < 0 || !(2000..=2100).contains(&contract_until) {
+        return Err(AppError::Message(
+            "Importe, salario o año de contrato no válidos".to_string(),
+        ));
+    }
+    if let Some(sl) = season_label.as_deref() {
+        validate_season_label(sl)?;
+    }
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
 
     let to_team_id: Option<i64> = conn
@@ -678,35 +714,165 @@ pub fn record_transfer_in_db(
         )
         .ok();
 
-    let from_team_id: Option<i64> = conn
+    let prev_info: Option<(Option<i64>, Option<i64>, String, Option<i64>, String)> = conn
         .query_row(
-            "SELECT team_id FROM players WHERE id = ?1 LIMIT 1",
+            "SELECT p.team_id, p.ea_player_id, p.full_name, t.ea_team_id, COALESCE(t.name, '')
+             FROM players p
+             LEFT JOIN teams t ON t.id = p.team_id
+             WHERE p.id = ?1 LIMIT 1",
             rusqlite::params![player_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .ok()
-        .flatten();
+        .ok();
 
-    let season_id: i64 = conn
-        .query_row(
-            "SELECT id FROM seasons WHERE is_current = 1 LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(1);
+    let from_team_id = prev_info.as_ref().and_then(|x| x.0);
+    if let (Some(sl), Some((_, Some(ea_pid), pname, prev_ea_tid, prev_tname))) =
+        (season_label.as_deref(), prev_info.as_ref())
+    {
+        if *prev_ea_tid != Some(to_ea_team_id) {
+            let to_tname: String = conn
+                .query_row(
+                    "SELECT name FROM teams WHERE ea_team_id = ?1 LIMIT 1",
+                    [to_ea_team_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| format!("Club #{to_ea_team_id}"));
+            record_player_movement_inner(
+                conn,
+                sl,
+                "",
+                *ea_pid,
+                pname,
+                *prev_ea_tid,
+                prev_tname,
+                Some(to_ea_team_id),
+                &to_tname,
+                fee,
+                "transfer",
+                MovementDetails {
+                    wage,
+                    ..Default::default()
+                },
+            );
+        }
+    }
 
+    // transfer_history era write-only (nadie la leía): ya no se escribe.
+    let _ = from_team_id;
     if let Some(tid) = to_team_id {
         conn.execute(
             "UPDATE players SET team_id = ?1, wage = ?2, contract_until = ?3 WHERE id = ?4",
             rusqlite::params![tid, wage, contract_until, player_id],
         )?;
-        conn.execute(
-            "INSERT INTO transfer_history (season_id, player_id, from_team_id, to_team_id, fee, transfer_type)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'transfer')",
-            rusqlite::params![season_id, player_id, from_team_id, tid, fee],
-        )?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatePlayerDbInput {
+    pub ea_player_id: i64,
+    #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: String,
+    #[serde(default)]
+    pub common_name: String,
+    #[serde(default)]
+    pub jersey_name: String,
+    #[serde(default)]
+    pub birth_date: String,
+    pub ovr: i64,
+    pub pot: i64,
+    pub position_id: i64,
+    pub position_label: String,
+    pub height: i64,
+    pub weight: i64,
+    pub preferred_foot: i64,
+    pub skill_moves: i64,
+    pub weak_foot: i64,
+    pub jersey_number: Option<i64>,
+    pub wage: Option<i64>,
+    pub contract_until: Option<i64>,
+    pub attributes_json: String,
+    pub ref_year: Option<i64>,
+}
+
+#[tauri::command]
+pub fn update_player_in_db(
+    state: State<'_, AppState>,
+    input: UpdatePlayerDbInput,
+) -> Result<Option<queries::PlayerRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let fn_t = input.first_name.trim();
+    let ln_t = input.last_name.trim();
+    let cn_t = input.common_name.trim();
+    let jn_t = input.jersey_name.trim();
+    let full_name = if !cn_t.is_empty() {
+        cn_t.to_string()
+    } else {
+        format!("{fn_t} {ln_t}").trim().to_string()
+    };
+    let bd_t = input.birth_date.trim();
+    let attributes_json = match serde_json::from_str::<serde_json::Value>(&input.attributes_json) {
+        Ok(serde_json::Value::Object(map)) => {
+            let clean: serde_json::Map<String, serde_json::Value> = map
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    v.as_i64()
+                        .map(|n| (k, serde_json::Value::from(n.clamp(1, 99))))
+                })
+                .collect();
+            serde_json::Value::Object(clean).to_string()
+        }
+        _ => "{}".to_string(),
+    };
+    conn.execute(
+        "UPDATE players
+         SET first_name = CASE WHEN ?1 != '' THEN ?1 ELSE first_name END,
+             last_name = CASE WHEN ?2 != '' THEN ?2 ELSE last_name END,
+             common_name = ?3,
+             jersey_name = ?4,
+             full_name = CASE WHEN ?5 != '' THEN ?5 ELSE full_name END,
+             birth_date = CASE WHEN ?6 != '' THEN ?6 ELSE birth_date END,
+             ovr = ?7,
+             pot = ?8,
+             position_id = ?9,
+             position = ?10,
+             height = ?11,
+             weight = ?12,
+             preferred_foot = ?13,
+             skill_moves = ?14,
+             weak_foot = ?15,
+             jersey_number = COALESCE(?16, jersey_number),
+             wage = COALESCE(?17, wage),
+             contract_until = COALESCE(?18, contract_until),
+             attributes_json = ?19
+         WHERE ea_player_id = ?20",
+        rusqlite::params![
+            fn_t,
+            ln_t,
+            cn_t,
+            jn_t,
+            full_name,
+            bd_t,
+            input.ovr.clamp(1, 99),
+            input.pot.clamp(1, 99),
+            input.position_id.clamp(0, 27),
+            input.position_label,
+            input.height.clamp(140, 225),
+            input.weight.clamp(45, 130),
+            input.preferred_foot.clamp(1, 2),
+            input.skill_moves.clamp(1, 5),
+            input.weak_foot.clamp(1, 5),
+            input.jersey_number.filter(|&j| (1..=99).contains(&j)),
+            input.wage.filter(|&w| w > 0),
+            input.contract_until.filter(|&c| c > 2000),
+            attributes_json,
+            input.ea_player_id,
+        ],
+    )?;
+    queries::get_player_by_ea_id(conn, input.ea_player_id, input.ref_year.unwrap_or(2025))
 }
 
 #[tauri::command]
@@ -715,10 +881,7 @@ pub fn get_player_by_ea_id(
     ea_player_id: i64,
     ref_year: Option<i64>,
 ) -> Result<Option<queries::PlayerRow>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     queries::get_player_by_ea_id(conn, ea_player_id, ref_year.unwrap_or(2025))
 }
@@ -730,15 +893,21 @@ pub fn record_renewal_in_db(
     wage: i64,
     contract_until: i64,
 ) -> Result<(), AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    if wage < 0 || !(2000..=2100).contains(&contract_until) {
+        return Err(AppError::Message("Renovación no válida".to_string()));
+    }
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     conn.execute(
         "UPDATE players SET wage = ?1, contract_until = ?2 WHERE ea_player_id = ?3",
         rusqlite::params![wage, contract_until, ea_player_id],
     )?;
+    // Si había promesa de renovación activa (p. ej. tras retenerle con la
+    // cláusula pagada), queda cumplida.
+    let _ = conn.execute(
+        "UPDATE player_promises SET status = 'kept' WHERE ea_player_id = ?1 AND promise_type = 'renewal' AND status = 'active'",
+        rusqlite::params![ea_player_id],
+    );
     Ok(())
 }
 
@@ -748,12 +917,26 @@ pub fn save_standings_snapshot(
     season_label: String,
     standings: Vec<bridge::LiveLeagueStanding>,
 ) -> Result<usize, AppError> {
-    let mut guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
     let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
     let tx = conn.transaction()?;
+    // Reemplazo de ausentes: al re-guardar una liga, los equipos que ya no
+    // están en el payload dejan de figurar en el histórico de esa temporada.
+    for lg in &standings {
+        if lg.teams.len() >= 4 {
+            let ids: Vec<String> = lg.teams.iter().map(|t| t.team_id.to_string()).collect();
+            let _ = tx.execute(
+                &format!(
+                    "DELETE FROM league_standings_history
+                     WHERE season_label = ?1 AND ea_league_id = ?2
+                       AND ea_team_id NOT IN ({})",
+                    ids.join(",")
+                ),
+                rusqlite::params![season_label, lg.league_id],
+            );
+        }
+    }
     let mut total = 0usize;
     {
         let mut stmt = tx.prepare(
@@ -804,10 +987,7 @@ pub fn save_standings_snapshot(
 
 #[tauri::command]
 pub fn list_standings_seasons(state: State<'_, AppState>) -> Result<Vec<String>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     let mut stmt = conn.prepare(
         "SELECT DISTINCT season_label FROM league_standings_history ORDER BY season_label DESC",
@@ -816,15 +996,13 @@ pub fn list_standings_seasons(state: State<'_, AppState>) -> Result<Vec<String>,
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+
 #[tauri::command]
 pub fn get_standings_history(
     state: State<'_, AppState>,
     season_label: String,
 ) -> Result<Vec<bridge::LiveLeagueStanding>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     let mut stmt = conn.prepare(
         "SELECT ea_league_id, league_name, is_women,
@@ -861,6 +1039,7 @@ pub fn get_standings_history(
                 is_women,
                 teams: Vec::new(),
                 leaders: bridge::LiveLeagueLeaders::default(),
+                fixtures: Vec::new(),
             })
             .teams
             .push(team);
@@ -882,10 +1061,7 @@ pub fn list_league_champions(
     state: State<'_, AppState>,
     ea_league_id: i64,
 ) -> Result<Vec<LeagueChampionRow>, AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     let mut stmt = conn.prepare(
         "SELECT season_label, ea_team_id, team_name
@@ -903,6 +1079,7 @@ pub fn list_league_champions(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+
 #[tauri::command]
 pub fn add_league_champion(
     state: State<'_, AppState>,
@@ -911,10 +1088,11 @@ pub fn add_league_champion(
     ea_team_id: i64,
     team_name: String,
 ) -> Result<(), AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    validate_season_label(season_label.trim())?;
+    if ea_team_id <= 0 || team_name.trim().is_empty() {
+        return Err(AppError::Message("Datos de campeón no válidos".to_string()));
+    }
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     conn.execute(
         "INSERT INTO league_champions (ea_league_id, season_label, ea_team_id, team_name)
@@ -924,6 +1102,30 @@ pub fn add_league_champion(
             team_name = excluded.team_name",
         rusqlite::params![ea_league_id, season_label.trim(), ea_team_id, team_name.trim()],
     )?;
+    let league_name: String = conn
+        .query_row(
+            "SELECT name FROM leagues WHERE ea_league_id = ?1 LIMIT 1",
+            [ea_league_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "la competición".to_string());
+    let end_year: i64 = season_label
+        .trim()
+        .split('/')
+        .next()
+        .and_then(|y| y.parse::<i64>().ok())
+        .map(|y| y + 1)
+        .unwrap_or(2026);
+    insert_news_draft(
+        conn,
+        &crate::engine::news::champion_news(
+            season_label.trim(),
+            &format!("30/6/{end_year}"),
+            &league_name,
+            team_name.trim(),
+            Some(ea_team_id),
+        ),
+    );
     Ok(())
 }
 
@@ -933,16 +1135,1262 @@ pub fn delete_league_champion(
     ea_league_id: i64,
     season_label: String,
 ) -> Result<(), AppError> {
-    let guard = state
-        .db
-        .lock()
-        .map_err(|_| AppError::Message("Error interno de bloqueo de BD".to_string()))?;
+    let guard = lock_db(&state)?;
     let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
     conn.execute(
         "DELETE FROM league_champions WHERE ea_league_id = ?1 AND season_label = ?2",
         rusqlite::params![ea_league_id, season_label],
     )?;
     Ok(())
+}
+
+fn is_known_national_team_id(ea_team_id: i64) -> bool {
+    (1300..=1499).contains(&ea_team_id)
+        || (113000..=113999).contains(&ea_team_id)
+        || matches!(
+            ea_team_id,
+            110081 | 111111 | 111462 | 111473 | 111527 | 115682 | 116428 | 131124
+        )
+}
+
+fn is_national_team_ea_id(conn: &rusqlite::Connection, ea_team_id: i64) -> bool {
+    if ea_team_id <= 0 || ea_team_id == 111592 || ea_team_id == 131368 {
+        return false;
+    }
+    if is_known_national_team_id(ea_team_id) {
+        return true;
+    }
+    conn.query_row(
+        "SELECT CASE
+            WHEN t.is_national_team = 1 THEN 1
+            WHEN l.ea_league_id IN (78, 2136) THEN 1
+            ELSE 0
+         END
+         FROM teams t
+         LEFT JOIN leagues l ON l.id = t.league_id
+         WHERE t.ea_team_id = ?1
+         LIMIT 1",
+        [ea_team_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
+fn purge_national_team_inbox_offers(conn: &rusqlite::Connection) {
+    let _ = conn.execute(
+        "DELETE FROM inbox_messages
+         WHERE category IN ('transfer_offer', 'loan_offer')
+           AND sender_team_id IS NOT NULL
+           AND (
+               (sender_team_id BETWEEN 1300 AND 1499)
+               OR (sender_team_id BETWEEN 113000 AND 113999)
+               OR sender_team_id IN (110081, 111111, 111462, 111473, 111527, 115682, 116428, 131124)
+               OR sender_team_id IN (
+                   SELECT ea_team_id FROM teams
+                   WHERE ea_team_id IS NOT NULL
+                     AND is_national_team = 1
+               )
+           )",
+        [],
+    );
+}
+
+#[tauri::command]
+pub fn is_team_national(
+    state: State<'_, AppState>,
+    ea_team_id: i64,
+) -> Result<bool, AppError> {
+    if is_known_national_team_id(ea_team_id) {
+        return Ok(true);
+    }
+    let guard = lock_db(&state)?;
+    let Some(conn) = guard.as_ref() else {
+        return Ok(false);
+    };
+    Ok(is_national_team_ea_id(conn, ea_team_id))
+}
+
+#[tauri::command]
+pub fn list_inbox_messages(
+    state: State<'_, AppState>,
+    include_archived: Option<bool>,
+) -> Result<Vec<crate::engine::inbox::InboxMessage>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    // Sin purge en lectura: listar el buzón no debe borrar ofertas.
+    let sql = if include_archived.unwrap_or(false) {
+        "SELECT id, created_at, in_game_date, category, sender_name, sender_team_id,
+                ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         FROM inbox_messages
+         ORDER BY id DESC LIMIT 100"
+    } else {
+        "SELECT id, created_at, in_game_date, category, sender_name, sender_team_id,
+                ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         FROM inbox_messages
+         WHERE status != 'archived'
+         ORDER BY id DESC LIMIT 100"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok(crate::engine::inbox::InboxMessage {
+            id: r.get(0)?,
+            created_at: r.get(1)?,
+            in_game_date: r.get(2)?,
+            category: r.get(3)?,
+            sender_name: r.get(4)?,
+            sender_team_id: r.get(5)?,
+            ea_player_id: r.get(6)?,
+            player_name: r.get(7)?,
+            subject: r.get(8)?,
+            body: r.get(9)?,
+            payload_json: r.get(10)?,
+            status: r.get(11)?,
+            requires_action: r.get::<_, i64>(12)? != 0,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+fn load_candidate_clubs(
+    conn: &rusqlite::Connection,
+    user_team_id: Option<i64>,
+) -> Vec<crate::engine::inbox::CandidateClub> {
+    use std::collections::HashMap;
+    let mut clubs_map: HashMap<i64, crate::engine::inbox::CandidateClub> = HashMap::new();
+    let mut team_id_to_ea: HashMap<i64, i64> = HashMap::new();
+
+    let user_gender: i64 = user_team_id
+        .and_then(|uid| {
+            conn.query_row(
+                "SELECT COALESCE(gender, 0) FROM teams WHERE ea_team_id = ?1 LIMIT 1",
+                [uid],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0);
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT t.id, t.ea_team_id, t.name, t.ovr, t.budget, COALESCE(l.name, '')
+         FROM teams t
+         INNER JOIN leagues l ON l.id = t.league_id
+         WHERE t.ea_team_id IS NOT NULL
+           AND t.is_national_team = 0
+           AND t.gender = ?1
+           AND t.ovr >= 62
+           AND t.ea_team_id NOT IN (111592, 131368)
+           AND (t.ea_team_id < 1300 OR t.ea_team_id > 1499)
+           AND (t.ea_team_id < 113000 OR t.ea_team_id > 113999)
+           AND (l.ea_league_id IS NULL OR l.ea_league_id NOT IN (78, 2136, 383))
+           AND LOWER(COALESCE(l.country, '')) NOT LIKE '%international%'
+           AND LOWER(COALESCE(l.name, '')) NOT LIKE '%international%'
+         ORDER BY t.ovr DESC
+         LIMIT 250",
+    ) {
+        if let Ok(rows) = stmt.query_map([user_gender], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (db_tid, ea_tid, name, ovr, budget, league_name) = row;
+                if Some(ea_tid) == user_team_id || is_national_team_ea_id(conn, ea_tid) {
+                    continue;
+                }
+                team_id_to_ea.insert(db_tid, ea_tid);
+                clubs_map.insert(
+                    ea_tid,
+                    crate::engine::inbox::CandidateClub {
+                        ea_team_id: ea_tid,
+                        name,
+                        team_ovr: ovr,
+                        budget,
+                        league_name,
+                        pos_profile: HashMap::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT team_id, position_id, COUNT(*), MAX(ovr)
+         FROM players
+         WHERE team_id IS NOT NULL
+         GROUP BY team_id, position_id",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (db_tid, pos_id, cnt, max_ovr) = row;
+                if let Some(ea_tid) = team_id_to_ea.get(&db_tid) {
+                    if let Some(c) = clubs_map.get_mut(ea_tid) {
+                        c.pos_profile.insert(pos_id, (cnt, max_ovr));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut clubs: Vec<_> = clubs_map.into_values().collect();
+    clubs.sort_by(|a, b| {
+        b.team_ovr
+            .cmp(&a.team_ovr)
+            .then_with(|| a.ea_team_id.cmp(&b.ea_team_id))
+    });
+    clubs
+}
+
+fn evaluate_promises_inner(
+    conn: &rusqlite::Connection,
+    squad: &[bridge::LiveSquadPlayer],
+    in_game_date: &str,
+) -> Result<(), AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, ea_player_id, player_name, promise_type, baseline_minutes,
+                baseline_matches, target_delta_minutes, created_date, deadline_date
+         FROM player_promises
+         WHERE status = 'active'",
+    )?;
+    let active: Vec<(i64, i64, String, String, i64, i64, i64, String, String)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (pid_row, ea_pid, pname, ptype, base_min, _base_apps, target_delta, created_date, deadline) in active {
+        // Promesa de renovación: se cumple al registrar la renovación
+        // (record_renewal_in_db); si vence sin renovar, se rompe aquí.
+        if ptype == "renewal" {
+            let still_here = squad.iter().any(|x| x.playerid == ea_pid);
+            let expired = crate::engine::inbox::days_between_dd_mm_yyyy(&deadline, in_game_date)
+                .map(|d| d > 0)
+                .unwrap_or(false);
+            if !still_here {
+                conn.execute(
+                    "UPDATE player_promises SET status = 'cancelled', resolved_date = ?1 WHERE id = ?2",
+                    rusqlite::params![in_game_date, pid_row],
+                )?;
+            } else if expired {
+                conn.execute(
+                    "UPDATE player_promises SET status = 'broken', resolved_date = ?1 WHERE id = ?2",
+                    rusqlite::params![in_game_date, pid_row],
+                )?;
+                conn.execute(
+                    "INSERT INTO inbox_messages (
+                        in_game_date, category, sender_name, sender_team_id,
+                        ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                     ) VALUES (?1, 'broken_promise', ?2, NULL, ?3, ?2, ?4, ?5, ?6, 'unread', 1)",
+                    rusqlite::params![
+                        in_game_date,
+                        pname,
+                        ea_pid,
+                        format!("Promesa de renovación incumplida: {pname}"),
+                        format!("Míster, me quedé rechazando salir por mi cláusula a cambio de renovar, y la renovación no ha llegado. Has perdido mi confianza."),
+                        serde_json::json!({ "promise_id": pid_row, "promise_type": "renewal" }).to_string(),
+                    ],
+                )?;
+            }
+            continue;
+        }
+        let Some(p) = squad.iter().find(|x| x.playerid == ea_pid) else {
+            conn.execute(
+                "UPDATE player_promises SET status = 'cancelled', resolved_date = ?1 WHERE id = ?2",
+                rusqlite::params![in_game_date, pid_row],
+            )?;
+            continue;
+        };
+        let cur_min = p
+            .minutes_played
+            .unwrap_or_else(|| crate::engine::valuation::estimate_minutes(p.apps.unwrap_or(0)));
+        let gained = (cur_min - base_min).max(0);
+        let days_elapsed = crate::engine::inbox::days_between_dd_mm_yyyy(&created_date, in_game_date)
+            .unwrap_or(0);
+
+        if gained >= target_delta {
+            conn.execute(
+                "UPDATE player_promises SET status = 'kept', resolved_date = ?1 WHERE id = ?2",
+                rusqlite::params![in_game_date, pid_row],
+            )?;
+            let subject = format!("{pname} agradece los minutos prometidos");
+            let body = format!(
+                "Míster, has cumplido tu palabra dándome protagonismo (+{gained}' desde nuestra charla). Estoy muy motivado y comprometido con el equipo."
+            );
+            conn.execute(
+                "INSERT INTO inbox_messages (
+                    in_game_date, category, sender_name, sender_team_id,
+                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                 ) VALUES (?1, 'promise_kept', ?2, NULL, ?3, ?2, ?4, ?5, ?6, 'unread', 0)",
+                rusqlite::params![
+                    in_game_date,
+                    pname,
+                    ea_pid,
+                    subject,
+                    body,
+                    serde_json::json!({ "promise_id": pid_row, "gained_minutes": gained }).to_string(),
+                ],
+            )?;
+        } else if crate::engine::inbox::days_between_dd_mm_yyyy(&deadline, in_game_date)
+            .map(|d| d > 0)
+            .unwrap_or(days_elapsed >= 30)
+        {
+            conn.execute(
+                "UPDATE player_promises SET status = 'broken', resolved_date = ?1 WHERE id = ?2",
+                rusqlite::params![in_game_date, pid_row],
+            )?;
+            let subject = format!("Promesa incumplida: {pname} pide salir del club");
+            let body = format!(
+                "Míster, hace {days_elapsed} días me prometiste más minutos y apenas he jugado (+{gained}' de los {target_delta}' acordados). Has perdido mi confianza y quiero salir del club cuanto antes."
+            );
+            conn.execute(
+                "INSERT INTO inbox_messages (
+                    in_game_date, category, sender_name, sender_team_id,
+                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                 ) VALUES (?1, 'broken_promise', ?2, NULL, ?3, ?2, ?4, ?5, ?6, 'unread', 1)",
+                rusqlite::params![
+                    in_game_date,
+                    pname,
+                    ea_pid,
+                    subject,
+                    body,
+                    serde_json::json!({
+                        "promise_id": pid_row,
+                        "gained_minutes": gained,
+                        "target_minutes": target_delta,
+                        "days_elapsed": days_elapsed
+                    })
+                    .to_string(),
+                ],
+            )?;
+        }
+    }
+    let season = season_label_from_date_str(in_game_date);
+    let active_g = active_gender_from_meta(conn);
+    generate_news_backfill_inner(conn, &season, in_game_date, "Mi Club", active_g);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn simulate_inbox_messages(
+    state: State<'_, AppState>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+    user_team_id: Option<i64>,
+    user_team_name: String,
+    in_game_date: String,
+    current_year: i64,
+    manual: Option<bool>,
+    is_national_team: Option<bool>,
+) -> Result<Vec<crate::engine::inbox::InboxMessage>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    purge_national_team_inbox_offers(conn);
+
+    let user_is_nat = is_national_team.unwrap_or(false)
+        || user_team_id
+            .map(|tid| is_national_team_ea_id(conn, tid))
+            .unwrap_or(false);
+
+    if user_is_nat {
+        drop(guard);
+        return list_inbox_messages(state, Some(false));
+    }
+
+    // Evaluar promesas activas frente a minutos actuales en vivo
+    evaluate_promises_inner(conn, &squad, &in_game_date)?;
+
+    let is_manual = manual.unwrap_or(false);
+    // Semilla carrera+fecha (manual: contador persistido para variar).
+    let manual_tick = if is_manual {
+        let tick = meta_get(conn, "manual_inbox_tick")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            + 1;
+        meta_set(conn, "manual_inbox_tick", &tick.to_string());
+        tick
+    } else {
+        0
+    };
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        &in_game_date,
+        0x1B0C ^ manual_tick.wrapping_mul(0x9E37_79B9),
+    );
+    // Presupuesto de ofertas: conteo por jugador en la ventana actual.
+    let inbox_ctx = {
+        let (_, m_now, d_now) = {
+            let mut pts = in_game_date.split('/');
+            let d = pts.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(15);
+            let m = pts.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(8);
+            let y = pts.next().and_then(|x| x.parse::<i64>().ok()).unwrap_or(current_year);
+            (y, m, d)
+        };
+        let window_start_int = if m_now == 1 || (2..=5).contains(&m_now) {
+            current_year * 10000 + 101
+        } else if m_now == 6 && d_now < 15 {
+            current_year * 10000 + 101
+        } else {
+            current_year * 10000 + 615
+        };
+        let mut ctx = crate::engine::inbox::InboxContext::default();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT category, ea_player_id, in_game_date FROM inbox_messages
+             WHERE category IN ('transfer_offer', 'loan_offer') AND ea_player_id IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (cat, pid, date) in rows.flatten() {
+                    if crate::engine::news::date_int_from_es(&date) >= window_start_int {
+                        if cat == "transfer_offer" {
+                            *ctx.offers_by_player_window.entry(pid).or_insert(0) += 1;
+                        } else {
+                            *ctx.loans_by_player_window.entry(pid).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        ctx
+    };
+    let candidate_clubs = load_candidate_clubs(conn, user_team_id);
+
+    let generated = crate::engine::inbox::generate_inbox_batch(
+        &squad,
+        &candidate_clubs,
+        user_team_id,
+        &user_team_name,
+        &in_game_date,
+        current_year,
+        seed,
+        is_manual,
+        user_is_nat,
+        &inbox_ctx,
+    );
+
+    let active_cat_count = |cat: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM inbox_messages WHERE status IN ('unread', 'read') AND category = ?1",
+            [cat],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+    let active_offers = active_cat_count("transfer_offer") + active_cat_count("loan_offer");
+
+    for m in &generated {
+        if !is_manual {
+            if (m.category == "transfer_offer" || m.category == "loan_offer")
+                && active_offers >= 6
+            {
+                continue;
+            }
+            if (m.category == "renewal_request" || m.category == "unhappy_player")
+                && active_cat_count(&m.category) >= 1
+            {
+                continue;
+            }
+        }
+        // Evitar duplicar una oferta/aviso activo del mismo remitente y jugador
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inbox_messages
+                 WHERE status IN ('unread', 'read')
+                   AND (subject = ?1 OR (category = ?2 AND ea_player_id IS ?3 AND sender_team_id IS ?4))",
+                rusqlite::params![m.subject, m.category, m.ea_player_id, m.sender_team_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            conn.execute(
+                "INSERT INTO inbox_messages (
+                    in_game_date, category, sender_name, sender_team_id,
+                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'unread', ?10)",
+                rusqlite::params![
+                    m.in_game_date,
+                    m.category,
+                    m.sender_name,
+                    m.sender_team_id,
+                    m.ea_player_id,
+                    m.player_name,
+                    m.subject,
+                    m.body,
+                    m.payload_json,
+                    if m.requires_action { 1 } else { 0 },
+                ],
+            )?;
+        }
+    }
+
+    drop(guard);
+    list_inbox_messages(state, Some(false))
+}
+
+#[tauri::command]
+pub fn set_inbox_message_status(
+    state: State<'_, AppState>,
+    id: i64,
+    status: String,
+) -> Result<(), AppError> {
+    if !matches!(
+        status.as_str(),
+        "unread" | "read" | "archived" | "accepted" | "rejected"
+    ) {
+        return Err(AppError::Message(format!("Estado no válido: {status}")));
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE inbox_messages SET status = ?1 WHERE id = ?2",
+        rusqlite::params![status, id],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_inbox_message(state: State<'_, AppState>, id: i64) -> Result<(), AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute("DELETE FROM inbox_messages WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn negotiate_incoming_transfer(
+    input: crate::engine::inbox::IncomingTransferOfferInput,
+) -> crate::engine::inbox::IncomingTransferReply {
+    crate::engine::inbox::negotiate_incoming_transfer(input)
+}
+
+#[tauri::command]
+pub fn negotiate_incoming_loan(
+    input: crate::engine::inbox::IncomingLoanOfferInput,
+) -> crate::engine::inbox::IncomingLoanReply {
+    crate::engine::inbox::negotiate_incoming_loan(input)
+}
+
+#[tauri::command]
+pub fn list_player_promises(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::engine::inbox::PlayerPromise>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, ea_player_id, player_name, promise_type, baseline_minutes,
+                baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+         FROM player_promises
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'broken' THEN 1 ELSE 2 END, id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(crate::engine::inbox::PlayerPromise {
+            id: r.get(0)?,
+            ea_player_id: r.get(1)?,
+            player_name: r.get(2)?,
+            promise_type: r.get(3)?,
+            baseline_minutes: r.get(4)?,
+            baseline_matches: r.get(5)?,
+            target_delta_minutes: r.get(6)?,
+            created_date: r.get(7)?,
+            deadline_date: r.get(8)?,
+            status: r.get(9)?,
+            resolved_date: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+#[tauri::command]
+pub fn create_player_promise(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    player_name: String,
+    promise_type: String,
+    baseline_minutes: i64,
+    baseline_matches: i64,
+    target_delta_minutes: Option<i64>,
+    in_game_date: String,
+) -> Result<Vec<crate::engine::inbox::PlayerPromise>, AppError> {
+    {
+        let guard = lock_db(&state)?;
+        let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = ?2 AND status = 'active'",
+                rusqlite::params![ea_player_id, promise_type],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        if exists == 0 {
+            let target = target_delta_minutes.unwrap_or(180).max(45);
+            let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
+            conn.execute(
+                "INSERT INTO player_promises (
+                    ea_player_id, player_name, promise_type, baseline_minutes,
+                    baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', '')",
+                rusqlite::params![
+                    ea_player_id,
+                    player_name,
+                    promise_type,
+                    baseline_minutes,
+                    baseline_matches,
+                    target,
+                    in_game_date,
+                    deadline,
+                ],
+            )?;
+        }
+    }
+    list_player_promises(state)
+}
+
+#[tauri::command]
+pub fn evaluate_player_promises(
+    state: State<'_, AppState>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+    in_game_date: String,
+) -> Result<Vec<crate::engine::inbox::PlayerPromise>, AppError> {
+    {
+        let guard = lock_db(&state)?;
+        let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+        evaluate_promises_inner(conn, &squad, &in_game_date)?;
+    }
+    list_player_promises(state)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct InjurySyncResponse {
+    pub injuries: Vec<crate::engine::injuries::PlayerInjury>,
+    pub newly_injured_ids: Vec<i64>,
+    pub newly_recovered_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RushRecoveryResponse {
+    pub outcome: String, // "rushed" | "relapse"
+    pub message: String,
+    pub injuries: Vec<crate::engine::injuries::PlayerInjury>,
+}
+
+fn load_all_injuries_for_history(
+    conn: &rusqlite::Connection,
+    current_date: Option<&str>,
+) -> Result<Vec<crate::engine::injuries::PlayerInjury>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, ea_player_id, player_name, injury_name, severity, cause,
+                start_date, expected_return_date, duration_days, status, resolved_date,
+                COALESCE(injury_zone, 'other'), COALESCE(fitness_impact, 5), COALESCE(fitness_restored, 0),
+                COALESCE(is_infiltrated, 0), COALESCE(infiltrated_on_date, '')
+         FROM player_injuries
+         ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(crate::engine::injuries::PlayerInjury {
+            id: r.get(0)?,
+            ea_player_id: r.get(1)?,
+            player_name: r.get(2)?,
+            injury_name: r.get(3)?,
+            severity: r.get(4)?,
+            cause: r.get(5)?,
+            start_date: r.get(6)?,
+            expected_return_date: r.get(7)?,
+            duration_days: r.get(8)?,
+            remaining_days: r.get(8)?,
+            status: r.get(9)?,
+            resolved_date: r.get(10)?,
+            injury_zone: r.get(11)?,
+            fitness_impact: r.get(12)?,
+            fitness_restored: r.get::<_, i64>(13)? != 0,
+            is_infiltrated: r.get::<_, i64>(14)? != 0,
+            infiltrated_on_date: r.get(15)?,
+        })
+    })?;
+    let mut list: Vec<crate::engine::injuries::PlayerInjury> =
+        rows.collect::<Result<Vec<_>, _>>()?;
+    if let Some(d) = current_date.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        for inj in &mut list {
+            if inj.status == "active" {
+                inj.remaining_days = crate::engine::injuries::remaining_injury_days(inj, d)
+                    .min(inj.duration_days);
+            } else {
+                inj.remaining_days = 0;
+            }
+        }
+    }
+    Ok(list)
+}
+
+fn query_injuries_inner(
+    conn: &rusqlite::Connection,
+    current_date: Option<&str>,
+) -> Result<Vec<crate::engine::injuries::PlayerInjury>, AppError> {
+    let mut list = load_all_injuries_for_history(conn, current_date)?;
+    if list.len() > 200 {
+        list.truncate(200);
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn list_player_injuries(
+    state: State<'_, AppState>,
+    in_game_date: Option<String>,
+) -> Result<Vec<crate::engine::injuries::PlayerInjury>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    query_injuries_inner(conn, in_game_date.as_deref())
+}
+
+#[tauri::command]
+pub fn get_squad_medical_profiles(
+    state: State<'_, AppState>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+) -> Result<Vec<crate::engine::injuries::PlayerMedicalProfile>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let all_hist = load_all_injuries_for_history(conn, None)?;
+    let mut by_pid: std::collections::HashMap<i64, Vec<crate::engine::injuries::PlayerInjury>> =
+        std::collections::HashMap::new();
+    for inj in all_hist {
+        by_pid.entry(inj.ea_player_id).or_default().push(inj);
+    }
+    let profiles = squad
+        .iter()
+        .map(|p| {
+            let h = by_pid.get(&p.playerid).map(|v| v.as_slice()).unwrap_or(&[]);
+            crate::engine::injuries::build_medical_profile(p.playerid, p.apps.unwrap_or(0), h)
+        })
+        .collect();
+    Ok(profiles)
+}
+
+#[tauri::command]
+pub fn mark_injuries_fitness_restored(
+    state: State<'_, AppState>,
+    ea_player_ids: Vec<i64>,
+) -> Result<(), AppError> {
+    if ea_player_ids.is_empty() {
+        return Ok(());
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    for pid in ea_player_ids {
+        conn.execute(
+            "UPDATE player_injuries SET fitness_restored = 1 WHERE ea_player_id = ?1 AND status != 'active'",
+            [pid],
+        )?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn evaluate_or_simulate_injuries(
+    state: State<'_, AppState>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+    in_game_date: String,
+    roll_new: bool,
+    guarantee_one: bool,
+) -> Result<InjurySyncResponse, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let mut newly_recovered_ids = Vec::new();
+    let mut newly_injured_ids = Vec::new();
+
+    // 1) Comprobar altas médicas de lesiones activas cuya fecha de retorno ha llegado
+    let all_history = load_all_injuries_for_history(conn, Some(&in_game_date))?;
+    let mut active_pids = Vec::new();
+    for inj in &all_history {
+        if inj.status != "active" {
+            continue;
+        }
+        let days_left = crate::engine::inbox::days_between_dd_mm_yyyy(
+            &in_game_date,
+            &inj.expected_return_date,
+        )
+        .unwrap_or(inj.duration_days);
+
+        if days_left <= 0 {
+            conn.execute(
+                "UPDATE player_injuries SET status = 'recovered', resolved_date = ?1, fitness_restored = 0, is_infiltrated = 0 WHERE id = ?2",
+                rusqlite::params![in_game_date, inj.id],
+            )?;
+            if !newly_recovered_ids.contains(&inj.ea_player_id) {
+                newly_recovered_ids.push(inj.ea_player_id);
+            }
+
+            let subject = format!("Alta médica: {} vuelve a estar disponible", inj.player_name);
+            let body = format!(
+                "{} ha completado su recuperación de '{}' ({} días de baja) y recupera su estado físico competitivo.",
+                inj.player_name, inj.injury_name, inj.duration_days
+            );
+            conn.execute(
+                "INSERT INTO inbox_messages (
+                    in_game_date, category, sender_name, sender_team_id,
+                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                 ) VALUES (?1, 'recovery_report', 'Servicios Médicos', NULL, ?2, ?3, ?4, ?5, '{}', 'unread', 0)",
+                rusqlite::params![in_game_date, inj.ea_player_id, inj.player_name, subject, body],
+            )?;
+        } else {
+            if inj.is_infiltrated {
+                let elapsed = crate::engine::inbox::days_between_dd_mm_yyyy(
+                    &inj.infiltrated_on_date,
+                    &in_game_date,
+                )
+                .unwrap_or(0);
+                if elapsed >= 1 {
+                    let _ = conn.execute(
+                        "UPDATE player_injuries SET is_infiltrated = 0 WHERE id = ?1",
+                        [inj.id],
+                    );
+                    if !newly_injured_ids.contains(&inj.ea_player_id) {
+                        newly_injured_ids.push(inj.ea_player_id);
+                    }
+                }
+            }
+            active_pids.push(inj.ea_player_id);
+        }
+    }
+
+    // Re-sincronizar fitness de cualquier jugador ya recuperado cuyo fitness_restored aún sea 0 (ej. Dani Moreno)
+    for inj in &all_history {
+        if inj.status != "active"
+            && !inj.fitness_restored
+            && !active_pids.contains(&inj.ea_player_id)
+            && !newly_recovered_ids.contains(&inj.ea_player_id)
+        {
+            newly_recovered_ids.push(inj.ea_player_id);
+        }
+    }
+
+    // 1.5) Detectar lesiones ocurridas directamente dentro del motor de EA FC 25 (partido o entrenamiento)
+    for p in &squad {
+        if !p.game_injured || active_pids.contains(&p.playerid) {
+            continue;
+        }
+        let recently_healed_ea = all_history.iter().any(|inj| {
+            inj.ea_player_id == p.playerid
+                && inj.status != "active"
+                && inj.cause.contains("Motor EA FC 25")
+                && crate::engine::inbox::days_between_dd_mm_yyyy(&inj.start_date, &in_game_date)
+                    .map(|d| d >= 0 && d <= inj.duration_days.max(1))
+                    .unwrap_or(false)
+        });
+        if recently_healed_ea {
+            continue;
+        }
+        let duration_days = p.game_recovery_days.unwrap_or(14).clamp(2, 365);
+        let expected_return_date =
+            crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, duration_days);
+        let (severity, sev_label, fitness_impact) = if duration_days <= 5 {
+            ("mild", "Leve", 42_i64)
+        } else if duration_days <= 25 {
+            ("moderate", "Moderada", 20_i64)
+        } else {
+            ("severe", "Grave", 5_i64)
+        };
+        let pname = p
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
+        let inj_name = match p.game_injury_type {
+            Some(t) if t > 0 => format!("Lesión en partido/entrenamiento (EA FC 25 · tipo #{t})"),
+            _ => "Lesión en partido/entrenamiento (EA FC 25)".to_string(),
+        };
+        conn.execute(
+            "INSERT INTO player_injuries (
+                ea_player_id, player_name, injury_name, severity, cause,
+                start_date, expected_return_date, duration_days, status, resolved_date,
+                injury_zone, fitness_impact, fitness_restored, is_infiltrated, infiltrated_on_date
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', '', 'other', ?9, 0, 0, '')",
+            rusqlite::params![
+                p.playerid,
+                pname,
+                inj_name,
+                severity,
+                "Motor EA FC 25 (partido / entrenamiento)",
+                in_game_date,
+                expected_return_date,
+                duration_days,
+                fitness_impact,
+            ],
+        )?;
+        let inserted_injury_id = conn.last_insert_rowid();
+        active_pids.push(p.playerid);
+        newly_injured_ids.push(p.playerid);
+
+        let subject = format!(
+            "Parte médico (EA FC 25 · {sev_label}): {pname} ({duration_days} días)"
+        );
+        let body = format!(
+            "{pname} ha sufrido una lesión en EA FC 25 durante un partido o entrenamiento. Tiempo estimado de baja según el juego: {duration_days} días (alta prevista el {expected_return_date})."
+        );
+        let payload_json = serde_json::json!({
+            "injury_id": inserted_injury_id,
+            "severity": severity,
+            "duration_days": duration_days,
+            "expected_return_date": expected_return_date,
+            "allows_infiltration": severity != "severe",
+            "fitness_impact": fitness_impact,
+            "source": "eafc25",
+        })
+        .to_string();
+        let req_action: i64 = if severity != "severe" { 1 } else { 0 };
+        let _ = conn.execute(
+            "INSERT INTO inbox_messages (
+                in_game_date, category, sender_name, sender_team_id,
+                ea_player_id, player_name, subject, body, payload_json, status, requires_action
+             ) VALUES (?1, 'injury_report', 'Servicios Médicos', NULL, ?2, ?3, ?4, ?5, ?6, 'unread', ?7)",
+            rusqlite::params![
+                in_game_date,
+                p.playerid,
+                pname,
+                subject,
+                body,
+                payload_json,
+                req_action,
+            ],
+        );
+    }
+
+    // 2) Simular nuevas lesiones si toca por día/partido o petición manual
+    if roll_new && !squad.is_empty() {
+        let fatigue_mult: f64 = queries::get_career_rules(conn)
+            .map(|rules| rules.fatigue_multiplier)
+            .unwrap_or(1.0);
+
+        // Exposición real: días y partidos desde la última evaluación.
+        let last_eval = meta_get(conn, "last_injury_eval_date");
+        let days_elapsed = last_eval
+            .as_deref()
+            .and_then(|prev| crate::engine::inbox::days_between_dd_mm_yyyy(prev, &in_game_date))
+            .unwrap_or(1)
+            .clamp(1, 120);
+        let matches_elapsed: Option<i64> = last_eval.as_deref().map(|prev| {
+            let prev_int = crate::engine::news::date_int_from_es(prev);
+            let today_int = crate::engine::news::date_int_from_es(&in_game_date);
+            conn.query_row(
+                "SELECT COUNT(*) FROM played_matches WHERE match_date_int > ?1 AND match_date_int <= ?2",
+                rusqlite::params![prev_int, today_int],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+        });
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            &in_game_date,
+            0x1A5EED ^ if guarantee_one {
+                meta_get(conn, "manual_injury_tick")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .wrapping_mul(0x9E37_79B9)
+            } else {
+                0
+            },
+        );
+        if guarantee_one {
+            let tick = meta_get(conn, "manual_injury_tick")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                + 1;
+            meta_set(conn, "manual_injury_tick", &tick.to_string());
+        }
+
+        let generated = crate::engine::injuries::simulate_realistic_injuries(
+            &squad,
+            &active_pids,
+            &all_history,
+            &in_game_date,
+            fatigue_mult,
+            seed,
+            guarantee_one,
+            days_elapsed,
+            matches_elapsed,
+        );
+        meta_set(conn, "last_injury_eval_date", &in_game_date);
+
+        for g in generated {
+            conn.execute(
+                "INSERT INTO player_injuries (
+                    ea_player_id, player_name, injury_name, severity, cause,
+                    start_date, expected_return_date, duration_days, status, resolved_date,
+                    injury_zone, fitness_impact, fitness_restored, is_infiltrated, infiltrated_on_date
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', '', ?9, ?10, 0, 0, '')",
+                rusqlite::params![
+                    g.ea_player_id,
+                    g.player_name,
+                    g.injury_name,
+                    g.severity,
+                    g.cause,
+                    g.start_date,
+                    g.expected_return_date,
+                    g.duration_days,
+                    g.injury_zone,
+                    g.fitness_impact,
+                ],
+            )?;
+            let inserted_injury_id = conn.last_insert_rowid();
+            newly_injured_ids.push(g.ea_player_id);
+
+            let sev_label = match g.severity.as_str() {
+                "knock" => "Tocado",
+                "mild" => "Leve",
+                "moderate" => "Moderada",
+                _ => "Grave",
+            };
+            let allows_infiltration = g.severity != "severe";
+            let subject = format!(
+                "Parte médico ({sev_label}): {} ({} días)",
+                g.player_name, g.duration_days
+            );
+            let body = if g.severity == "knock" {
+                format!(
+                    "{} arrastra '{}'. Causa: {}. Queda tocado (~{}% de forma física) durante {} días (alta prevista el {}). Si tienes un partido importante puedes infiltrarlo para que juegue al 100%, aunque su recuperación se alargará tras el encuentro.",
+                    g.player_name, g.injury_name, g.cause, g.fitness_impact, g.duration_days, g.expected_return_date
+                )
+            } else if allows_infiltration {
+                format!(
+                    "{} sufre '{}'. Causa probable: {}. Tiempo estimado de baja: {} días (regreso previsto el {}). En caso de necesidad urgente puedes aplicar infiltración para el próximo partido, asumiendo más días de recuperación posterior.",
+                    g.player_name, g.injury_name, g.cause, g.duration_days, g.expected_return_date
+                )
+            } else {
+                format!(
+                    "{} sufre '{}'. Causa probable: {}. Tiempo estimado de baja: {} días (regreso previsto el {}). Requiere reposo médico completo.",
+                    g.player_name, g.injury_name, g.cause, g.duration_days, g.expected_return_date
+                )
+            };
+            conn.execute(
+                "INSERT INTO inbox_messages (
+                    in_game_date, category, sender_name, sender_team_id,
+                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                 ) VALUES (?1, 'injury_report', 'Servicios Médicos', NULL, ?2, ?3, ?4, ?5, ?6, 'unread', ?7)",
+                rusqlite::params![
+                    in_game_date,
+                    g.ea_player_id,
+                    g.player_name,
+                    subject,
+                    body,
+                    serde_json::json!({
+                        "injury_id": inserted_injury_id,
+                        "duration_days": g.duration_days,
+                        "severity": g.severity,
+                        "expected_return_date": g.expected_return_date,
+                        "injury_zone": g.injury_zone,
+                        "fitness_impact": g.fitness_impact,
+                        "allows_infiltration": allows_infiltration,
+                    })
+                    .to_string(),
+                    if allows_infiltration { 1 } else { 0 },
+                ],
+            )?;
+        }
+    }
+
+    if !newly_injured_ids.is_empty() || !newly_recovered_ids.is_empty() {
+        let season = season_label_from_date_str(&in_game_date);
+        let active_g = active_gender_from_meta(conn);
+        generate_news_backfill_inner(conn, &season, &in_game_date, "Mi Club", active_g);
+    }
+    let injuries = query_injuries_inner(conn, Some(&in_game_date))?;
+    Ok(InjurySyncResponse {
+        injuries,
+        newly_injured_ids,
+        newly_recovered_ids,
+    })
+}
+
+#[tauri::command]
+pub fn heal_player_injury(
+    state: State<'_, AppState>,
+    injury_id: i64,
+    in_game_date: String,
+) -> Result<Vec<crate::engine::injuries::PlayerInjury>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE player_injuries SET status = 'recovered', resolved_date = ?1, fitness_restored = 0, is_infiltrated = 0 WHERE id = ?2 AND status = 'active'",
+        rusqlite::params![in_game_date, injury_id],
+    )?;
+    let season = season_label_from_date_str(&in_game_date);
+    let active_g = active_gender_from_meta(conn);
+    generate_news_backfill_inner(conn, &season, &in_game_date, "Mi Club", active_g);
+    query_injuries_inner(conn, Some(&in_game_date))
+}
+
+#[tauri::command]
+pub fn infiltrate_player_injury(
+    state: State<'_, AppState>,
+    injury_id: i64,
+    in_game_date: String,
+) -> Result<RushRecoveryResponse, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let (ea_pid, pname, severity, cause, cur_days, exp_ret, already_inf): (
+        i64,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        i64,
+    ) = conn.query_row(
+        "SELECT ea_player_id, player_name, severity, cause, duration_days, expected_return_date, COALESCE(is_infiltrated, 0)
+         FROM player_injuries WHERE id = ?1 AND status = 'active'",
+        [injury_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+    )?;
+
+    if severity == "severe" {
+        return Err(AppError::Message(
+            "Una lesión grave requiere reposo obligatorio y no admite infiltración.".to_string(),
+        ));
+    }
+    if already_inf != 0 {
+        return Err(AppError::Message(format!(
+            "{pname} ya tiene aplicada una infiltración para el próximo encuentro."
+        )));
+    }
+
+    let extra_days: i64 = match severity.as_str() {
+        "knock" => 4,
+        "mild" => 7,
+        _ => 11,
+    };
+    let new_duration = cur_days + extra_days;
+    let new_return = crate::engine::inbox::add_days_dd_mm_yyyy(&exp_ret, extra_days);
+    let new_cause = if cause.contains("infiltración") {
+        cause
+    } else {
+        format!("{cause} · infiltración para partido")
+    };
+
+    conn.execute(
+        "UPDATE player_injuries
+         SET is_infiltrated = 1,
+             infiltrated_on_date = ?1,
+             duration_days = ?2,
+             expected_return_date = ?3,
+             cause = ?4,
+             fitness_restored = 0
+         WHERE id = ?5",
+        rusqlite::params![in_game_date, new_duration, new_return, new_cause, injury_id],
+    )?;
+
+    let _ = conn.execute(
+        "UPDATE inbox_messages
+         SET status = 'accepted', requires_action = 0
+         WHERE category = 'injury_report' AND ea_player_id = ?1 AND status IN ('unread', 'read')",
+        [ea_pid],
+    );
+
+    let injuries = query_injuries_inner(conn, Some(&in_game_date))?;
+    Ok(RushRecoveryResponse {
+        outcome: "infiltrated".to_string(),
+        message: format!(
+            "{pname} jugará el próximo partido al 100% mediante infiltración. Después su recuperación se alargará +{extra_days} días (alta prevista: {new_return})."
+        ),
+        injuries,
+    })
+}
+
+#[tauri::command]
+pub fn rush_player_recovery(
+    state: State<'_, AppState>,
+    injury_id: i64,
+    in_game_date: String,
+) -> Result<RushRecoveryResponse, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(5);
+
+    let (ea_pid, pname, inj_name, cur_days, exp_ret, severity): (i64, String, String, i64, String, String) = conn.query_row(
+        "SELECT ea_player_id, player_name, injury_name, duration_days, expected_return_date, severity FROM player_injuries WHERE id = ?1 AND status = 'active'",
+        [injury_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+    if severity == "severe" {
+        return Err(AppError::Message(
+            "Una lesión grave no admite forzar la recuperación.".to_string(),
+        ));
+    }
+
+    // 35% de riesgo de recaída si se fuerza con infiltración
+    let is_relapse = (seed % 100) < 35;
+    if is_relapse {
+        let extra = 10 + (seed % 9) as i64;
+        let rem = crate::engine::inbox::days_between_dd_mm_yyyy(&in_game_date, &exp_ret)
+            .unwrap_or(cur_days)
+            .max(1);
+        let new_days = rem + extra;
+        let new_return = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, new_days);
+        conn.execute(
+            "UPDATE player_injuries
+             SET severity = 'moderate',
+                 injury_name = ?1,
+                 duration_days = ?2,
+                 expected_return_date = ?3
+             WHERE id = ?4",
+            rusqlite::params![format!("Recaída: {inj_name}"), new_days, new_return, injury_id],
+        )?;
+        let injuries = query_injuries_inner(conn, Some(&in_game_date))?;
+        return Ok(RushRecoveryResponse {
+            outcome: "relapse".to_string(),
+            message: format!(
+                "{pname} ha sufrido una recaída al forzar su regreso (+{extra} días de baja, hasta el {new_return})."
+            ),
+            injuries,
+        });
+    }
+
+    let _ = ea_pid;
+    conn.execute(
+        "UPDATE player_injuries SET status = 'rushed', resolved_date = ?1, fitness_restored = 1 WHERE id = ?2",
+        rusqlite::params![in_game_date, injury_id],
+    )?;
+    let injuries = query_injuries_inner(conn, Some(&in_game_date))?;
+    Ok(RushRecoveryResponse {
+        outcome: "rushed".to_string(),
+        message: format!(
+            "{pname} recibe infiltración médica y vuelve a estar disponible de inmediato (fitness restaurado)."
+        ),
+        injuries,
+    })
 }
 
 #[tauri::command]
@@ -985,4 +2433,7804 @@ pub fn launch_live_editor(le_install_dir: Option<String>) -> Result<String, AppE
         "Lanzando EA FC 25 con Live Editor desde '{}'.",
         le_dir.display()
     ))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlayerSeasonHistoryRow {
+    pub id: i64,
+    pub season_label: String,
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub ea_team_id: i64,
+    pub team_name: String,
+    pub ovr: i64,
+    pub apps: i64,
+    pub minutes_played: i64,
+    pub goals: i64,
+    pub assists: i64,
+    pub xg: f64,
+    pub avg_rating: f64,
+    pub yellow_cards: i64,
+    pub red_cards: i64,
+    pub clean_sheets: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClubTransferHistoryRow {
+    pub id: i64,
+    pub season_label: String,
+    pub in_game_date: String,
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub from_team_id: Option<i64>,
+    pub from_team_name: String,
+    pub to_team_id: Option<i64>,
+    pub to_team_name: String,
+    pub fee: i64,
+    pub wage: i64,
+    pub transfer_type: String,
+    pub notes: String,
+}
+
+struct RawSeasonStatInput {
+    ea_player_id: i64,
+    player_name: String,
+    ea_team_id: i64,
+    team_name: String,
+    ovr: Option<i64>,
+    apps: i64,
+    minutes_played: i64,
+    goals: i64,
+    assists: i64,
+    xg: f64,
+    avg_rating: f64,
+    yellow_cards: i64,
+    red_cards: i64,
+    clean_sheets: i64,
+    xg_estimated: bool,
+    minutes_estimated: bool,
+}
+
+fn upsert_club_scoped_season_stat(
+    tx: &rusqlite::Transaction<'_>,
+    season_label: &str,
+    in_game_date: Option<&str>,
+    raw: &RawSeasonStatInput,
+) -> Result<bool, AppError> {
+    if raw.ea_player_id <= 0 || raw.ea_team_id <= 0 {
+        return Ok(false);
+    }
+
+    // Comprobar si hay un movimiento en esta temporada hacia ea_team_id cuyas stats previas no se han congelado aún
+    let pending_mov: Option<(i64, i64, String, String)> = tx
+        .query_row(
+            "SELECT id, from_team_id, from_team_name, in_game_date
+             FROM player_movements
+             WHERE season_label = ?1
+               AND ea_player_id = ?2
+               AND to_team_id = ?3
+               AND stats_attributed = 0
+               AND from_team_id IS NOT NULL
+               AND from_team_id > 0
+               AND from_team_id NOT IN (111592, 131368)
+             ORDER BY id DESC
+             LIMIT 1",
+            rusqlite::params![season_label, raw.ea_player_id, raw.ea_team_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .ok();
+
+    if let Some((mov_id, from_tid, from_tname, mov_date)) = pending_mov {
+        let has_from_apps: i64 = tx
+            .query_row(
+                "SELECT COALESCE(apps, 0) FROM player_season_history
+                 WHERE season_label = ?1 AND ea_player_id = ?2 AND ea_team_id = ?3 LIMIT 1",
+                rusqlite::params![season_label, raw.ea_player_id, from_tid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let same_day_transfer = match in_game_date {
+            Some(d) if !d.trim().is_empty() && !mov_date.trim().is_empty() => {
+                d.trim() == mov_date.trim()
+            }
+            _ => false,
+        };
+
+        if has_from_apps == 0 && raw.apps > 0 && same_day_transfer {
+            // El fichaje ocurrió en la fecha actual: las estadísticas acumuladas de EA pertenecen al club anterior
+            let _ = tx.execute(
+                "INSERT INTO player_season_history (
+                    season_label, ea_player_id, player_name, ea_team_id, team_name,
+                    ovr, apps, minutes_played, goals, assists, xg, avg_rating,
+                    yellow_cards, red_cards, clean_sheets, xg_estimated, minutes_estimated
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    COALESCE(?6, (SELECT ovr FROM players WHERE ea_player_id = ?2 LIMIT 1), 0),
+                    ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                 )
+                 ON CONFLICT(season_label, ea_player_id, ea_team_id) DO UPDATE SET
+                    player_name = excluded.player_name,
+                    team_name = excluded.team_name,
+                    apps = MAX(player_season_history.apps, excluded.apps),
+                    minutes_played = MAX(player_season_history.minutes_played, excluded.minutes_played),
+                    goals = MAX(player_season_history.goals, excluded.goals),
+                    assists = MAX(player_season_history.assists, excluded.assists),
+                    xg = MAX(player_season_history.xg, excluded.xg),
+                    avg_rating = CASE WHEN excluded.avg_rating > 0 THEN excluded.avg_rating ELSE player_season_history.avg_rating END,
+                    yellow_cards = MAX(player_season_history.yellow_cards, excluded.yellow_cards),
+                    red_cards = MAX(player_season_history.red_cards, excluded.red_cards),
+                    clean_sheets = MAX(player_season_history.clean_sheets, excluded.clean_sheets),
+                    saved_at = datetime('now')",
+                rusqlite::params![
+                    season_label,
+                    raw.ea_player_id,
+                    raw.player_name,
+                    from_tid,
+                    from_tname,
+                    raw.ovr,
+                    raw.apps,
+                    raw.minutes_played,
+                    raw.goals,
+                    raw.assists,
+                    raw.xg,
+                    raw.avg_rating,
+                    raw.yellow_cards,
+                    raw.red_cards,
+                    raw.clean_sheets,
+                    if raw.xg_estimated { 1 } else { 0 },
+                    if raw.minutes_estimated { 1 } else { 0 },
+                ],
+            );
+            let _ = tx.execute(
+                "DELETE FROM player_season_history
+                 WHERE season_label = ?1 AND ea_player_id = ?2 AND ea_team_id = ?3",
+                rusqlite::params![season_label, raw.ea_player_id, raw.ea_team_id],
+            );
+        }
+
+        let _ = tx.execute(
+            "UPDATE player_movements SET stats_attributed = 1 WHERE id = ?1",
+            [mov_id],
+        );
+    }
+
+    let is_nt_row = is_national_team_ea_id(tx, raw.ea_team_id);
+
+    // Restar estadísticas ya registradas en otros clubes dentro de la misma temporada (sin mezclar clubes con selecciones)
+    let (prev_apps, prev_mins, prev_goals, prev_assists, prev_xg, prev_rating_weighted, prev_yc, prev_rc, prev_cs): (
+        i64,
+        i64,
+        i64,
+        i64,
+        f64,
+        f64,
+        i64,
+        i64,
+        i64,
+    ) = if is_nt_row {
+        (0, 0, 0, 0, 0.0, 0.0, 0, 0, 0)
+    } else {
+        tx.query_row(
+            "SELECT
+                COALESCE(SUM(apps), 0),
+                COALESCE(SUM(minutes_played), 0),
+                COALESCE(SUM(goals), 0),
+                COALESCE(SUM(assists), 0),
+                COALESCE(SUM(xg), 0.0),
+                COALESCE(SUM(avg_rating * apps), 0.0),
+                COALESCE(SUM(yellow_cards), 0),
+                COALESCE(SUM(red_cards), 0),
+                COALESCE(SUM(clean_sheets), 0)
+             FROM player_season_history
+             WHERE season_label = ?1
+               AND ea_player_id = ?2
+               AND ea_team_id != ?3
+               AND apps > 0
+               AND ea_team_id NOT IN (SELECT ea_team_id FROM teams WHERE is_national_team = 1)",
+            rusqlite::params![season_label, raw.ea_player_id, raw.ea_team_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .unwrap_or((0, 0, 0, 0, 0.0, 0.0, 0, 0, 0))
+    };
+
+    let net_apps = (raw.apps - prev_apps).max(0);
+    if net_apps <= 0 {
+        // Un snapshot con apps ausente/0 no prueba que no haya jugado: no borrar histórico.
+        return Ok(false);
+    }
+
+    let net_mins = {
+        let m = (raw.minutes_played - prev_mins).max(0);
+        if m > 0 { m } else { crate::engine::valuation::estimate_minutes(net_apps) }
+    };
+    let net_goals = (raw.goals - prev_goals).max(0);
+    let net_assists = (raw.assists - prev_assists).max(0);
+    let net_xg = (raw.xg - prev_xg).max(0.0);
+    let net_yc = (raw.yellow_cards - prev_yc).max(0);
+    let net_rc = (raw.red_cards - prev_rc).max(0);
+    let net_cs = (raw.clean_sheets - prev_cs).max(0);
+    let net_avg_rating = if prev_apps > 0 && raw.avg_rating > 0.0 {
+        let total_weighted = raw.avg_rating * (raw.apps as f64);
+        ((total_weighted - prev_rating_weighted) / (net_apps as f64)).max(0.0)
+    } else {
+        raw.avg_rating
+    };
+
+    tx.execute(
+        "INSERT INTO player_season_history (
+            season_label, ea_player_id, player_name, ea_team_id, team_name,
+            ovr, apps, minutes_played, goals, assists, xg, avg_rating,
+            yellow_cards, red_cards, clean_sheets, xg_estimated, minutes_estimated
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            COALESCE(?6, (SELECT ovr FROM players WHERE ea_player_id = ?2 LIMIT 1), 0),
+            ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+         )
+         ON CONFLICT(season_label, ea_player_id, ea_team_id) DO UPDATE SET
+            player_name = excluded.player_name,
+            team_name = excluded.team_name,
+            xg_estimated = CASE WHEN excluded.xg_estimated = 0 THEN 0 ELSE player_season_history.xg_estimated END,
+            minutes_estimated = CASE WHEN excluded.minutes_estimated = 0 THEN 0 ELSE player_season_history.minutes_estimated END,
+            ovr = CASE WHEN excluded.ovr > 0 THEN excluded.ovr ELSE player_season_history.ovr END,
+            apps = MAX(player_season_history.apps, excluded.apps),
+            minutes_played = CASE
+                WHEN excluded.minutes_played > 0 AND excluded.apps >= player_season_history.apps
+                    THEN excluded.minutes_played
+                ELSE MAX(player_season_history.minutes_played, excluded.minutes_played)
+            END,
+            goals = MAX(player_season_history.goals, excluded.goals),
+            assists = MAX(player_season_history.assists, excluded.assists),
+            xg = MAX(player_season_history.xg, excluded.xg),
+            avg_rating = CASE WHEN excluded.avg_rating > 0 THEN excluded.avg_rating ELSE player_season_history.avg_rating END,
+            yellow_cards = MAX(player_season_history.yellow_cards, excluded.yellow_cards),
+            red_cards = MAX(player_season_history.red_cards, excluded.red_cards),
+            clean_sheets = MAX(player_season_history.clean_sheets, excluded.clean_sheets),
+            saved_at = datetime('now')",
+        rusqlite::params![
+            season_label,
+            raw.ea_player_id,
+            raw.player_name,
+            raw.ea_team_id,
+            raw.team_name,
+            raw.ovr,
+            net_apps,
+            net_mins,
+            net_goals,
+            net_assists,
+            net_xg,
+            net_avg_rating,
+            net_yc,
+            net_rc,
+            net_cs,
+            if raw.xg_estimated { 1 } else { 0 },
+            if raw.minutes_estimated { 1 } else { 0 },
+        ],
+    )?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PriorClubSeasonStat {
+    pub ea_player_id: i64,
+    pub apps: i64,
+    pub minutes_played: i64,
+    pub goals: i64,
+    pub assists: i64,
+    pub xg: f64,
+    pub avg_rating_weighted: f64,
+    pub yellow_cards: i64,
+    pub red_cards: i64,
+    pub clean_sheets: i64,
+    pub team_names: String,
+}
+
+#[tauri::command]
+pub fn list_prior_club_season_stats(
+    state: State<'_, AppState>,
+    season_label: String,
+    current_ea_team_id: i64,
+) -> Result<Vec<PriorClubSeasonStat>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT
+            ea_player_id,
+            COALESCE(SUM(apps), 0),
+            COALESCE(SUM(minutes_played), 0),
+            COALESCE(SUM(goals), 0),
+            COALESCE(SUM(assists), 0),
+            COALESCE(SUM(xg), 0.0),
+            COALESCE(SUM(avg_rating * apps), 0.0),
+            COALESCE(SUM(yellow_cards), 0),
+            COALESCE(SUM(red_cards), 0),
+            COALESCE(SUM(clean_sheets), 0),
+            COALESCE(GROUP_CONCAT(DISTINCT team_name), '')
+         FROM player_season_history
+         WHERE season_label = ?1 AND ea_team_id != ?2 AND apps > 0
+         GROUP BY ea_player_id",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![season_label, current_ea_team_id], |r| {
+        Ok(PriorClubSeasonStat {
+            ea_player_id: r.get(0)?,
+            apps: r.get(1)?,
+            minutes_played: r.get(2)?,
+            goals: r.get(3)?,
+            assists: r.get(4)?,
+            xg: r.get(5)?,
+            avg_rating_weighted: r.get(6)?,
+            yellow_cards: r.get(7)?,
+            red_cards: r.get(8)?,
+            clean_sheets: r.get(9)?,
+            team_names: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+#[tauri::command]
+pub fn save_player_season_snapshot(
+    state: State<'_, AppState>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+    season_label: String,
+    ea_team_id: i64,
+    team_name: String,
+    in_game_date: Option<String>,
+) -> Result<usize, AppError> {
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    let tx = conn.transaction()?;
+    let mut count = 0_usize;
+    {
+        let mut stmt_mm = tx.prepare(
+            "INSERT INTO player_match_minutes (season_label, ea_player_id, match_date_int, minsplayed, rating, position_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(season_label, ea_player_id, match_date_int) DO UPDATE SET
+                minsplayed = MAX(player_match_minutes.minsplayed, excluded.minsplayed),
+                rating = COALESCE(excluded.rating, player_match_minutes.rating),
+                position_id = COALESCE(excluded.position_id, player_match_minutes.position_id)",
+        )?;
+        for p in &squad {
+            for m in &p.match_minutes {
+                if m.date_int > 0 && m.mins > 0 {
+                    let _ = stmt_mm.execute(rusqlite::params![
+                        season_label,
+                        p.playerid,
+                        m.date_int,
+                        m.mins,
+                        m.rating,
+                        m.position,
+                    ]);
+                }
+            }
+        }
+    }
+
+    for p in &squad {
+        let apps = p.apps.unwrap_or(0);
+        if apps <= 0 {
+            let _ = tx.execute(
+                "DELETE FROM player_season_history
+                 WHERE season_label = ?1 AND ea_player_id = ?2 AND ea_team_id = ?3",
+                rusqlite::params![season_label, p.playerid, ea_team_id],
+            );
+            continue;
+        }
+        let pname = p
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
+
+        let (rec_count, rec_mins): (i64, i64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(minsplayed), 0)
+                 FROM player_match_minutes
+                 WHERE season_label = ?1 AND ea_player_id = ?2",
+                rusqlite::params![season_label, p.playerid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+
+        // Constante única de minutos estimados (valuation::estimate_minutes).
+        let minutes_estimated = p.minutes_played.filter(|&m| m > 0).is_none()
+            && !(rec_count >= apps && rec_mins > 0);
+        let mins = match p.minutes_played.filter(|&m| m > 0) {
+            Some(real_m) => {
+                if rec_count >= apps && rec_mins > real_m {
+                    rec_mins
+                } else {
+                    real_m
+                }
+            }
+            None => {
+                if rec_count >= apps && rec_mins > 0 {
+                    rec_mins
+                } else if rec_count > 0 && rec_mins > 0 {
+                    let avg = (rec_mins as f64) / (rec_count as f64);
+                    rec_mins + ((avg * ((apps - rec_count) as f64)).round() as i64)
+                } else {
+                    crate::engine::valuation::estimate_minutes(apps)
+                }
+            }
+        };
+        let goals = p.goals.unwrap_or(0);
+        let assists = p.assists.unwrap_or(0);
+        // xG inventado NO se persiste como real: 0 + marca estimada.
+        let xg_estimated = p.xg.is_none();
+        let xg = p.xg.unwrap_or(0.0);
+        let raw = RawSeasonStatInput {
+            ea_player_id: p.playerid,
+            player_name: pname,
+            ea_team_id,
+            team_name: team_name.clone(),
+            ovr: p.ovr,
+            apps,
+            minutes_played: mins,
+            goals,
+            assists,
+            xg,
+            avg_rating: p.avg_rating.unwrap_or(0.0),
+            yellow_cards: p.yellow_cards.unwrap_or(0),
+            red_cards: p.red_cards.unwrap_or(0),
+            clean_sheets: p.clean_sheets.unwrap_or(0),
+            xg_estimated,
+            minutes_estimated,
+        };
+        if upsert_club_scoped_season_stat(&tx, &season_label, in_game_date.as_deref(), &raw)? {
+            count += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn get_player_season_history(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+) -> Result<Vec<PlayerSeasonHistoryRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, season_label, ea_player_id, player_name, ea_team_id, team_name,
+                ovr, apps, minutes_played, goals, assists, xg, avg_rating,
+                yellow_cards, red_cards, clean_sheets
+         FROM player_season_history
+         WHERE ea_player_id = ?1
+         ORDER BY season_label DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([ea_player_id], |r| {
+        Ok(PlayerSeasonHistoryRow {
+            id: r.get(0)?,
+            season_label: r.get(1)?,
+            ea_player_id: r.get(2)?,
+            player_name: r.get(3)?,
+            ea_team_id: r.get(4)?,
+            team_name: r.get(5)?,
+            ovr: r.get(6)?,
+            apps: r.get(7)?,
+            minutes_played: r.get(8)?,
+            goals: r.get(9)?,
+            assists: r.get(10)?,
+            xg: r.get(11)?,
+            avg_rating: r.get(12)?,
+            yellow_cards: r.get(13)?,
+            red_cards: r.get(14)?,
+            clean_sheets: r.get(15)?,
+        })
+    })?;
+    let mut list: Vec<PlayerSeasonHistoryRow> =
+        rows.collect::<Result<Vec<_>, _>>()?;
+
+    // Completar con clubes previos registrados en player_movements o club_transfer_history
+    let mut mov_stmt = conn.prepare(
+        "SELECT season_label, player_name, from_team_id, from_team_name
+         FROM player_movements
+         WHERE ea_player_id = ?1 AND from_team_id IS NOT NULL AND from_team_id > 0 AND from_team_name != ''
+         UNION
+         SELECT season_label, player_name, from_team_id, from_team_name
+         FROM club_transfer_history
+         WHERE ea_player_id = ?1 AND from_team_id IS NOT NULL AND from_team_id > 0 AND from_team_name != ''",
+    )?;
+    if let Ok(mov_rows) = mov_stmt.query_map([ea_player_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) {
+        let ovr: i64 = conn
+            .query_row(
+                "SELECT ovr FROM players WHERE ea_player_id = ?1 LIMIT 1",
+                [ea_player_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut neg_id = -100_i64;
+        for (sl, pname, ftid, fname) in mov_rows.flatten() {
+            if fname.eq_ignore_ascii_case("Agente libre") {
+                continue;
+            }
+            let already_has_club = list.iter().any(|x| x.ea_team_id == ftid);
+            if !already_has_club {
+                let prev_sl = previous_season_label(&sl);
+                list.push(PlayerSeasonHistoryRow {
+                    id: neg_id,
+                    season_label: prev_sl,
+                    ea_player_id,
+                    player_name: pname,
+                    ea_team_id: ftid,
+                    team_name: fname,
+                    ovr,
+                    apps: 0,
+                    minutes_played: 0,
+                    goals: 0,
+                    assists: 0,
+                    xg: 0.0,
+                    avg_rating: 0.0,
+                    yellow_cards: 0,
+                    red_cards: 0,
+                    clean_sheets: 0,
+                });
+                neg_id -= 1;
+            }
+        }
+    }
+
+    list.sort_by(|a, b| b.season_label.cmp(&a.season_label).then_with(|| b.id.cmp(&a.id)));
+    Ok(list)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlayerMovementRow {
+    pub id: i64,
+    pub season_label: String,
+    pub in_game_date: String,
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub from_team_id: Option<i64>,
+    pub from_team_name: String,
+    pub to_team_id: Option<i64>,
+    pub to_team_name: String,
+    pub fee: i64,
+    pub wage: i64,
+    pub contract_years: i64,
+    pub loan_months: i64,
+    pub buy_option_type: String,
+    pub buy_option_fee: i64,
+    pub sell_on_pct: i64,
+    pub movement_type: String,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MovementDetails {
+    wage: i64,
+    contract_years: i64,
+    loan_months: i64,
+    buy_option_type: String,
+    buy_option_fee: i64,
+    sell_on_pct: i64,
+    notes: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_player_movement_inner(
+    conn: &rusqlite::Connection,
+    season_label: &str,
+    in_game_date: &str,
+    ea_player_id: i64,
+    player_name: &str,
+    from_team_id: Option<i64>,
+    from_team_name: &str,
+    to_team_id: Option<i64>,
+    to_team_name: &str,
+    fee: i64,
+    movement_type: &str,
+    details: MovementDetails,
+) {
+    if from_team_id == to_team_id && from_team_id.is_some() {
+        return;
+    }
+    let opt_type = if details.buy_option_type.is_empty() {
+        "none".to_string()
+    } else {
+        details.buy_option_type
+    };
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM player_movements
+             WHERE season_label = ?1
+               AND ea_player_id = ?2
+               AND COALESCE(from_team_id, -1) = COALESCE(?3, -1)
+               AND COALESCE(to_team_id, -1) = COALESCE(?4, -1)
+             LIMIT 1",
+            rusqlite::params![season_label, ea_player_id, from_team_id, to_team_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(id) = existing_id {
+        if fee > 0
+            || details.wage > 0
+            || details.loan_months > 0
+            || details.buy_option_fee > 0
+            || details.sell_on_pct > 0
+            || !details.notes.is_empty()
+        {
+            let _ = conn.execute(
+                "UPDATE player_movements
+                 SET in_game_date = CASE WHEN ?1 != '' THEN ?1 ELSE in_game_date END,
+                     fee = CASE WHEN ?2 > 0 THEN ?2 ELSE fee END,
+                     wage = CASE WHEN ?3 > 0 THEN ?3 ELSE wage END,
+                     contract_years = CASE WHEN ?4 > 0 THEN ?4 ELSE contract_years END,
+                     loan_months = CASE WHEN ?5 > 0 THEN ?5 ELSE loan_months END,
+                     buy_option_type = CASE WHEN ?6 != 'none' THEN ?6 ELSE buy_option_type END,
+                     buy_option_fee = CASE WHEN ?7 > 0 THEN ?7 ELSE buy_option_fee END,
+                     sell_on_pct = CASE WHEN ?8 > 0 THEN ?8 ELSE sell_on_pct END,
+                     movement_type = CASE WHEN movement_type IN ('sync_detected', 'transfer') THEN ?9 ELSE movement_type END,
+                     notes = CASE WHEN ?10 != '' THEN ?10 ELSE notes END
+                 WHERE id = ?11",
+                rusqlite::params![
+                    in_game_date,
+                    fee,
+                    details.wage,
+                    details.contract_years,
+                    details.loan_months,
+                    opt_type,
+                    details.buy_option_fee,
+                    details.sell_on_pct,
+                    movement_type,
+                    details.notes,
+                    id,
+                ],
+            );
+        }
+    } else {
+        let _ = conn.execute(
+            "INSERT INTO player_movements (
+                season_label, in_game_date, ea_player_id, player_name,
+                from_team_id, from_team_name, to_team_id, to_team_name,
+                fee, wage, contract_years, loan_months, buy_option_type, buy_option_fee, sell_on_pct,
+                movement_type, notes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            rusqlite::params![
+                season_label,
+                in_game_date,
+                ea_player_id,
+                player_name,
+                from_team_id,
+                from_team_name,
+                to_team_id,
+                to_team_name,
+                fee,
+                details.wage,
+                details.contract_years,
+                details.loan_months,
+                opt_type,
+                details.buy_option_fee,
+                details.sell_on_pct,
+                movement_type,
+                details.notes,
+            ],
+        );
+    }
+    ensure_previous_club_in_history(
+        conn,
+        season_label,
+        ea_player_id,
+        player_name,
+        from_team_id,
+        from_team_name,
+    );
+}
+
+#[tauri::command]
+pub fn list_player_movements(
+    state: State<'_, AppState>,
+    ea_player_id: Option<i64>,
+) -> Result<Vec<PlayerMovementRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let sql = if ea_player_id.is_some() {
+        "SELECT id, season_label, in_game_date, ea_player_id, player_name,
+                from_team_id, from_team_name, to_team_id, to_team_name,
+                fee, wage, contract_years, loan_months, buy_option_type, buy_option_fee, sell_on_pct,
+                movement_type, notes
+         FROM player_movements
+         WHERE ea_player_id = ?1
+         ORDER BY season_label DESC, id DESC"
+    } else {
+        "SELECT id, season_label, in_game_date, ea_player_id, player_name,
+                from_team_id, from_team_name, to_team_id, to_team_name,
+                fee, wage, contract_years, loan_months, buy_option_type, buy_option_fee, sell_on_pct,
+                movement_type, notes
+         FROM player_movements
+         ORDER BY season_label DESC, id DESC
+         LIMIT 250"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PlayerMovementRow> {
+        Ok(PlayerMovementRow {
+            id: r.get(0)?,
+            season_label: r.get(1)?,
+            in_game_date: r.get(2)?,
+            ea_player_id: r.get(3)?,
+            player_name: r.get(4)?,
+            from_team_id: r.get(5)?,
+            from_team_name: r.get(6)?,
+            to_team_id: r.get(7)?,
+            to_team_name: r.get(8)?,
+            fee: r.get(9)?,
+            wage: r.get(10)?,
+            contract_years: r.get(11)?,
+            loan_months: r.get(12)?,
+            buy_option_type: r.get(13)?,
+            buy_option_fee: r.get(14)?,
+            sell_on_pct: r.get(15)?,
+            movement_type: r.get(16)?,
+            notes: r.get(17)?,
+        })
+    };
+    if let Some(pid) = ea_player_id {
+        let rows = stmt.query_map([pid], map_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    } else {
+        let rows = stmt.query_map([], map_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+}
+
+fn previous_season_label(season_label: &str) -> String {
+    if let Some((y_str, _)) = season_label.split_once('/') {
+        if let Ok(y) = y_str.trim().parse::<i64>() {
+            let py = y - 1;
+            return format!("{py}/{:02}", (py + 1).rem_euclid(100));
+        }
+    }
+    season_label.to_string()
+}
+
+fn sync_player_team_in_db(
+    conn: &rusqlite::Connection,
+    ea_player_id: i64,
+    to_ea_team_id: Option<i64>,
+    wage: i64,
+) {
+    match to_ea_team_id.filter(|&id| id > 0) {
+        Some(tid) => {
+            if let Ok(Some(team_db_id)) = conn.query_row(
+                "SELECT id FROM teams WHERE ea_team_id = ?1 LIMIT 1",
+                [tid],
+                |r| r.get::<_, Option<i64>>(0),
+            ) {
+                let _ = conn.execute(
+                    "UPDATE players SET team_id = ?1 WHERE ea_player_id = ?2",
+                    rusqlite::params![team_db_id, ea_player_id],
+                );
+            }
+            if wage > 0 {
+                let _ = conn.execute(
+                    "UPDATE players SET wage = ?1 WHERE ea_player_id = ?2",
+                    rusqlite::params![wage, ea_player_id],
+                );
+            }
+        }
+        None => {
+            let _ = conn.execute(
+                "UPDATE players SET team_id = NULL, wage = 0 WHERE ea_player_id = ?1",
+                [ea_player_id],
+            );
+        }
+    }
+}
+
+fn ensure_previous_club_in_history(
+    conn: &rusqlite::Connection,
+    season_label: &str,
+    ea_player_id: i64,
+    player_name: &str,
+    from_team_id: Option<i64>,
+    from_team_name: &str,
+) {
+    let Some(tid) = from_team_id.filter(|&id| id > 0) else {
+        return;
+    };
+    let clean_name = from_team_name.trim();
+    if clean_name.is_empty() || clean_name.eq_ignore_ascii_case("Agente libre") {
+        return;
+    }
+    let prev_season = previous_season_label(season_label);
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO player_season_history (
+            season_label, ea_player_id, player_name, ea_team_id, team_name,
+            ovr, apps, minutes_played, goals, assists, xg, avg_rating,
+            yellow_cards, red_cards, clean_sheets
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            COALESCE((SELECT ovr FROM players WHERE ea_player_id = ?2 LIMIT 1), 0),
+            0, 0, 0, 0, 0.0, 0.0, 0, 0, 0
+         )",
+        rusqlite::params![prev_season, ea_player_id, player_name, tid, clean_name],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_transfer_history_entry_inner(
+    conn: &rusqlite::Connection,
+    season_label: &str,
+    in_game_date: &str,
+    ea_player_id: i64,
+    player_name: &str,
+    from_team_id: Option<i64>,
+    from_team_name: &str,
+    to_team_id: Option<i64>,
+    to_team_name: &str,
+    fee: i64,
+    wage: i64,
+    transfer_type: &str,
+    notes: &str,
+    details: MovementDetails,
+) -> Result<bool, AppError> {
+    // Dedupe: reintento del mismo movimiento (misma temporada/jugador/origen/
+    // destino/cifra/tipo en ±14 días) no duplica ni contamina totales.
+    let duplicate: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM club_transfer_history
+             WHERE season_label = ?1 AND ea_player_id = ?2
+               AND COALESCE(from_team_id, -1) = COALESCE(?3, -1)
+               AND COALESCE(to_team_id, -1) = COALESCE(?4, -1)
+               AND fee = ?5 AND transfer_type = ?6",
+            rusqlite::params![
+                season_label,
+                ea_player_id,
+                from_team_id,
+                to_team_id,
+                fee,
+                transfer_type
+            ],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if duplicate > 0 {
+        // Ventana corta: solo es duplicado si la fecha está cerca (o no consta).
+        let existing_dates: Vec<String> = conn
+            .prepare(
+                "SELECT in_game_date FROM club_transfer_history
+                 WHERE season_label = ?1 AND ea_player_id = ?2
+                   AND COALESCE(from_team_id, -1) = COALESCE(?3, -1)
+                   AND COALESCE(to_team_id, -1) = COALESCE(?4, -1)
+                   AND fee = ?5 AND transfer_type = ?6",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(
+                    rusqlite::params![
+                        season_label,
+                        ea_player_id,
+                        from_team_id,
+                        to_team_id,
+                        fee,
+                        transfer_type
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?;
+                Ok(rows.flatten().collect::<Vec<_>>())
+            })
+            .unwrap_or_default();
+        let near = existing_dates.iter().any(|d| {
+            d.is_empty()
+                || in_game_date.is_empty()
+                || crate::engine::inbox::days_between_dd_mm_yyyy(d, in_game_date)
+                    .map(|diff| diff.abs() <= 14)
+                    .unwrap_or(true)
+        });
+        if near {
+            return Ok(false);
+        }
+    }
+    conn.execute(
+        "INSERT INTO club_transfer_history (
+            season_label, in_game_date, ea_player_id, player_name,
+            from_team_id, from_team_name, to_team_id, to_team_name,
+            fee, wage, transfer_type, notes
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        rusqlite::params![
+            season_label,
+            in_game_date,
+            ea_player_id,
+            player_name,
+            from_team_id,
+            from_team_name,
+            to_team_id,
+            to_team_name,
+            fee,
+            wage,
+            transfer_type,
+            notes,
+        ],
+    )?;
+    let history_id = conn.last_insert_rowid();
+    record_player_movement_inner(
+        conn,
+        season_label,
+        in_game_date,
+        ea_player_id,
+        player_name,
+        from_team_id,
+        from_team_name,
+        to_team_id,
+        to_team_name,
+        fee,
+        transfer_type,
+        details,
+    );
+    sync_player_team_in_db(conn, ea_player_id, to_team_id, wage);
+    if !in_game_date.is_empty() {
+        insert_news_draft(
+            conn,
+            &crate::engine::news::transfer_news(
+                season_label,
+                in_game_date,
+                ea_player_id,
+                player_name,
+                if from_team_name.is_empty() { "su club anterior" } else { from_team_name },
+                if to_team_name.is_empty() { "Mi Club" } else { to_team_name },
+                fee,
+                transfer_type,
+                Some(history_id),
+            ),
+        );
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn add_transfer_history_entry(
+    state: State<'_, AppState>,
+    season_label: String,
+    in_game_date: String,
+    ea_player_id: i64,
+    player_name: String,
+    from_team_id: Option<i64>,
+    from_team_name: String,
+    to_team_id: Option<i64>,
+    to_team_name: String,
+    fee: i64,
+    wage: i64,
+    transfer_type: String,
+    notes: String,
+    contract_years: Option<i64>,
+    loan_months: Option<i64>,
+    buy_option_type: Option<String>,
+    buy_option_fee: Option<i64>,
+    sell_on_pct: Option<i64>,
+) -> Result<(), AppError> {
+    validate_season_label(&season_label)?;
+    if ea_player_id <= 0 || fee < 0 || wage < 0 {
+        return Err(AppError::Message("Datos de movimiento no válidos".to_string()));
+    }
+    if from_team_id.is_some() && from_team_id == to_team_id {
+        return Err(AppError::Message(
+            "El club de origen y destino no pueden ser el mismo".to_string(),
+        ));
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    add_transfer_history_entry_inner(
+        conn,
+        &season_label,
+        &in_game_date,
+        ea_player_id,
+        &player_name,
+        from_team_id,
+        &from_team_name,
+        to_team_id,
+        &to_team_name,
+        fee,
+        wage,
+        &transfer_type,
+        &notes,
+        MovementDetails {
+            wage,
+            contract_years: contract_years.unwrap_or(0),
+            loan_months: loan_months.unwrap_or(0),
+            buy_option_type: buy_option_type.unwrap_or_else(|| "none".to_string()),
+            buy_option_fee: buy_option_fee.unwrap_or(0),
+            sell_on_pct: sell_on_pct.unwrap_or(0),
+            notes: notes.clone(),
+        },
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_transfer_history(
+    state: State<'_, AppState>,
+    season_label: Option<String>,
+) -> Result<Vec<ClubTransferHistoryRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let filter = season_label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let sql = if filter.is_some() {
+        "SELECT id, season_label, in_game_date, ea_player_id, player_name,
+                from_team_id, from_team_name, to_team_id, to_team_name,
+                fee, wage, transfer_type, notes
+         FROM club_transfer_history
+         WHERE season_label = ?1
+         ORDER BY id DESC"
+    } else {
+        "SELECT id, season_label, in_game_date, ea_player_id, player_name,
+                from_team_id, from_team_name, to_team_id, to_team_name,
+                fee, wage, transfer_type, notes
+         FROM club_transfer_history
+         ORDER BY id DESC"
+    };
+
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ClubTransferHistoryRow> {
+        Ok(ClubTransferHistoryRow {
+            id: r.get(0)?,
+            season_label: r.get(1)?,
+            in_game_date: r.get(2)?,
+            ea_player_id: r.get(3)?,
+            player_name: r.get(4)?,
+            from_team_id: r.get(5)?,
+            from_team_name: r.get(6)?,
+            to_team_id: r.get(7)?,
+            to_team_name: r.get(8)?,
+            fee: r.get(9)?,
+            wage: r.get(10)?,
+            transfer_type: r.get(11)?,
+            notes: r.get(12)?,
+        })
+    };
+
+    let mut list: Vec<ClubTransferHistoryRow> = if let Some(s) = filter {
+        let rows = stmt.query_map([s], map_row)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    } else {
+        let rows = stmt.query_map([], map_row)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let parse_date_key = |s: &str| -> i64 {
+        let parts: Vec<&str> = s.trim().split('/').collect();
+        if parts.len() == 3 {
+            let d = parts[0].parse::<i64>().unwrap_or(0);
+            let m = parts[1].parse::<i64>().unwrap_or(0);
+            let y = parts[2].parse::<i64>().unwrap_or(0);
+            return y * 10_000 + m * 100 + d;
+        }
+        0
+    };
+    list.sort_by(|a, b| {
+        b.season_label
+            .cmp(&a.season_label)
+            .then_with(|| parse_date_key(&b.in_game_date).cmp(&parse_date_key(&a.in_game_date)))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(list)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingTransferRow {
+    pub id: i64,
+    pub season_label: String,
+    pub agreed_date: String,
+    pub effective_date: String,
+    pub effective_date_int: i64,
+    pub action: String,
+    pub transfer_type: String,
+    pub ea_player_id: i64,
+    pub db_player_id: Option<i64>,
+    pub player_name: String,
+    pub from_team_id: Option<i64>,
+    pub from_team_name: String,
+    pub to_team_id: Option<i64>,
+    pub to_team_name: String,
+    pub fee: i64,
+    pub signing_bonus: i64,
+    pub wage: i64,
+    pub contract_years: i64,
+    pub release_clause: i64,
+    pub loan_months: i64,
+    pub buy_option_type: String,
+    pub buy_option_fee: i64,
+    pub sell_on_pct: i64,
+    pub notes: String,
+    pub status: String,
+    pub executed_date: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SchedulePendingTransferInput {
+    pub season_label: String,
+    pub agreed_date: String,
+    pub effective_date: String,
+    pub effective_date_int: i64,
+    pub action: String,
+    pub transfer_type: String,
+    pub ea_player_id: i64,
+    pub db_player_id: Option<i64>,
+    pub player_name: String,
+    pub from_team_id: Option<i64>,
+    pub from_team_name: String,
+    pub to_team_id: Option<i64>,
+    pub to_team_name: String,
+    pub fee: i64,
+    pub signing_bonus: i64,
+    pub wage: i64,
+    pub contract_years: i64,
+    pub release_clause: i64,
+    pub loan_months: i64,
+    pub buy_option_type: String,
+    pub buy_option_fee: i64,
+    pub sell_on_pct: i64,
+    pub notes: String,
+}
+
+fn query_pending_transfers_inner(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<PendingTransferRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, season_label, agreed_date, effective_date, effective_date_int,
+                action, transfer_type, ea_player_id, db_player_id, player_name,
+                from_team_id, from_team_name, to_team_id, to_team_name,
+                fee, signing_bonus, wage, contract_years, release_clause, loan_months,
+                buy_option_type, buy_option_fee, sell_on_pct, notes, status, executed_date
+         FROM pending_transfers
+         WHERE status = 'pending'
+         ORDER BY effective_date_int ASC, id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PendingTransferRow {
+            id: r.get(0)?,
+            season_label: r.get(1)?,
+            agreed_date: r.get(2)?,
+            effective_date: r.get(3)?,
+            effective_date_int: r.get(4)?,
+            action: r.get(5)?,
+            transfer_type: r.get(6)?,
+            ea_player_id: r.get(7)?,
+            db_player_id: r.get(8)?,
+            player_name: r.get(9)?,
+            from_team_id: r.get(10)?,
+            from_team_name: r.get(11)?,
+            to_team_id: r.get(12)?,
+            to_team_name: r.get(13)?,
+            fee: r.get(14)?,
+            signing_bonus: r.get(15)?,
+            wage: r.get(16)?,
+            contract_years: r.get(17)?,
+            release_clause: r.get(18)?,
+            loan_months: r.get(19)?,
+            buy_option_type: r.get(20)?,
+            buy_option_fee: r.get(21)?,
+            sell_on_pct: r.get(22)?,
+            notes: r.get(23)?,
+            status: r.get(24)?,
+            executed_date: r.get(25)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+fn schedule_pending_transfer_inner(
+    conn: &rusqlite::Connection,
+    input: &SchedulePendingTransferInput,
+) -> Result<Vec<PendingTransferRow>, AppError> {
+    validate_season_label(&input.season_label)?;
+    if input.ea_player_id <= 0
+        || input.fee < 0
+        || input.signing_bonus < 0
+        || input.wage < 0
+        || input.buy_option_fee < 0
+        || !(0..=50).contains(&input.sell_on_pct)
+        || !matches!(
+            input.action.as_str(),
+            "transfer_player" | "loan_player" | "sell_player"
+        )
+        || input.effective_date_int < 20000101
+        || input.from_team_id.is_some() && input.from_team_id == input.to_team_id
+    {
+        return Err(AppError::Message(
+            "Datos del acuerdo pendiente no válidos".to_string(),
+        ));
+    }
+    if input
+        .from_team_id
+        .map(|tid| is_national_team_ea_id(conn, tid))
+        .unwrap_or(false)
+        || input
+            .to_team_id
+            .map(|tid| is_national_team_ea_id(conn, tid))
+            .unwrap_or(false)
+    {
+        return Err(AppError::Message(
+            "Las selecciones nacionales no participan en fichajes ni cesiones.".to_string(),
+        ));
+    }
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pending_transfers WHERE status = 'pending' AND ea_player_id = ?1",
+            [input.ea_player_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if exists > 0 {
+        return Err(AppError::Message(format!(
+            "Ya existe un acuerdo cerrado para {} pendiente de la próxima ventana de mercado.",
+            input.player_name
+        )));
+    }
+
+    conn.execute(
+        "INSERT INTO pending_transfers (
+            season_label, agreed_date, effective_date, effective_date_int,
+            action, transfer_type, ea_player_id, db_player_id, player_name,
+            from_team_id, from_team_name, to_team_id, to_team_name,
+            fee, signing_bonus, wage, contract_years, release_clause, loan_months,
+            buy_option_type, buy_option_fee, sell_on_pct, notes, status, executed_date
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 'pending', ''
+         )",
+        rusqlite::params![
+            input.season_label,
+            input.agreed_date,
+            input.effective_date,
+            input.effective_date_int,
+            input.action,
+            input.transfer_type,
+            input.ea_player_id,
+            input.db_player_id,
+            input.player_name,
+            input.from_team_id,
+            input.from_team_name,
+            input.to_team_id,
+            input.to_team_name,
+            input.fee,
+            input.signing_bonus,
+            input.wage,
+            input.contract_years,
+            input.release_clause,
+            input.loan_months,
+            input.buy_option_type,
+            input.buy_option_fee,
+            input.sell_on_pct,
+            input.notes,
+        ],
+    )?;
+
+    let op_label = match input.transfer_type.as_str() {
+        "sale" => "Venta acordada",
+        "loan_in" | "loan_out" => "Cesión acordada",
+        _ => "Fichaje acordado",
+    };
+    let subject = format!(
+        "{op_label} para {}: {}",
+        input.effective_date, input.player_name
+    );
+    let body = format!(
+        "Acuerdo cerrado entre {} y {} por {} ({}). El movimiento se ejecutará automáticamente al abrirse la ventana de mercado el {}.",
+        if input.from_team_name.is_empty() { "Club origen" } else { &input.from_team_name },
+        if input.to_team_name.is_empty() { "Club destino" } else { &input.to_team_name },
+        input.player_name,
+        if input.notes.is_empty() { "acuerdo cerrado" } else { &input.notes },
+        input.effective_date
+    );
+    let _ = conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'board_report', 'Dirección Deportiva', NULL, ?2, ?3, ?4, ?5, '{}', 'read', 0)",
+        rusqlite::params![
+            input.agreed_date,
+            input.ea_player_id,
+            input.player_name,
+            subject,
+            body,
+        ],
+    );
+
+    query_pending_transfers_inner(conn)
+}
+
+#[tauri::command]
+pub fn schedule_pending_transfer(
+    state: State<'_, AppState>,
+    input: SchedulePendingTransferInput,
+) -> Result<Vec<PendingTransferRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    schedule_pending_transfer_inner(conn, &input)
+}
+
+#[tauri::command]
+pub fn list_pending_transfers(
+    state: State<'_, AppState>,
+) -> Result<Vec<PendingTransferRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    query_pending_transfers_inner(conn)
+}
+
+#[tauri::command]
+pub fn cancel_pending_transfer(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Vec<PendingTransferRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE pending_transfers SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
+        [id],
+    )?;
+    query_pending_transfers_inner(conn)
+}
+
+fn process_due_pending_transfers_inner(
+    conn: &mut rusqlite::Connection,
+    current_date: &str,
+    current_date_int: i64,
+    season_label: &str,
+    current_year: i64,
+) -> Result<Vec<PendingTransferRow>, AppError> {
+    let all_pending = query_pending_transfers_inner(conn)?;
+    let due: Vec<PendingTransferRow> = all_pending
+        .into_iter()
+        .filter(|pt| pt.effective_date_int <= current_date_int)
+        .collect();
+    if due.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tx = conn.transaction()?;
+    for pt in &due {
+        tx.execute(
+            "UPDATE pending_transfers SET status = 'executed', executed_date = ?1 WHERE id = ?2 AND status = 'pending'",
+            rusqlite::params![current_date, pt.id],
+        )?;
+        let full_notes = if pt.notes.is_empty() {
+            format!("Acordado el {}", pt.agreed_date)
+        } else {
+            format!("{} (acordado el {})", pt.notes, pt.agreed_date)
+        };
+        tx.execute(
+            "INSERT INTO club_transfer_history (
+                season_label, in_game_date, ea_player_id, player_name,
+                from_team_id, from_team_name, to_team_id, to_team_name,
+                fee, wage, transfer_type, notes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                season_label,
+                current_date,
+                pt.ea_player_id,
+                pt.player_name,
+                pt.from_team_id,
+                pt.from_team_name,
+                pt.to_team_id,
+                pt.to_team_name,
+                pt.fee,
+                pt.wage,
+                pt.transfer_type,
+                full_notes,
+            ],
+        )?;
+        record_player_movement_inner(
+            &tx,
+            season_label,
+            current_date,
+            pt.ea_player_id,
+            &pt.player_name,
+            pt.from_team_id,
+            &pt.from_team_name,
+            pt.to_team_id,
+            &pt.to_team_name,
+            pt.fee,
+            &pt.transfer_type,
+            MovementDetails {
+                wage: pt.wage,
+                contract_years: pt.contract_years,
+                loan_months: pt.loan_months,
+                buy_option_type: pt.buy_option_type.clone(),
+                buy_option_fee: pt.buy_option_fee,
+                sell_on_pct: pt.sell_on_pct,
+                notes: full_notes.clone(),
+            },
+        );
+        sync_player_team_in_db(&tx, pt.ea_player_id, pt.to_team_id, pt.wage);
+        if pt.transfer_type == "signing" && pt.contract_years > 0 {
+            let _ = tx.execute(
+                "UPDATE players SET contract_until = ?1 WHERE ea_player_id = ?2",
+                rusqlite::params![current_year + pt.contract_years, pt.ea_player_id],
+            );
+        }
+
+        let subject = format!("Oficial en apertura de mercado: {}", pt.player_name);
+        let body = format!(
+            "Se ha hecho efectivo el acuerdo cerrado el {}: {} pasa de {} a {} ({}).",
+            pt.agreed_date, pt.player_name, pt.from_team_name, pt.to_team_name, full_notes
+        );
+        let _ = tx.execute(
+            "INSERT INTO inbox_messages (
+                in_game_date, category, sender_name, sender_team_id,
+                ea_player_id, player_name, subject, body, payload_json, status, requires_action
+             ) VALUES (?1, 'board_report', 'Dirección Deportiva', NULL, ?2, ?3, ?4, ?5, '{}', 'unread', 0)",
+            rusqlite::params![current_date, pt.ea_player_id, pt.player_name, subject, body],
+        );
+    }
+    tx.commit()?;
+    Ok(due)
+}
+
+#[tauri::command]
+pub fn process_due_pending_transfers(
+    state: State<'_, AppState>,
+    current_date: String,
+    current_date_int: i64,
+    season_label: String,
+    current_year: i64,
+) -> Result<Vec<PendingTransferRow>, AppError> {
+    validate_season_label(&season_label)?;
+    // Primero se encolan las órdenes al bridge; solo si eso funciona se marcan
+    // como ejecutados en BD. Antes se marcaban y el error de envío se tragaba,
+    // perdiendo el fichaje acordado.
+    let due_preview: Vec<PendingTransferRow> = {
+        let guard = lock_db(&state)?;
+        let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+        query_pending_transfers_inner(conn)?
+            .into_iter()
+            .filter(|pt| pt.effective_date_int <= current_date_int)
+            .collect()
+    };
+    let bridge_dir = default_bridge_dir();
+    for pt in &due_preview {
+        let payload = match pt.action.as_str() {
+            "transfer_player" => serde_json::json!({
+                "ea_player_id": pt.ea_player_id,
+                "to_team_id": pt.to_team_id.unwrap_or(0),
+                "from_team_id": pt.from_team_id.unwrap_or(0),
+                "fee": pt.fee,
+                "signing_bonus": pt.signing_bonus,
+                "wage": pt.wage,
+                "contract_years": pt.contract_years,
+                "release_clause": pt.release_clause,
+            }),
+            "sell_player" => serde_json::json!({
+                "ea_player_id": pt.ea_player_id,
+                "to_team_id": pt.to_team_id.unwrap_or(0),
+                "from_team_id": pt.from_team_id.unwrap_or(0),
+                "fee": pt.fee,
+                "wage": pt.wage,
+                "contract_years": pt.contract_years.max(1),
+            }),
+            _ => serde_json::json!({
+                "ea_player_id": pt.ea_player_id,
+                "to_team_id": pt.to_team_id.unwrap_or(0),
+                "from_team_id": pt.from_team_id.unwrap_or(0),
+                "loan_months": pt.loan_months.max(6),
+            }),
+        };
+        bridge::write_command(&bridge_dir, &pt.action, payload)?;
+    }
+
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+    process_due_pending_transfers_inner(
+        conn,
+        &current_date,
+        current_date_int,
+        &season_label,
+        current_year,
+    )
+}
+
+#[tauri::command]
+pub fn sync_live_transfer_history(
+    state: State<'_, AppState>,
+    items: Vec<bridge::LiveTransferHistoryItem>,
+    season_label: String,
+    user_team_id: Option<i64>,
+) -> Result<Vec<ClubTransferHistoryRow>, AppError> {
+    validate_season_label(&season_label)?;
+    {
+        let mut guard = lock_db(&state)?;
+        let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+        let tx = conn.transaction()?;
+        let conn = &tx;
+
+        for item in &items {
+            let is_loan = item.transfer_type == "loan";
+            let resolved_type = match (user_team_id, item.to_team_id, item.from_team_id, is_loan) {
+                (Some(uid), Some(to_id), _, false) if to_id == uid => "signing",
+                (Some(uid), _, Some(from_id), false) if from_id == uid => "sale",
+                (Some(uid), Some(to_id), _, true) if to_id == uid => "loan_in",
+                (Some(uid), _, Some(from_id), true) if from_id == uid => "loan_out",
+                (_, _, _, true) => "ai_loan",
+                _ => "ai_transfer",
+            };
+
+            // Eliminar posibles filas fantasma 'sync_detected' inversas o duplicadas sin precio
+            let _ = conn.execute(
+                "DELETE FROM player_movements
+                 WHERE season_label = ?1
+                   AND ea_player_id = ?2
+                   AND movement_type = 'sync_detected'
+                   AND fee = 0
+                   AND COALESCE(from_team_id, -1) = COALESCE(?3, -1)
+                   AND COALESCE(to_team_id, -1) = COALESCE(?4, -1)",
+                rusqlite::params![
+                    season_label,
+                    item.ea_player_id,
+                    item.to_team_id,
+                    item.from_team_id,
+                ],
+            );
+
+            let existing_cth: Option<(i64, i64, String)> = conn
+                .query_row(
+                    "SELECT id, fee, in_game_date FROM club_transfer_history
+                     WHERE season_label = ?1
+                       AND ea_player_id = ?2
+                       AND COALESCE(from_team_id, -1) = COALESCE(?3, -1)
+                       AND COALESCE(to_team_id, -1) = COALESCE(?4, -1)
+                       AND (transfer_type = ?5 OR (transfer_type IN ('signing','sale','ai_transfer') AND ?5 IN ('signing','sale','ai_transfer')) OR (transfer_type IN ('loan_in','loan_out','ai_loan') AND ?5 IN ('loan_in','loan_out','ai_loan')))
+                     LIMIT 1",
+                    rusqlite::params![
+                        season_label,
+                        item.ea_player_id,
+                        item.from_team_id,
+                        item.to_team_id,
+                        resolved_type,
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+
+            if let Some((cth_id, old_fee, old_date)) = existing_cth {
+                if (old_fee == 0 && item.fee > 0) || (old_date.is_empty() && !item.in_game_date.is_empty()) {
+                    let _ = conn.execute(
+                        "UPDATE club_transfer_history
+                         SET fee = CASE WHEN fee = 0 AND ?1 > 0 THEN ?1 ELSE fee END,
+                             in_game_date = CASE WHEN in_game_date = '' AND ?2 != '' THEN ?2 ELSE in_game_date END
+                         WHERE id = ?3",
+                        rusqlite::params![item.fee, item.in_game_date, cth_id],
+                    );
+                }
+            } else {
+                let notes = if resolved_type == "ai_transfer" || resolved_type == "ai_loan" {
+                    "Mercado IA (EA FC 25)".to_string()
+                } else {
+                    "Sincronizado desde EA FC 25".to_string()
+                };
+                conn.execute(
+                    "INSERT INTO club_transfer_history (
+                        season_label, in_game_date, ea_player_id, player_name,
+                        from_team_id, from_team_name, to_team_id, to_team_name,
+                        fee, wage, transfer_type, notes
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
+                    rusqlite::params![
+                        season_label,
+                        item.in_game_date,
+                        item.ea_player_id,
+                        item.player_name,
+                        item.from_team_id,
+                        item.from_team_name,
+                        item.to_team_id,
+                        item.to_team_name,
+                        item.fee,
+                        resolved_type,
+                        notes,
+                    ],
+                )?;
+            }
+            record_player_movement_inner(
+                conn,
+                &season_label,
+                &item.in_game_date,
+                item.ea_player_id,
+                &item.player_name,
+                item.from_team_id,
+                &item.from_team_name,
+                item.to_team_id,
+                &item.to_team_name,
+                item.fee,
+                resolved_type,
+                MovementDetails::default(),
+            );
+            // No reescribir el equipo actual con un movimiento histórico si ya
+            // existe otro posterior registrado para ese jugador.
+            let item_key = {
+                let parts: Vec<i64> = item
+                    .in_game_date
+                    .split('/')
+                    .filter_map(|x| x.trim().parse::<i64>().ok())
+                    .collect();
+                if parts.len() == 3 {
+                    parts[2] * 10000 + parts[1] * 100 + parts[0]
+                } else {
+                    0
+                }
+            };
+            let has_later: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM player_movements
+                     WHERE ea_player_id = ?1 AND in_game_date != ''
+                       AND (CAST(substr(in_game_date, instr(in_game_date, '/') + 1) AS INTEGER) IS NOT NULL)
+                       AND (
+                         CAST(substr(in_game_date, -4) AS INTEGER) * 10000
+                         + CAST(substr(substr(in_game_date, instr(in_game_date, '/') + 1), 1, instr(substr(in_game_date, instr(in_game_date, '/') + 1), '/') - 1) AS INTEGER) * 100
+                         + CAST(substr(in_game_date, 1, instr(in_game_date, '/') - 1) AS INTEGER)
+                       ) > ?2",
+                    rusqlite::params![item.ea_player_id, item_key],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if item_key == 0 || has_later == 0 {
+                sync_player_team_in_db(conn, item.ea_player_id, item.to_team_id, 0);
+            }
+        }
+        tx.commit()?;
+    }
+    list_transfer_history(state, None)
+}
+
+#[tauri::command]
+pub fn save_all_players_season_snapshot(
+    state: State<'_, AppState>,
+    entries: Vec<bridge::LiveSeasonStatEntry>,
+    season_label: String,
+    in_game_date: Option<String>,
+    user_team_id: Option<i64>,
+) -> Result<usize, AppError> {
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    let tx = conn.transaction()?;
+    let mut count = 0_usize;
+    for e in &entries {
+        if e.apps <= 0 || user_team_id == Some(e.ea_team_id) {
+            continue;
+        }
+        let mins = crate::engine::valuation::estimate_minutes(e.apps);
+        let xg = 0.0; // sin dato EA: no persistir xG inventado
+        let raw = RawSeasonStatInput {
+            ea_player_id: e.ea_player_id,
+            player_name: e.player_name.clone(),
+            ea_team_id: e.ea_team_id,
+            team_name: e.team_name.clone(),
+            ovr: None,
+            apps: e.apps,
+            minutes_played: mins,
+            goals: e.goals,
+            assists: e.assists,
+            xg,
+            avg_rating: e.avg_rating,
+            yellow_cards: e.yellow_cards,
+            red_cards: e.red_cards,
+            clean_sheets: e.clean_sheets,
+            xg_estimated: true,
+            minutes_estimated: true,
+        };
+        if upsert_club_scoped_season_stat(&tx, &season_label, in_game_date.as_deref(), &raw)? {
+            count += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn update_player_jerseys_in_db(
+    state: State<'_, AppState>,
+    updates: Vec<(i64, i64)>,
+) -> Result<(), AppError> {
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE players SET jersey_number = ?1 WHERE ea_player_id = ?2",
+        )?;
+        for (ea_pid, jersey) in updates {
+            if (1..=99).contains(&jersey) {
+                stmt.execute(rusqlite::params![jersey, ea_pid])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sync_live_world_to_db(
+    state: State<'_, AppState>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+    player_links: Vec<bridge::LivePlayerLink>,
+    user_team_id: Option<i64>,
+    season_label: Option<String>,
+    in_game_date: Option<String>,
+) -> Result<usize, AppError> {
+    use std::collections::HashMap;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    let mut team_map: HashMap<i64, i64> = HashMap::new();
+    let mut db_to_ea_team: HashMap<i64, (i64, String)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT ea_team_id, id, name FROM teams WHERE ea_team_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })?;
+        for r in rows.flatten() {
+            team_map.insert(r.0, r.1);
+            db_to_ea_team.insert(r.1, (r.0, r.2));
+        }
+    }
+
+    // Mapa actual de players en SQLite para detectar cambios de club automáticamente
+    let mut current_player_team: HashMap<i64, (Option<i64>, String)> = HashMap::new();
+    if season_label.is_some() && !player_links.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT ea_player_id, team_id, full_name FROM players WHERE ea_player_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            current_player_team.insert(r.0, (r.1, r.2));
+        }
+    }
+
+    let mut cth_by_player: HashMap<(i64, i64, i64), (i64, i64, String, String)> = HashMap::new();
+    let mut cth_reverse_set: std::collections::HashSet<(i64, i64, i64)> = std::collections::HashSet::new();
+    if let Some(sl) = season_label.as_deref() {
+        let mut stmt = conn.prepare(
+            "SELECT ea_player_id, COALESCE(from_team_id, 0), COALESCE(to_team_id, 0), fee, wage, transfer_type, notes
+             FROM club_transfer_history
+             WHERE season_label = ?1",
+        )?;
+        let rows = stmt.query_map([sl], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        for (pid, ft, tt, fee, wage, ttype, notes) in rows.flatten() {
+            cth_by_player.insert((pid, ft, tt), (fee, wage, ttype, notes));
+            cth_reverse_set.insert((pid, tt, ft));
+        }
+    }
+
+    let tx = conn.transaction()?;
+    let mut updated = 0_usize;
+
+    if !player_links.is_empty() {
+        let mut stmt_club = tx.prepare(
+            "UPDATE players
+             SET team_id = ?1,
+                 jersey_number = CASE WHEN ?2 > 0 THEN ?2 ELSE jersey_number END
+             WHERE ea_player_id = ?3",
+        )?;
+        let mut stmt_free = tx.prepare(
+            "UPDATE players SET team_id = NULL WHERE ea_player_id = ?1",
+        )?;
+        for link in &player_links {
+            if link.ea_team_id > 0 && is_national_team_ea_id(&tx, link.ea_team_id) {
+                continue;
+            }
+            let new_db_tid = if link.ea_team_id == 0 {
+                None
+            } else {
+                team_map.get(&link.ea_team_id).copied()
+            };
+
+            let mut skip_revert = false;
+            if let (Some(sl), Some((old_db_tid, pname))) =
+                (season_label.as_deref(), current_player_team.get(&link.ea_player_id))
+            {
+                if *old_db_tid != new_db_tid && (new_db_tid.is_some() || link.ea_team_id == 0) {
+                    let (from_ea, from_name) = old_db_tid
+                        .and_then(|id| db_to_ea_team.get(&id).cloned())
+                        .map(|(ea, n)| (Some(ea), n))
+                        .unwrap_or((None, "Agente libre".to_string()));
+                    let (to_ea, to_name) = new_db_tid
+                        .and_then(|id| db_to_ea_team.get(&id).cloned())
+                        .map(|(ea, n)| (Some(ea), n))
+                        .unwrap_or((None, "Agente libre".to_string()));
+                    let f_key = from_ea.unwrap_or(0);
+                    let t_key = to_ea.unwrap_or(0);
+
+                    if cth_reverse_set.contains(&(link.ea_player_id, f_key, t_key)) {
+                        // teamplayerlinks va por detrás de transfer_history: no revertir ni registrar movimiento fantasma
+                        skip_revert = true;
+                    } else if let Some((fee, wage, ttype, notes)) = cth_by_player.get(&(link.ea_player_id, f_key, t_key)) {
+                        record_player_movement_inner(
+                            &tx,
+                            sl,
+                            in_game_date.as_deref().unwrap_or(""),
+                            link.ea_player_id,
+                            pname,
+                            from_ea,
+                            &from_name,
+                            to_ea,
+                            &to_name,
+                            *fee,
+                            ttype,
+                            MovementDetails {
+                                wage: *wage,
+                                notes: notes.clone(),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        record_player_movement_inner(
+                            &tx,
+                            sl,
+                            in_game_date.as_deref().unwrap_or(""),
+                            link.ea_player_id,
+                            pname,
+                            from_ea,
+                            &from_name,
+                            to_ea,
+                            &to_name,
+                            0,
+                            if to_ea.is_none() { "release" } else { "sync_detected" },
+                            MovementDetails::default(),
+                        );
+                    }
+                }
+            }
+
+            if !skip_revert {
+                if link.ea_team_id == 0 {
+                    updated += stmt_free.execute(rusqlite::params![link.ea_player_id])?;
+                } else if let Some(db_tid) = new_db_tid {
+                    updated += stmt_club.execute(rusqlite::params![
+                        db_tid,
+                        link.jersey,
+                        link.ea_player_id
+                    ])?;
+                }
+            }
+        }
+    }
+
+    if !squad.is_empty() {
+        let user_db_tid = user_team_id.and_then(|uid| team_map.get(&uid).copied());
+        let mut stmt_sq = tx.prepare(
+            "UPDATE players
+             SET team_id = COALESCE(?1, team_id),
+                 ovr = COALESCE(?2, ovr),
+                 pot = COALESCE(?3, pot),
+                 jersey_number = CASE WHEN ?4 > 0 THEN ?4 ELSE jersey_number END,
+                 wage = CASE WHEN ?5 > 0 THEN ?5 ELSE wage END,
+                 contract_until = CASE WHEN ?6 > 0 THEN ?6 ELSE contract_until END
+             WHERE ea_player_id = ?7",
+        )?;
+        for p in &squad {
+            updated += stmt_sq.execute(rusqlite::params![
+                user_db_tid,
+                p.ovr.map(|v| v.clamp(1, 99)),
+                p.pot.map(|v| v.clamp(1, 99)),
+                p.jersey.unwrap_or(0),
+                p.wage.unwrap_or(0),
+                p.contract_until.unwrap_or(0),
+                p.playerid,
+            ])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(updated)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayedMatchPlayerRow {
+    pub id: i64,
+    pub match_id: i64,
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub position_id: Option<i64>,
+    pub minutes_played: i64,
+    pub goals: i64,
+    pub assists: i64,
+    pub yellow_cards: i64,
+    pub red_cards: i64,
+    pub clean_sheets: i64,
+    pub saves: i64,
+    pub rating: Option<f64>,
+    pub is_motm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayedMatchRow {
+    pub id: i64,
+    pub season_label: String,
+    pub match_date_int: i64,
+    pub match_date: String,
+    pub comp_id: i64,
+    pub comp_name: String,
+    pub user_team_name: String,
+    pub home_team_name: String,
+    pub away_team_name: String,
+    pub user_goals: Option<i64>,
+    pub opp_goals: Option<i64>,
+    pub is_home: Option<bool>,
+    pub source: String,
+    pub home_possession: Option<f64>,
+    pub away_possession: Option<f64>,
+    pub home_shots: Option<i64>,
+    pub away_shots: Option<i64>,
+    pub home_shots_on_target: Option<i64>,
+    pub away_shots_on_target: Option<i64>,
+    pub events: Vec<MatchEventRow>,
+    pub players: Vec<PlayedMatchPlayerRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchEventRow {
+    pub minute: Option<i64>,
+    pub event_type: String,
+    pub ea_player_id: Option<i64>,
+    pub player_name: String,
+    pub team_name: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerMatchMinuteRecord {
+    pub match_date_int: i64,
+    pub match_date: String,
+    pub minsplayed: i64,
+    pub rating: Option<f64>,
+    pub position_id: Option<i64>,
+    pub comp_id: Option<i64>,
+    pub comp_name: Option<String>,
+    pub score_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchResultStatPayload {
+    pub playerid: i64,
+    #[serde(default)]
+    pub teamid: Option<i64>,
+    #[serde(default)]
+    pub compobjid: Option<i64>,
+    #[serde(default)]
+    pub tournamentid: Option<i64>,
+    #[serde(default)]
+    pub competitionid: Option<i64>,
+    #[serde(default)]
+    pub compid: Option<i64>,
+    #[serde(default)]
+    pub leagueid: Option<i64>,
+    #[serde(default)]
+    pub app: Option<i64>,
+    #[serde(default)]
+    pub goals: Option<i64>,
+    #[serde(default)]
+    pub assists: Option<i64>,
+    #[serde(default)]
+    pub yellow: Option<i64>,
+    #[serde(default)]
+    pub red: Option<i64>,
+    #[serde(default)]
+    pub clean_sheets: Option<i64>,
+    #[serde(default)]
+    pub cleansheets: Option<i64>,
+    #[serde(default)]
+    pub saves: Option<i64>,
+    #[serde(default)]
+    pub motm: Option<i64>,
+    #[serde(default)]
+    pub avg: Option<f64>,
+    #[serde(default)]
+    pub goals_conceded: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchResultMinEntry {
+    pub playerid: i64,
+    #[serde(default)]
+    pub date_int: Option<i64>,
+    pub minsplayed: i64,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub position: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchResultPayload {
+    #[serde(default)]
+    pub user_team_id: Option<i64>,
+    #[serde(default)]
+    pub user_team_name: Option<String>,
+    #[serde(default)]
+    pub career_date: Option<bridge::CareerDate>,
+    #[serde(default)]
+    pub comp_names: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub player_names: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub match_minutes: Vec<MatchResultMinEntry>,
+    #[serde(default)]
+    pub player_stats: Vec<MatchResultStatPayload>,
+    /// Detalle colectivo si el bridge consigue capturarlo (posesión/tiros).
+    /// Hoy EA/LE no lo expone de forma conocida: llega a None y el acta lo
+    /// muestra como "sin datos", sin inventar cifras.
+    #[serde(default)]
+    pub match_detail: Option<MatchDetailPayload>,
+    #[serde(default)]
+    pub events: Vec<MatchEventPayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchDetailPayload {
+    #[serde(default)]
+    pub home_possession: Option<f64>,
+    #[serde(default)]
+    pub home_shots: Option<i64>,
+    #[serde(default)]
+    pub away_shots: Option<i64>,
+    #[serde(default)]
+    pub home_shots_on_target: Option<i64>,
+    #[serde(default)]
+    pub away_shots_on_target: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchEventPayload {
+    #[serde(default)]
+    pub minute: Option<i64>,
+    pub event_type: String,
+    #[serde(default)]
+    pub ea_player_id: Option<i64>,
+    #[serde(default)]
+    pub player_name: String,
+    #[serde(default)]
+    pub team_name: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+fn validate_season_label(season_label: &str) -> Result<(), AppError> {
+    let t = season_label.trim();
+    let valid = (|| {
+        let (y, yy) = t.split_once('/')?;
+        if y.len() != 4 || yy.len() != 2 {
+            return None;
+        }
+        let year: i64 = y.parse().ok()?;
+        let next: i64 = yy.parse().ok()?;
+        if (2000..=2100).contains(&year) && next == (year + 1) % 100 {
+            Some(())
+        } else {
+            None
+        }
+    })()
+    .is_some();
+    if !valid {
+        return Err(AppError::Message(format!(
+            "Etiqueta de temporada no válida (formato YYYY/YY): {season_label}"
+        )));
+    }
+    Ok(())
+}
+
+fn season_label_from_date_str(date: &str) -> String {
+    let parts: Vec<&str> = date.trim().split('/').collect();
+    if parts.len() == 3 {
+        if let (Ok(m), Ok(y)) = (parts[1].parse::<i64>(), parts[2].parse::<i64>()) {
+            let start = if m >= 7 { y } else { y - 1 };
+            return format!("{start}/{:02}", (start + 1) % 100);
+        }
+    }
+    "2025/26".to_string()
+}
+
+fn meta_get(conn: &rusqlite::Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+}
+
+fn meta_set(conn: &rusqlite::Connection, key: &str, value: &str) {
+    let _ = conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![key, value],
+    );
+}
+
+/// Semilla estable por carrera (persistida en meta): los motores ya no
+/// dependen del reloj; mismo día in-game => misma tirada.
+fn career_seed(conn: &rusqlite::Connection) -> u64 {
+    if let Some(v) = meta_get(conn, "career_seed").and_then(|s| s.parse::<u64>().ok()) {
+        return v;
+    }
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0xC0FFEE);
+    meta_set(conn, "career_seed", &seed.to_string());
+    seed
+}
+
+fn insert_news_draft(conn: &rusqlite::Connection, draft: &crate::engine::news::NewsDraft) -> usize {
+    conn.execute(
+        "INSERT OR IGNORE INTO news_items (
+            dedupe_key, season_label, in_game_date, date_int, category, importance,
+            source_type, source_id, headline, body, payload_json, ea_player_id, ea_team_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        rusqlite::params![
+            draft.dedupe_key,
+            draft.season_label,
+            draft.in_game_date,
+            draft.date_int,
+            draft.category,
+            draft.importance.clamp(1, 3),
+            draft.source_type,
+            draft.source_id,
+            draft.headline,
+            draft.body,
+            draft.payload_json,
+            draft.ea_player_id,
+            draft.ea_team_id,
+        ],
+    )
+    .unwrap_or(0)
+}
+
+fn active_gender_from_meta(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'active_gender'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|v| v.trim().parse::<i64>().ok())
+    .map(|g| if g == 1 { 1 } else { 0 })
+    .unwrap_or(0)
+}
+
+fn is_women_league_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("femenin")
+        || low.contains("women")
+        || low.contains("frauen")
+        || low.contains("femminile")
+        || low.contains("liga f")
+        || low.contains("barclays wsl")
+        || low.contains("nwsl")
+        || low.contains("d1 arkema")
+        || low.contains("première ligue")
+        || low.contains("we league")
+        || low.contains("damallsvenskan")
+}
+
+fn standing_matches_gender(
+    conn: &rusqlite::Connection,
+    league_id: i64,
+    league_name: &str,
+    is_women_flag: bool,
+    target_gender: i64,
+) -> bool {
+    let db_gender: Option<i64> = conn
+        .query_row(
+            "SELECT gender FROM leagues WHERE ea_league_id = ?1 LIMIT 1",
+            [league_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let is_women = is_women_flag || db_gender == Some(1) || is_women_league_name(league_name);
+    let lg_gender = if is_women { 1 } else { 0 };
+    lg_gender == target_gender
+}
+
+/// Genera noticias desde las tablas existentes de la temporada (idempotente
+/// por dedupe_key). Se llama en backfill y tras syncs/escrituras clave.
+fn generate_news_backfill_inner(
+    conn: &rusqlite::Connection,
+    season_label: &str,
+    in_game_date: &str,
+    user_team_name: &str,
+    target_gender: i64,
+) -> usize {
+    use crate::engine::news;
+    let mut created = 0usize;
+    let today_int = news::date_int_from_es(in_game_date);
+
+    // Resultados (con goleadores si constan y racha sin perder)
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, match_date, match_date_int, comp_name, home_team_name, away_team_name,
+                user_goals, opp_goals, is_home
+         FROM played_matches
+         WHERE season_label = ?1 AND user_goals IS NOT NULL AND opp_goals IS NOT NULL
+         ORDER BY match_date_int ASC, id ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([season_label], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+            ))
+        }) {
+            let mut unbeaten = 0_i64;
+            for row in rows.flatten() {
+                let (id, date, date_int, comp, home, away, ug, og, is_home) = row;
+                let (hg, ag) = if is_home.unwrap_or(1) != 0 { (ug, og) } else { (og, ug) };
+                if ug >= og {
+                    unbeaten += 1;
+                } else {
+                    unbeaten = 0;
+                }
+                let scorers: Vec<String> = conn
+                    .prepare(
+                        "SELECT player_name, goals FROM played_match_players
+                         WHERE match_id = ?1 AND goals > 0 ORDER BY goals DESC",
+                    )
+                    .and_then(|mut st| {
+                        let rs = st.query_map([id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        })?;
+                        Ok(rs
+                            .flatten()
+                            .map(|(n, g)| if g > 1 { format!("{n} x{g}") } else { n })
+                            .collect::<Vec<_>>())
+                    })
+                    .unwrap_or_default();
+                created += insert_news_draft(
+                    conn,
+                    &news::match_news(
+                        season_label, &date, date_int, &comp, &home, &away, hg, ag,
+                        &scorers, user_team_name, unbeaten, Some(id),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Fichajes / cesiones / renovaciones registrados
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, in_game_date, ea_player_id, player_name, from_team_name, to_team_name, fee, transfer_type
+         FROM club_transfer_history WHERE season_label = ?1 ORDER BY id ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([season_label], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        }) {
+            for (id, date, pid, pname, from, to, fee, ttype) in rows.flatten() {
+                if date.is_empty() || from.is_empty() && to.is_empty() {
+                    continue;
+                }
+                created += insert_news_draft(
+                    conn,
+                    &news::transfer_news(
+                        season_label, &date, pid, &pname,
+                        if from.is_empty() { "su club anterior" } else { &from },
+                        if to.is_empty() { user_team_name } else { &to },
+                        fee, &ttype, Some(id),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Lesiones y altas (temporada actual por fecha de inicio)
+    let season_start_year: i64 = season_label
+        .split('/')
+        .next()
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+    let season_from_int = season_start_year * 10000 + 701;
+    let season_to_int = (season_start_year + 1) * 10000 + 630;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, ea_player_id, player_name, injury_name, severity, cause, start_date,
+                expected_return_date, duration_days, status, resolved_date
+         FROM player_injuries ORDER BY id ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        }) {
+            for (id, pid, pname, iname, sev, cause, start, ret, dur, status, resolved) in rows.flatten() {
+                let start_int = news::date_int_from_es(&start);
+                if start_int < season_from_int || start_int > season_to_int {
+                    continue;
+                }
+                created += insert_news_draft(
+                    conn,
+                    &news::injury_news(
+                        season_label, &start, pid, &pname, &iname, &sev, dur, &ret,
+                        cause.contains("Motor EA FC 25"), Some(id),
+                    ),
+                );
+                if status != "active" {
+                    let rec_date = if resolved.is_empty() { ret.clone() } else { resolved };
+                    if news::date_int_from_es(&rec_date) <= today_int.max(season_to_int) {
+                        created += insert_news_draft(
+                            conn,
+                            &news::recovery_news(season_label, &rec_date, pid, &pname, &iname, Some(id)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Promesas cumplidas/rotas
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, ea_player_id, player_name, status, resolved_date, deadline_date
+         FROM player_promises WHERE status IN ('kept', 'broken') AND promise_type != 'renewal'",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        }) {
+            for (id, pid, pname, status, resolved, deadline) in rows.flatten() {
+                let date = if resolved.is_empty() { deadline } else { resolved };
+                if date.is_empty() {
+                    continue;
+                }
+                created += insert_news_draft(
+                    conn,
+                    &news::promise_news(season_label, &date, pid, &pname, status == "kept", Some(id)),
+                );
+            }
+        }
+    }
+
+    // Hitos desde estadísticas de temporada sincronizadas
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT ea_player_id, player_name, MAX(apps), SUM(goals)
+         FROM player_season_history WHERE season_label = ?1
+         GROUP BY ea_player_id, player_name",
+    ) {
+        if let Ok(rows) = stmt.query_map([season_label], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for (pid, pname, apps, goals) in rows.flatten() {
+                for threshold in [30_i64, 25, 20, 15, 10] {
+                    if goals >= threshold {
+                        created += insert_news_draft(
+                            conn,
+                            &news::milestone_news(season_label, in_game_date, pid, &pname, "goals", threshold),
+                        );
+                        break;
+                    }
+                }
+                if apps >= 50 {
+                    created += insert_news_draft(
+                        conn,
+                        &news::milestone_news(season_label, in_game_date, pid, &pname, "apps", 50),
+                    );
+                }
+            }
+        }
+    }
+
+    // Premios individuales (Balón de Oro, Bota de Oro, etc.) desde player_awards_cache
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT ea_player_id, player_name, team_id, team_name, award_type_id
+         FROM player_awards_cache WHERE season_label = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map([season_label], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        }) {
+            for (pid, pname, tid, tname, atype) in rows.flatten() {
+                let p_gender: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(gender, 0) FROM players WHERE ea_player_id = ?1 LIMIT 1",
+                        [pid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if p_gender != target_gender {
+                    continue;
+                }
+                created += insert_news_draft(
+                    conn,
+                    &news::award_news(
+                        season_label,
+                        in_game_date,
+                        pid,
+                        &pname,
+                        tid,
+                        &tname,
+                        atype,
+                    ),
+                );
+            }
+        }
+    }
+
+    // Campeones registrados de la temporada (filtrados por género activo)
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT ea_team_id, team_name FROM league_champions WHERE season_label = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map([season_label], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (tid, tname) in rows.flatten() {
+                let team_gender: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(gender, 0) FROM teams WHERE ea_team_id = ?1 LIMIT 1",
+                        [tid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if team_gender != target_gender {
+                    continue;
+                }
+                created += insert_news_draft(
+                    conn,
+                    &news::champion_news(season_label, in_game_date, "la competición", &tname, Some(tid)),
+                );
+            }
+        }
+    }
+
+    // Líder actual por liga desde la caché de clasificaciones (respetando género activo)
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT league_id, league_name, payload_json FROM live_standings_cache WHERE season_label = ?1",
+    ) {
+        if let Ok(rows) = stmt.query_map([season_label], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        }) {
+            for (league_id, league_name, payload) in rows.flatten() {
+                if let Ok(lg) = serde_json::from_str::<bridge::LiveLeagueStanding>(&payload) {
+                    if !standing_matches_gender(
+                        conn,
+                        league_id,
+                        &league_name,
+                        lg.is_women,
+                        target_gender,
+                    ) {
+                        // Eliminar noticia previa si existía de otro género
+                        let _ = conn.execute(
+                            "DELETE FROM news_items WHERE dedupe_key = ?1",
+                            [format!("leader:{season_label}:{league_name}")],
+                        );
+                        continue;
+                    }
+                    if let Some(leader) = lg.teams.iter().filter(|t| t.played > 0).min_by_key(|t| t.pos) {
+                        created += insert_news_draft(
+                            conn,
+                            &news::leader_change_news(
+                                season_label, in_game_date, &league_name, &leader.name, leader.pts,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    created
+}
+
+fn list_news_inner(
+    conn: &rusqlite::Connection,
+    season_label: Option<&str>,
+    limit: i64,
+    target_gender: i64,
+) -> Result<Vec<crate::engine::news::NewsItem>, AppError> {
+    let sql = if season_label.is_some() {
+        "SELECT id, dedupe_key, season_label, in_game_date, date_int, category, importance,
+                source_type, source_id, headline, body, payload_json, ea_player_id, ea_team_id,
+                is_read, created_at
+         FROM news_items WHERE season_label = ?1
+         ORDER BY date_int DESC, importance DESC, id DESC LIMIT ?2"
+    } else {
+        "SELECT id, dedupe_key, season_label, in_game_date, date_int, category, importance,
+                source_type, source_id, headline, body, payload_json, ea_player_id, ea_team_id,
+                is_read, created_at
+         FROM news_items
+         ORDER BY date_int DESC, importance DESC, id DESC LIMIT ?1"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok(crate::engine::news::NewsItem {
+            id: r.get(0)?,
+            dedupe_key: r.get(1)?,
+            season_label: r.get(2)?,
+            in_game_date: r.get(3)?,
+            date_int: r.get(4)?,
+            category: r.get(5)?,
+            importance: r.get(6)?,
+            source_type: r.get(7)?,
+            source_id: r.get(8)?,
+            headline: r.get(9)?,
+            body: r.get(10)?,
+            payload_json: r.get(11)?,
+            ea_player_id: r.get(12)?,
+            ea_team_id: r.get(13)?,
+            is_read: r.get::<_, i64>(14)? != 0,
+            created_at: r.get(15)?,
+        })
+    };
+    let rows = if let Some(sl) = season_label {
+        stmt.query_map(rusqlite::params![sl, limit], map_row)?
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map(rusqlite::params![limit], map_row)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    // Filtrar noticias cuyo origen pertenezca al género opuesto al seleccionado
+    let filtered = rows
+        .into_iter()
+        .filter(|item| {
+            if item.dedupe_key.starts_with("leader:") {
+                let is_w = is_women_league_name(&item.headline)
+                    || is_women_league_name(&item.body)
+                    || is_women_league_name(&item.dedupe_key);
+                if (if is_w { 1 } else { 0 }) != target_gender {
+                    return false;
+                }
+            }
+            if let Some(tid) = item.ea_team_id {
+                if let Ok(tg) = conn.query_row(
+                    "SELECT COALESCE(gender, 0) FROM teams WHERE ea_team_id = ?1 LIMIT 1",
+                    [tid],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    if tg != target_gender {
+                        return false;
+                    }
+                }
+            }
+            if let Some(pid) = item.ea_player_id {
+                if let Ok(pg) = conn.query_row(
+                    "SELECT COALESCE(gender, 0) FROM players WHERE ea_player_id = ?1 LIMIT 1",
+                    [pid],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    if pg != target_gender {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+    Ok(filtered)
+}
+
+#[tauri::command]
+pub fn list_news(
+    state: State<'_, AppState>,
+    season_label: Option<String>,
+    limit: Option<i64>,
+    gender: Option<i64>,
+) -> Result<Vec<crate::engine::news::NewsItem>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let target_gender = match gender {
+        Some(g) => {
+            let norm = if g == 1 { 1 } else { 0 };
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_gender', ?1)",
+                [norm.to_string()],
+            );
+            norm
+        }
+        None => active_gender_from_meta(conn),
+    };
+    list_news_inner(
+        conn,
+        season_label.as_deref(),
+        limit.unwrap_or(120).clamp(1, 500),
+        target_gender,
+    )
+}
+
+#[tauri::command]
+pub fn mark_news_read(
+    state: State<'_, AppState>,
+    ids: Option<Vec<i64>>,
+    all: Option<bool>,
+) -> Result<(), AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    if all.unwrap_or(false) {
+        conn.execute("UPDATE news_items SET is_read = 1 WHERE is_read = 0", [])?;
+    } else {
+        for id in ids.unwrap_or_default() {
+            conn.execute("UPDATE news_items SET is_read = 1 WHERE id = ?1", [id])?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn generate_news_backfill(
+    state: State<'_, AppState>,
+    season_label: String,
+    in_game_date: String,
+    user_team_name: String,
+    gender: Option<i64>,
+) -> Result<Vec<crate::engine::news::NewsItem>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let target_gender = match gender {
+        Some(g) => {
+            let norm = if g == 1 { 1 } else { 0 };
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('active_gender', ?1)",
+                [norm.to_string()],
+            );
+            norm
+        }
+        None => active_gender_from_meta(conn),
+    };
+    generate_news_backfill_inner(
+        conn,
+        &season_label,
+        &in_game_date,
+        &user_team_name,
+        target_gender,
+    );
+    list_news_inner(conn, Some(&season_label), 120, target_gender)
+}
+
+#[tauri::command]
+pub fn sync_player_awards_cache(
+    state: State<'_, AppState>,
+    season_label: String,
+    in_game_date: String,
+    user_team_name: String,
+    awards: Vec<bridge::LivePlayerAward>,
+    gender: Option<i64>,
+) -> Result<Vec<crate::engine::news::NewsItem>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    if !awards.is_empty() {
+        let mut stmt = conn.prepare(
+            "INSERT INTO player_awards_cache (
+                season_label, ea_player_id, player_name, team_id, team_name, award_type_id, award_count
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(season_label, ea_player_id, award_type_id) DO UPDATE SET
+                player_name = CASE WHEN excluded.player_name != '' THEN excluded.player_name ELSE player_awards_cache.player_name END,
+                team_id = COALESCE(excluded.team_id, player_awards_cache.team_id),
+                team_name = CASE WHEN excluded.team_name != '' THEN excluded.team_name ELSE player_awards_cache.team_name END,
+                award_count = MAX(player_awards_cache.award_count, excluded.award_count)",
+        )?;
+        for aw in &awards {
+            let pname = aw
+                .player_name
+                .clone()
+                .unwrap_or_else(|| format!("Jugador #{}", aw.playerid));
+            let tname = aw.team_name.clone().unwrap_or_default();
+            let _ = stmt.execute(rusqlite::params![
+                season_label,
+                aw.playerid,
+                pname,
+                aw.team_id,
+                tname,
+                aw.typeid,
+                aw.count,
+            ]);
+        }
+    }
+    let target_gender = gender
+        .map(|g| if g == 1 { 1 } else { 0 })
+        .unwrap_or_else(|| active_gender_from_meta(conn));
+    generate_news_backfill_inner(
+        conn,
+        &season_label,
+        &in_game_date,
+        &user_team_name,
+        target_gender,
+    );
+    list_news_inner(conn, Some(&season_label), 120, target_gender)
+}
+
+fn date_int_to_days(d_int: i64) -> i64 {
+    ymd_to_days(d_int / 10000, (d_int % 10000) / 100, d_int % 100)
+}
+
+fn format_date_int_es(d_int: i64) -> String {
+    if d_int <= 0 {
+        return String::new();
+    }
+    let y = d_int / 10000;
+    let m = (d_int % 10000) / 100;
+    let d = d_int % 100;
+    format!("{d}/{m}/{y}")
+}
+
+fn career_date_parts(cd: Option<&bridge::CareerDate>) -> Option<(i64, String)> {
+    let cd = cd?;
+    if cd.year <= 0 || cd.month <= 0 || cd.day <= 0 {
+        return None;
+    }
+    let d_int = cd.year * 10000 + cd.month * 100 + cd.day;
+    Some((d_int, format!("{}/{}/{}", cd.day, cd.month, cd.year)))
+}
+
+#[derive(Debug, Clone)]
+struct StatSnapRow {
+    apps: i64,
+    goals: i64,
+    assists: i64,
+    yellow_cards: i64,
+    red_cards: i64,
+    clean_sheets: i64,
+    saves: i64,
+    motm: i64,
+    avg_sum: f64,
+    goals_conceded: i64,
+}
+
+#[derive(Debug, Clone)]
+struct StatSampleInput {
+    ea_player_id: i64,
+    player_name: String,
+    position_id: Option<i64>,
+    comp_id: i64,
+    comp_name: String,
+    apps: i64,
+    goals: i64,
+    assists: i64,
+    yellow_cards: i64,
+    red_cards: i64,
+    clean_sheets: i64,
+    saves: i64,
+    motm: i64,
+    avg_sum: f64,
+    goals_conceded: i64,
+}
+
+fn query_played_matches_inner(
+    conn: &rusqlite::Connection,
+    season_label: Option<&str>,
+) -> Result<Vec<PlayedMatchRow>, AppError> {
+    let mut matches: Vec<PlayedMatchRow> = Vec::new();
+    let sql = if season_label.is_some() {
+        "SELECT id, season_label, match_date_int, match_date, comp_id, comp_name,
+                user_team_name, home_team_name, away_team_name,
+                user_goals, opp_goals, is_home, source,
+                possession_home, shots_home, shots_away,
+                shots_on_target_home, shots_on_target_away
+         FROM played_matches
+         WHERE season_label = ?1
+         ORDER BY match_date_int DESC, id DESC"
+    } else {
+        "SELECT id, season_label, match_date_int, match_date, comp_id, comp_name,
+                user_team_name, home_team_name, away_team_name,
+                user_goals, opp_goals, is_home, source,
+                possession_home, shots_home, shots_away,
+                shots_on_target_home, shots_on_target_away
+         FROM played_matches
+         ORDER BY match_date_int DESC, id DESC"
+    };
+    {
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            let is_h: Option<i64> = r.get(11)?;
+            Ok(PlayedMatchRow {
+                id: r.get(0)?,
+                season_label: r.get(1)?,
+                match_date_int: r.get(2)?,
+                match_date: r.get(3)?,
+                comp_id: r.get(4)?,
+                comp_name: r.get(5)?,
+                user_team_name: r.get(6)?,
+                home_team_name: r.get(7)?,
+                away_team_name: r.get(8)?,
+                user_goals: r.get(9)?,
+                opp_goals: r.get(10)?,
+                is_home: is_h.map(|v| v != 0),
+                source: r.get(12)?,
+                home_possession: r.get(13)?,
+                away_possession: r.get::<_, Option<f64>>(13)?.map(|v| (100.0 - v).clamp(0.0, 100.0)),
+                home_shots: r.get(14)?,
+                away_shots: r.get(15)?,
+                home_shots_on_target: r.get(16)?,
+                away_shots_on_target: r.get(17)?,
+                events: Vec::new(),
+                players: Vec::new(),
+            })
+        };
+        if let Some(sl) = season_label {
+            for row in stmt.query_map([sl], map_row)?.flatten() {
+                matches.push(row);
+            }
+        } else {
+            for row in stmt.query_map([], map_row)?.flatten() {
+                matches.push(row);
+            }
+        }
+    }
+
+    if !matches.is_empty() {
+        let mut by_id: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        for (i, m) in matches.iter().enumerate() {
+            by_id.insert(m.id, i);
+        }
+        let mut p_stmt = conn.prepare(
+            "SELECT id, match_id, ea_player_id, player_name, position_id,
+                    minutes_played, goals, assists, yellow_cards, red_cards,
+                    clean_sheets, saves, rating, is_motm
+             FROM played_match_players
+             ORDER BY minutes_played DESC, goals DESC, assists DESC, player_name ASC",
+        )?;
+        let p_rows = p_stmt.query_map([], |r| {
+            let motm_i: i64 = r.get(13)?;
+            Ok(PlayedMatchPlayerRow {
+                id: r.get(0)?,
+                match_id: r.get(1)?,
+                ea_player_id: r.get(2)?,
+                player_name: r.get(3)?,
+                position_id: r.get(4)?,
+                minutes_played: r.get(5)?,
+                goals: r.get(6)?,
+                assists: r.get(7)?,
+                yellow_cards: r.get(8)?,
+                red_cards: r.get(9)?,
+                clean_sheets: r.get(10)?,
+                saves: r.get(11)?,
+                rating: r.get(12)?,
+                is_motm: motm_i != 0,
+            })
+        })?;
+        for pr in p_rows.flatten() {
+            if let Some(&idx) = by_id.get(&pr.match_id) {
+                matches[idx].players.push(pr);
+            }
+        }
+        if let Ok(mut e_stmt) = conn.prepare(
+            "SELECT season_label, match_date_int, home_team_name, away_team_name,
+                    minute, event_type, ea_player_id, player_name, team_name, detail
+             FROM match_events ORDER BY minute ASC, id ASC",
+        ) {
+            if let Ok(e_rows) = e_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    MatchEventRow {
+                        minute: r.get(4)?,
+                        event_type: r.get(5)?,
+                        ea_player_id: r.get(6)?,
+                        player_name: r.get(7)?,
+                        team_name: r.get(8)?,
+                        detail: r.get(9)?,
+                    },
+                ))
+            }) {
+                for (sl, d_int, hn, an, ev) in e_rows.flatten() {
+                    if let Some(m) = matches.iter_mut().find(|m| {
+                        m.season_label == sl
+                            && m.match_date_int == d_int
+                            && (hn.is_empty() || m.home_team_name == hn)
+                            && (an.is_empty() || m.away_team_name == an)
+                    }) {
+                        m.events.push(ev);
+                    }
+                }
+            }
+        }
+    }
+    Ok(matches)
+}
+
+fn process_stat_samples_diff(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+    match_date_int: i64,
+    match_date_str: &str,
+    user_team_name: &str,
+    source: &str,
+    samples: &[StatSampleInput],
+    fixture_hint: Option<(&str, &str, bool)>,
+) -> Result<(), AppError> {
+    use std::collections::HashMap;
+    if samples.is_empty() {
+        return Ok(());
+    }
+
+    let mut existing: HashMap<(i64, i64), StatSnapRow> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT ea_player_id, comp_id, apps, goals, assists, yellow_cards, red_cards,
+                    clean_sheets, saves, motm, avg_sum, goals_conceded
+             FROM match_stat_snapshots
+             WHERE season_label = ?1",
+        )?;
+        let rows = stmt.query_map([season_label], |r| {
+            Ok((
+                (r.get::<_, i64>(0)?, r.get::<_, i64>(1)?),
+                StatSnapRow {
+                    apps: r.get(2)?,
+                    goals: r.get(3)?,
+                    assists: r.get(4)?,
+                    yellow_cards: r.get(5)?,
+                    red_cards: r.get(6)?,
+                    clean_sheets: r.get(7)?,
+                    saves: r.get(8)?,
+                    motm: r.get(9)?,
+                    avg_sum: r.get(10)?,
+                    goals_conceded: r.get(11)?,
+                },
+            ))
+        })?;
+        for r in rows.flatten() {
+            existing.insert(r.0, r.1);
+        }
+    }
+
+    let had_snapshots = !existing.is_empty();
+    let tx = conn.transaction()?;
+
+    if had_snapshots && match_date_int > 0 {
+        // Agrupar jugadores con incremento real de partidos (delta apps > 0) por competición
+        let mut by_comp: HashMap<i64, Vec<(&StatSampleInput, i64, StatSnapRow)>> = HashMap::new();
+        for s in samples {
+            let prev = existing.get(&(s.ea_player_id, s.comp_id));
+            // Jugador nuevo en el snapshot con varios partidos ya jugados:
+            // sembrar su baseline, no atribuir toda la temporada a un partido.
+            if prev.is_none() && s.apps > 1 {
+                continue;
+            }
+            let prev_apps = prev.map(|p| p.apps).unwrap_or(0);
+            let d_apps = s.apps - prev_apps;
+            if d_apps > 0 {
+                let zero = StatSnapRow {
+                    apps: 0,
+                    goals: 0,
+                    assists: 0,
+                    yellow_cards: 0,
+                    red_cards: 0,
+                    clean_sheets: 0,
+                    saves: 0,
+                    motm: 0,
+                    avg_sum: 0.0,
+                    goals_conceded: 0,
+                };
+                by_comp.entry(s.comp_id).or_default().push((
+                    s,
+                    d_apps,
+                    prev.cloned().unwrap_or(zero),
+                ));
+            }
+        }
+
+        // Cargar minutos reales de player_match_minutes para esta fecha
+        let mut mins_for_date: HashMap<i64, (i64, Option<f64>, Option<i64>)> = HashMap::new();
+        {
+            let mut m_stmt = tx.prepare(
+                "SELECT ea_player_id, minsplayed, rating, position_id
+                 FROM player_match_minutes
+                 WHERE season_label = ?1 AND match_date_int = ?2",
+            )?;
+            let rows = m_stmt.query_map(rusqlite::params![season_label, match_date_int], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?;
+            for r in rows.flatten() {
+                mins_for_date.insert(r.0, (r.1, r.2, r.3));
+            }
+        }
+
+        for (comp_id, items) in by_comp {
+            let comp_name = items
+                .first()
+                .map(|(s, _, _)| s.comp_name.clone())
+                .unwrap_or_else(|| "Competición".to_string());
+            let total_user_goals: i64 = items
+                .iter()
+                .map(|(s, _, prev)| (s.goals - prev.goals).max(0))
+                .sum();
+            let max_conceded: i64 = items
+                .iter()
+                .map(|(s, _, prev)| (s.goals_conceded - prev.goals_conceded).max(0))
+                .max()
+                .unwrap_or(0);
+            let any_cs = items
+                .iter()
+                .any(|(s, _, prev)| s.clean_sheets > prev.clean_sheets);
+            let opp_goals = if any_cs && max_conceded == 0 {
+                0
+            } else {
+                max_conceded
+            };
+
+            let (home_name, away_name, is_home_val) = if let Some((hn, an, ih)) = fixture_hint {
+                (hn.to_string(), an.to_string(), Some(if ih { 1_i64 } else { 0_i64 }))
+            } else {
+                (
+                    user_team_name.to_string(),
+                    "Rival".to_string(),
+                    Some(1_i64),
+                )
+            };
+
+            // Si había un marcador placeholder de backfill en la misma fecha sin comp_id, reemplazarlo
+            let _ = tx.execute(
+                "DELETE FROM played_matches
+                 WHERE season_label = ?1 AND match_date_int = ?2 AND comp_id = 0 AND source = 'pmrh_backfill'",
+                rusqlite::params![season_label, match_date_int],
+            );
+
+            tx.execute(
+                "INSERT INTO played_matches (
+                    season_label, match_date_int, match_date, comp_id, comp_name,
+                    user_team_name, home_team_name, away_team_name,
+                    user_goals, opp_goals, is_home, source
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(season_label, match_date_int, comp_id) DO UPDATE SET
+                    comp_name = CASE WHEN excluded.comp_name != '' THEN excluded.comp_name ELSE played_matches.comp_name END,
+                    user_team_name = CASE WHEN excluded.user_team_name != '' THEN excluded.user_team_name ELSE played_matches.user_team_name END,
+                    home_team_name = CASE WHEN played_matches.home_team_name = '' OR played_matches.home_team_name = 'Rival' THEN excluded.home_team_name ELSE played_matches.home_team_name END,
+                    away_team_name = CASE WHEN played_matches.away_team_name = '' OR played_matches.away_team_name = 'Rival' THEN excluded.away_team_name ELSE played_matches.away_team_name END,
+                    user_goals = COALESCE(played_matches.user_goals, 0) + COALESCE(excluded.user_goals, 0),
+                    opp_goals = MAX(COALESCE(played_matches.opp_goals, 0), COALESCE(excluded.opp_goals, 0)),
+                    source = excluded.source",
+                rusqlite::params![
+                    season_label,
+                    match_date_int,
+                    match_date_str,
+                    comp_id,
+                    comp_name,
+                    user_team_name,
+                    home_name,
+                    away_name,
+                    total_user_goals,
+                    opp_goals,
+                    is_home_val,
+                    source,
+                ],
+            )?;
+
+            let match_id: i64 = tx.query_row(
+                "SELECT id FROM played_matches
+                 WHERE season_label = ?1 AND match_date_int = ?2 AND comp_id = ?3",
+                rusqlite::params![season_label, match_date_int, comp_id],
+                |r| r.get(0),
+            )?;
+
+            let mut p_stmt = tx.prepare(
+                "INSERT INTO played_match_players (
+                    match_id, ea_player_id, player_name, position_id,
+                    minutes_played, goals, assists, yellow_cards, red_cards,
+                    clean_sheets, saves, rating, is_motm
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(match_id, ea_player_id) DO UPDATE SET
+                    minutes_played = MAX(played_match_players.minutes_played, excluded.minutes_played),
+                    goals = played_match_players.goals + excluded.goals,
+                    assists = played_match_players.assists + excluded.assists,
+                    yellow_cards = played_match_players.yellow_cards + excluded.yellow_cards,
+                    red_cards = played_match_players.red_cards + excluded.red_cards,
+                    clean_sheets = played_match_players.clean_sheets + excluded.clean_sheets,
+                    saves = played_match_players.saves + excluded.saves,
+                    rating = COALESCE(excluded.rating, played_match_players.rating),
+                    position_id = COALESCE(excluded.position_id, played_match_players.position_id),
+                    is_motm = MAX(played_match_players.is_motm, excluded.is_motm)",
+            )?;
+
+            for (s, d_apps, prev) in items {
+                let mm = mins_for_date.get(&s.ea_player_id);
+                let mins_val = mm.map(|x| x.0).unwrap_or(0);
+                let pos_val = mm.and_then(|x| x.2).or(s.position_id);
+                let rating_diff = if d_apps > 0 && s.avg_sum > prev.avg_sum {
+                    let v = (s.avg_sum - prev.avg_sum) / (d_apps as f64);
+                    if (1.0..=10.5).contains(&v) {
+                        Some((v * 100.0).round() / 100.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let rating_val = mm.and_then(|x| x.1).or(rating_diff);
+                p_stmt.execute(rusqlite::params![
+                    match_id,
+                    s.ea_player_id,
+                    s.player_name,
+                    pos_val,
+                    mins_val,
+                    (s.goals - prev.goals).max(0),
+                    (s.assists - prev.assists).max(0),
+                    (s.yellow_cards - prev.yellow_cards).max(0),
+                    (s.red_cards - prev.red_cards).max(0),
+                    (s.clean_sheets - prev.clean_sheets).max(0),
+                    (s.saves - prev.saves).max(0),
+                    rating_val,
+                    if s.motm > prev.motm { 1_i64 } else { 0_i64 },
+                ])?;
+            }
+        }
+    }
+
+    // Actualizar snapshot de referencia (tanto tras seed inicial como tras delta)
+    {
+        let mut s_stmt = tx.prepare(
+            "INSERT INTO match_stat_snapshots (
+                season_label, ea_player_id, comp_id, apps, goals, assists,
+                yellow_cards, red_cards, clean_sheets, saves, motm, avg_sum, goals_conceded
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(season_label, ea_player_id, comp_id) DO UPDATE SET
+                apps = MAX(match_stat_snapshots.apps, excluded.apps),
+                goals = MAX(match_stat_snapshots.goals, excluded.goals),
+                assists = MAX(match_stat_snapshots.assists, excluded.assists),
+                yellow_cards = MAX(match_stat_snapshots.yellow_cards, excluded.yellow_cards),
+                red_cards = MAX(match_stat_snapshots.red_cards, excluded.red_cards),
+                clean_sheets = MAX(match_stat_snapshots.clean_sheets, excluded.clean_sheets),
+                saves = MAX(match_stat_snapshots.saves, excluded.saves),
+                motm = MAX(match_stat_snapshots.motm, excluded.motm),
+                avg_sum = MAX(match_stat_snapshots.avg_sum, excluded.avg_sum),
+                goals_conceded = MAX(match_stat_snapshots.goals_conceded, excluded.goals_conceded)",
+        )?;
+        for s in samples {
+            s_stmt.execute(rusqlite::params![
+                season_label,
+                s.ea_player_id,
+                s.comp_id,
+                s.apps,
+                s.goals,
+                s.assists,
+                s.yellow_cards,
+                s.red_cards,
+                s.clean_sheets,
+                s.saves,
+                s.motm,
+                s.avg_sum,
+                s.goals_conceded,
+            ])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+fn backfill_matches_from_player_minutes(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+    user_team_name: &str,
+    squad: &[bridge::LiveSquadPlayer],
+    fixtures: &[bridge::LiveFixture],
+) -> Result<(), AppError> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut existing_dates: HashSet<i64> = HashSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT match_date_int FROM played_matches WHERE season_label = ?1",
+        )?;
+        let rows = stmt.query_map([season_label], |r| r.get::<_, i64>(0))?;
+        for r in rows.flatten() {
+            existing_dates.insert(r);
+        }
+    }
+
+    let mut by_date: BTreeMap<i64, Vec<(&bridge::LiveSquadPlayer, &bridge::LiveMatchMinuteEntry)>> =
+        BTreeMap::new();
+    for p in squad {
+        for mm in &p.match_minutes {
+            if mm.date_int > 0 && mm.mins > 0 {
+                by_date.entry(mm.date_int).or_default().push((p, mm));
+            }
+        }
+    }
+    if by_date.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    for (d_int, entries) in by_date {
+        if existing_dates.contains(&d_int) {
+            // Si el partido ya existe (pmrh_backfill o real), asegurar al menos los minutos de quienes faltasen
+            if let Ok(match_id) = tx.query_row::<i64, _, _>(
+                "SELECT id FROM played_matches
+                 WHERE season_label = ?1 AND match_date_int = ?2
+                 ORDER BY comp_id DESC LIMIT 1",
+                rusqlite::params![season_label, d_int],
+                |r| r.get(0),
+            ) {
+                let mut u_stmt = tx.prepare(
+                    "UPDATE played_match_players
+                     SET minutes_played = CASE WHEN minutes_played <= 0 THEN ?1 ELSE MAX(minutes_played, ?1) END,
+                         rating = COALESCE(rating, ?2),
+                         position_id = COALESCE(position_id, ?3)
+                     WHERE match_id = ?4 AND ea_player_id = ?5",
+                )?;
+                for (p, mm) in entries {
+                    let _ = u_stmt.execute(rusqlite::params![
+                        mm.mins,
+                        mm.rating,
+                        mm.position.or(p.position_id),
+                        match_id,
+                        p.playerid,
+                    ]);
+                }
+            }
+            continue;
+        }
+
+        let date_str = format_date_int_es(d_int);
+        let y = d_int / 10000;
+        let m = (d_int % 10000) / 100;
+        let d = d_int % 100;
+        let fx_match = fixtures
+            .iter()
+            .find(|fx| fx.year == y && fx.month == m && fx.day == d);
+        let (comp_name, home_name, away_name, is_home_val) = if let Some(fx) = fx_match {
+            (
+                fx.comp_name.clone(),
+                fx.home_name.clone(),
+                fx.away_name.clone(),
+                Some(if fx.is_home { 1_i64 } else { 0_i64 }),
+            )
+        } else {
+            (
+                "Partido disputado".to_string(),
+                user_team_name.to_string(),
+                "Historial de minutos".to_string(),
+                None,
+            )
+        };
+
+        tx.execute(
+            "INSERT OR IGNORE INTO played_matches (
+                season_label, match_date_int, match_date, comp_id, comp_name,
+                user_team_name, home_team_name, away_team_name,
+                user_goals, opp_goals, is_home, source
+             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, NULL, NULL, ?8, 'pmrh_backfill')",
+            rusqlite::params![
+                season_label,
+                d_int,
+                date_str,
+                comp_name,
+                user_team_name,
+                home_name,
+                away_name,
+                is_home_val,
+            ],
+        )?;
+        let match_id: i64 = tx.query_row(
+            "SELECT id FROM played_matches
+             WHERE season_label = ?1 AND match_date_int = ?2 AND comp_id = 0",
+            rusqlite::params![season_label, d_int],
+            |r| r.get(0),
+        )?;
+        let mut p_stmt = tx.prepare(
+            "INSERT OR IGNORE INTO played_match_players (
+                match_id, ea_player_id, player_name, position_id,
+                minutes_played, goals, assists, yellow_cards, red_cards,
+                clean_sheets, saves, rating, is_motm
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, 0, 0, ?6, 0)",
+        )?;
+        for (p, mm) in entries {
+            let pname = p
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
+            let _ = p_stmt.execute(rusqlite::params![
+                match_id,
+                p.playerid,
+                pname,
+                mm.position.or(p.position_id),
+                mm.mins,
+                mm.rating,
+            ]);
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn sync_played_matches_from_state_inner(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+    user_team_name: &str,
+    career_date: Option<&bridge::CareerDate>,
+    squad: &[bridge::LiveSquadPlayer],
+    fixtures: &[bridge::LiveFixture],
+) -> Result<Vec<PlayedMatchRow>, AppError> {
+    {
+        let tx_mm = conn.transaction()?;
+        {
+            let mut stmt_mm = tx_mm.prepare(
+                "INSERT INTO player_match_minutes (season_label, ea_player_id, match_date_int, minsplayed, rating, position_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(season_label, ea_player_id, match_date_int) DO UPDATE SET
+                    minsplayed = MAX(player_match_minutes.minsplayed, excluded.minsplayed),
+                    rating = COALESCE(excluded.rating, player_match_minutes.rating),
+                    position_id = COALESCE(excluded.position_id, player_match_minutes.position_id)",
+            )?;
+            for p in squad {
+                for m in &p.match_minutes {
+                    if m.date_int > 0 && m.mins > 0 {
+                        let _ = stmt_mm.execute(rusqlite::params![
+                            season_label,
+                            p.playerid,
+                            m.date_int,
+                            m.mins,
+                            m.rating,
+                            m.position,
+                        ]);
+                    }
+                }
+            }
+        }
+        tx_mm.commit()?;
+    }
+
+    let mut samples: Vec<StatSampleInput> = Vec::new();
+    for p in squad {
+        let pname = p
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Jugador #{}", p.playerid));
+        for c in &p.comp_stats {
+            if c.apps <= 0 && c.goals <= 0 && c.assists <= 0 {
+                continue;
+            }
+            let cid = c.comp_id.unwrap_or(0);
+            let avg_sum = c
+                .avg_raw
+                .unwrap_or_else(|| c.avg_rating.unwrap_or(0.0) * (c.apps as f64));
+            samples.push(StatSampleInput {
+                ea_player_id: p.playerid,
+                player_name: pname.clone(),
+                position_id: p.position_id,
+                comp_id: cid,
+                comp_name: c.comp_name.clone(),
+                apps: c.apps,
+                goals: c.goals,
+                assists: c.assists,
+                yellow_cards: c.yellow_cards,
+                red_cards: c.red_cards,
+                clean_sheets: c.clean_sheets,
+                saves: c.saves.unwrap_or(0),
+                motm: c.motm.unwrap_or(0),
+                avg_sum,
+                goals_conceded: c.goals_conceded.unwrap_or(0),
+            });
+        }
+    }
+
+    let (mut d_int, mut d_str) = career_date_parts(career_date).unwrap_or((0, String::new()));
+    if d_int > 0 {
+        let has_fixture_today = fixtures
+            .iter()
+            .any(|fx| fx.year * 10000 + fx.month * 100 + fx.day == d_int);
+        if !has_fixture_today {
+            // Si avanzó al día siguiente tras el partido, usar la fecha reciente del último registro en player_match_minutes
+            let recent_pmm: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(match_date_int) FROM player_match_minutes
+                     WHERE season_label = ?1 AND match_date_int < ?2 AND match_date_int >= ?3
+                       AND NOT EXISTS (
+                         SELECT 1 FROM played_matches pm
+                         WHERE pm.season_label = ?1 AND pm.match_date_int = player_match_minutes.match_date_int
+                       )",
+                    rusqlite::params![season_label, d_int, {
+                        let (y, m, d) = crate::engine::inbox::civil_from_days_pub(ymd_to_days(d_int / 10000, (d_int % 10000) / 100, d_int % 100) - 3);
+                        y * 10000 + m * 100 + d
+                    }],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if let Some(real_d) = recent_pmm.filter(|&v| v > 0) {
+                d_int = real_d;
+                d_str = format_date_int_es(real_d);
+            }
+        }
+    }
+    let fx_hint = if d_int > 0 {
+        let y = d_int / 10000;
+        let m = (d_int % 10000) / 100;
+        let d = d_int % 100;
+        fixtures
+            .iter()
+            .find(|fx| fx.year == y && fx.month == m && fx.day == d)
+            .map(|fx| (fx.home_name.as_str(), fx.away_name.as_str(), fx.is_home))
+    } else {
+        None
+    };
+
+    process_stat_samples_diff(
+        conn,
+        season_label,
+        d_int,
+        &d_str,
+        user_team_name,
+        "state_diff",
+        &samples,
+        fx_hint,
+    )?;
+
+    backfill_matches_from_player_minutes(conn, season_label, user_team_name, squad, fixtures)?;
+    reconcile_orphan_state_diff_dates(conn, season_label, fixtures)?;
+    query_played_matches_inner(conn, None)
+}
+
+/// Reasigna registros `state_diff` que quedaron grabados al día siguiente de un partido
+/// hacia la fecha real del `fixture` disputado (p. ej. del día 3 al día 2).
+fn reconcile_orphan_state_diff_dates(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+    fixtures: &[bridge::LiveFixture],
+) -> Result<(), AppError> {
+    if fixtures.is_empty() {
+        return Ok(());
+    }
+    let fixture_dates: std::collections::HashSet<i64> = fixtures
+        .iter()
+        .map(|fx| fx.year * 10000 + fx.month * 100 + fx.day)
+        .filter(|&d| d > 0)
+        .collect();
+
+    let mut stmt = conn.prepare(
+        "SELECT id, match_date_int, comp_id FROM played_matches
+         WHERE season_label = ?1 AND source = 'state_diff'",
+    )?;
+    let orphans: Vec<(i64, i64, i64)> = stmt
+        .query_map(rusqlite::params![season_label], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .filter_map(|r| r.ok())
+        .filter(|(_, d_int, _)| *d_int > 0 && !fixture_dates.contains(d_int))
+        .collect();
+    drop(stmt);
+
+    for (orphan_id, orphan_date, comp_id) in orphans {
+        // Buscar un fixture disputado justo 1 o 2 días antes (cubre también cambio de mes aproximado)
+        let target_fx = fixtures
+            .iter()
+            .filter(|fx| {
+                let fd = fx.year * 10000 + fx.month * 100 + fx.day;
+                fd > 0 && fd < orphan_date && date_int_to_days(orphan_date) - date_int_to_days(fd) <= 3 && fx.played
+            })
+            .max_by_key(|fx| fx.year * 10000 + fx.month * 100 + fx.day);
+
+        let Some(fx) = target_fx else {
+            continue;
+        };
+        let real_date = fx.year * 10000 + fx.month * 100 + fx.day;
+        let real_date_str = format_date_int_es(real_date);
+        let (ug, og) = match (fx.home_goals, fx.away_goals) {
+            (Some(hg), Some(ag)) => {
+                if fx.is_home { (Some(hg), Some(ag)) } else { (Some(ag), Some(hg)) }
+            }
+            _ => (None, None),
+        };
+        let is_home_i: i64 = if fx.is_home { 1 } else { 0 };
+
+        let existing_target: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM played_matches WHERE season_label = ?1 AND match_date_int = ?2 AND comp_id = ?3",
+                rusqlite::params![season_label, real_date, comp_id],
+                |r| r.get(0),
+            )
+            .ok();
+
+        if let Some(target_id) = existing_target {
+            if target_id != orphan_id {
+                let _ = conn.execute(
+                    "INSERT INTO played_match_players (
+                        match_id, ea_player_id, player_name, position_id,
+                        minutes_played, goals, assists, yellow_cards, red_cards,
+                        clean_sheets, saves, rating, is_motm
+                     )
+                     SELECT ?1, ea_player_id, player_name, position_id,
+                            minutes_played, goals, assists, yellow_cards, red_cards,
+                            clean_sheets, saves, rating, is_motm
+                     FROM played_match_players WHERE match_id = ?2
+                     ON CONFLICT(match_id, ea_player_id) DO UPDATE SET
+                        minutes_played = MAX(played_match_players.minutes_played, excluded.minutes_played),
+                        goals = MAX(played_match_players.goals, excluded.goals),
+                        assists = MAX(played_match_players.assists, excluded.assists),
+                        yellow_cards = MAX(played_match_players.yellow_cards, excluded.yellow_cards),
+                        red_cards = MAX(played_match_players.red_cards, excluded.red_cards),
+                        clean_sheets = MAX(played_match_players.clean_sheets, excluded.clean_sheets),
+                        saves = MAX(played_match_players.saves, excluded.saves),
+                        rating = COALESCE(played_match_players.rating, excluded.rating),
+                        is_motm = MAX(played_match_players.is_motm, excluded.is_motm)",
+                    rusqlite::params![target_id, orphan_id],
+                );
+                let _ = conn.execute(
+                    "UPDATE played_matches SET
+                        home_team_name = ?2,
+                        away_team_name = ?3,
+                        is_home = ?4,
+                        user_goals = COALESCE(user_goals, ?5),
+                        opp_goals = COALESCE(opp_goals, ?6),
+                        comp_name = CASE WHEN ?7 <> '' THEN ?7 ELSE comp_name END
+                     WHERE id = ?1",
+                    rusqlite::params![
+                        target_id,
+                        fx.home_name,
+                        fx.away_name,
+                        is_home_i,
+                        ug,
+                        og,
+                        fx.comp_name,
+                    ],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM played_matches WHERE id = ?1",
+                    rusqlite::params![orphan_id],
+                );
+            }
+        } else {
+            let _ = conn.execute(
+                "UPDATE played_matches SET
+                    match_date_int = ?2,
+                    match_date = ?3,
+                    home_team_name = ?4,
+                    away_team_name = ?5,
+                    is_home = ?6,
+                    user_goals = COALESCE(user_goals, ?7),
+                    opp_goals = COALESCE(opp_goals, ?8),
+                    comp_name = CASE WHEN ?9 <> '' THEN ?9 ELSE comp_name END
+                 WHERE id = ?1",
+                rusqlite::params![
+                    orphan_id,
+                    real_date,
+                    real_date_str,
+                    fx.home_name,
+                    fx.away_name,
+                    is_home_i,
+                    ug,
+                    og,
+                    fx.comp_name,
+                ],
+            );
+        }
+    }
+
+    // Fusionar si quedaron múltiples filas de played_matches en el mismo día (p.ej. pmrh_backfill comp_id=0 + state_diff comp_id>0)
+    let mut dup_stmt = conn.prepare(
+        "SELECT match_date_int FROM played_matches
+         WHERE season_label = ?1
+         GROUP BY match_date_int HAVING COUNT(*) > 1",
+    )?;
+    let dup_dates: Vec<i64> = dup_stmt
+        .query_map(rusqlite::params![season_label], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(dup_stmt);
+
+    for d_int in dup_dates {
+        let mut r_stmt = conn.prepare(
+            "SELECT id, comp_id FROM played_matches
+             WHERE season_label = ?1 AND match_date_int = ?2
+             ORDER BY CASE WHEN comp_id > 0 THEN 0 ELSE 1 END, id ASC",
+        )?;
+        let ids: Vec<(i64, i64)> = r_stmt
+            .query_map(rusqlite::params![season_label, d_int], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(r_stmt);
+        // Solo fusionar placeholders pmrh_backfill (comp_id=0) en el acta real;
+        // dos partidos reales el mismo día (liga + copa) no se fusionan.
+        let has_real = ids.iter().any(|(_, c)| *c > 0);
+        if ids.len() > 1 && has_real {
+            let keep_id = ids[0].0;
+            for (drop_id, drop_comp) in ids.into_iter().skip(1) {
+                if drop_comp > 0 {
+                    continue;
+                }
+                let _ = conn.execute(
+                    "INSERT INTO played_match_players (
+                        match_id, ea_player_id, player_name, position_id,
+                        minutes_played, goals, assists, yellow_cards, red_cards,
+                        clean_sheets, saves, rating, is_motm
+                     )
+                     SELECT ?1, ea_player_id, player_name, position_id,
+                            minutes_played, goals, assists, yellow_cards, red_cards,
+                            clean_sheets, saves, rating, is_motm
+                     FROM played_match_players WHERE match_id = ?2
+                     ON CONFLICT(match_id, ea_player_id) DO UPDATE SET
+                        minutes_played = MAX(played_match_players.minutes_played, excluded.minutes_played),
+                        goals = MAX(played_match_players.goals, excluded.goals),
+                        assists = MAX(played_match_players.assists, excluded.assists),
+                        yellow_cards = MAX(played_match_players.yellow_cards, excluded.yellow_cards),
+                        red_cards = MAX(played_match_players.red_cards, excluded.red_cards),
+                        clean_sheets = MAX(played_match_players.clean_sheets, excluded.clean_sheets),
+                        saves = MAX(played_match_players.saves, excluded.saves),
+                        rating = COALESCE(played_match_players.rating, excluded.rating),
+                        is_motm = MAX(played_match_players.is_motm, excluded.is_motm)",
+                    rusqlite::params![keep_id, drop_id],
+                );
+                let _ = conn.execute(
+                    "UPDATE played_matches SET
+                        user_goals = COALESCE(user_goals, (SELECT user_goals FROM played_matches WHERE id = ?2)),
+                        opp_goals = COALESCE(opp_goals, (SELECT opp_goals FROM played_matches WHERE id = ?2)),
+                        home_team_name = CASE WHEN home_team_name = '' THEN COALESCE((SELECT home_team_name FROM played_matches WHERE id = ?2), '') ELSE home_team_name END,
+                        away_team_name = CASE WHEN away_team_name = '' THEN COALESCE((SELECT away_team_name FROM played_matches WHERE id = ?2), '') ELSE away_team_name END
+                     WHERE id = ?1",
+                    rusqlite::params![keep_id, drop_id],
+                );
+                let _ = conn.execute("DELETE FROM played_matches WHERE id = ?1", rusqlite::params![drop_id]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sync_career_fixtures_cache(
+    state: State<'_, AppState>,
+    season_label: String,
+    fixtures: Vec<bridge::LiveFixture>,
+) -> Result<Vec<bridge::LiveFixture>, AppError> {
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+    if !fixtures.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO career_fixtures_cache (
+                    season_label, date_int, home_team_id, away_team_id,
+                    day, month, year, match_time, home_name, away_name,
+                    comp_name, is_home, home_goals, away_goals, played
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(season_label, date_int, home_team_id, away_team_id) DO UPDATE SET
+                    match_time = COALESCE(excluded.match_time, career_fixtures_cache.match_time),
+                    home_name = excluded.home_name,
+                    away_name = excluded.away_name,
+                    comp_name = CASE WHEN excluded.comp_name <> '' AND excluded.comp_name <> 'Competición' THEN excluded.comp_name ELSE career_fixtures_cache.comp_name END,
+                    home_goals = CASE WHEN excluded.played = 1 AND excluded.home_goals IS NOT NULL THEN excluded.home_goals ELSE career_fixtures_cache.home_goals END,
+                    away_goals = CASE WHEN excluded.played = 1 AND excluded.away_goals IS NOT NULL THEN excluded.away_goals ELSE career_fixtures_cache.away_goals END,
+                    played = MAX(career_fixtures_cache.played, excluded.played)",
+            )?;
+            for fx in &fixtures {
+                let d_int = fx.year * 10000 + fx.month * 100 + fx.day;
+                if d_int <= 0 || fx.home_team_id <= 0 || fx.away_team_id <= 0 {
+                    continue;
+                }
+                let _ = stmt.execute(rusqlite::params![
+                    season_label,
+                    d_int,
+                    fx.home_team_id,
+                    fx.away_team_id,
+                    fx.day,
+                    fx.month,
+                    fx.year,
+                    fx.match_time,
+                    fx.home_name,
+                    fx.away_name,
+                    fx.comp_name,
+                    if fx.is_home { 1 } else { 0 },
+                    fx.home_goals,
+                    fx.away_goals,
+                    if fx.played { 1 } else { 0 },
+                ]);
+            }
+        }
+        // Set completo (>=10): borrar fantasmas no manuales de la temporada
+        // que ya no vienen (p. ej. partido movido de fecha).
+        if fixtures.len() >= 10 {
+            let _ = tx.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _fx_keys (date_int INTEGER, home_team_id INTEGER, away_team_id INTEGER)",
+                [],
+            );
+            let _ = tx.execute("DELETE FROM _fx_keys", []);
+            for fx in &fixtures {
+                let d_int = fx.year * 10000 + fx.month * 100 + fx.day;
+                if d_int > 0 && fx.home_team_id > 0 && fx.away_team_id > 0 {
+                    let _ = tx.execute(
+                        "INSERT INTO _fx_keys VALUES (?1, ?2, ?3)",
+                        rusqlite::params![d_int, fx.home_team_id, fx.away_team_id],
+                    );
+                }
+            }
+            let _ = tx.execute(
+                "DELETE FROM career_fixtures_cache
+                 WHERE season_label = ?1 AND is_manual = 0
+                   AND NOT EXISTS (
+                     SELECT 1 FROM _fx_keys k
+                     WHERE k.date_int = career_fixtures_cache.date_int
+                       AND k.home_team_id = career_fixtures_cache.home_team_id
+                       AND k.away_team_id = career_fixtures_cache.away_team_id
+                   )",
+                [&season_label],
+            );
+            let _ = tx.execute("DROP TABLE IF EXISTS _fx_keys", []);
+        }
+        tx.commit()?;
+    }
+
+    let mut q = conn.prepare(
+        "SELECT day, month, year, match_time, home_team_id, away_team_id,
+                home_name, away_name, comp_name, is_home, home_goals, away_goals, played
+         FROM career_fixtures_cache
+         WHERE season_label = ?1
+         ORDER BY date_int ASC, home_team_id ASC",
+    )?;
+    let rows = q.query_map(rusqlite::params![season_label], |r| {
+        Ok(bridge::LiveFixture {
+            day: r.get(0)?,
+            month: r.get(1)?,
+            year: r.get(2)?,
+            match_time: r.get(3)?,
+            home_team_id: r.get(4)?,
+            away_team_id: r.get(5)?,
+            home_name: r.get(6)?,
+            away_name: r.get(7)?,
+            comp_name: r.get(8)?,
+            is_home: r.get::<_, i64>(9)? != 0,
+            home_goals: r.get(10)?,
+            away_goals: r.get(11)?,
+            played: r.get::<_, i64>(12)? != 0,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn update_calendar_fixture(
+    state: State<'_, AppState>,
+    season_label: String,
+    old_date_int: i64,
+    home_team_id: i64,
+    away_team_id: i64,
+    new_date_int: i64,
+    match_time: Option<String>,
+    comp_name: String,
+    home_goals: Option<i64>,
+    away_goals: Option<i64>,
+    played: bool,
+) -> Result<Vec<bridge::LiveFixture>, AppError> {
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    let y = new_date_int / 10000;
+    let m = (new_date_int % 10000) / 100;
+    let d = new_date_int % 100;
+    let hg = if played { home_goals } else { None };
+    let ag = if played { away_goals } else { None };
+    let played_i: i64 = if played { 1 } else { 0 };
+
+    conn.execute(
+        "UPDATE career_fixtures_cache
+         SET date_int = ?5, day = ?6, month = ?7, year = ?8,
+             match_time = ?9, comp_name = ?10,
+             home_goals = ?11, away_goals = ?12, played = ?13, is_manual = 1
+         WHERE season_label = ?1 AND date_int = ?2 AND home_team_id = ?3 AND away_team_id = ?4",
+        rusqlite::params![
+            season_label,
+            old_date_int,
+            home_team_id,
+            away_team_id,
+            new_date_int,
+            d,
+            m,
+            y,
+            match_time,
+            comp_name,
+            hg,
+            ag,
+            played_i,
+        ],
+    )?;
+
+    // Sincronizar también en played_matches si existía un acta vinculada en esa fecha
+    let fixture_row: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT is_home, home_name, away_name FROM career_fixtures_cache
+             WHERE season_label = ?1 AND date_int = ?2 AND home_team_id = ?3 AND away_team_id = ?4",
+            rusqlite::params![season_label, new_date_int, home_team_id, away_team_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    if let Some((ih, home_name, away_name)) = fixture_row {
+        let (ug, og) = if ih != 0 { (hg, ag) } else { (ag, hg) };
+        let new_date_str = format_date_int_es(new_date_int);
+        let _ = conn.execute(
+            "UPDATE played_matches
+             SET match_date_int = ?3, match_date = ?4, comp_name = ?5,
+                 user_goals = COALESCE(?6, user_goals),
+                 opp_goals = COALESCE(?7, opp_goals)
+             WHERE season_label = ?1 AND match_date_int = ?2
+               AND home_team_name = ?8 AND away_team_name = ?9",
+            rusqlite::params![season_label, old_date_int, new_date_int, new_date_str, comp_name, ug, og, home_name, away_name],
+        );
+    }
+
+    let mut q = conn.prepare(
+        "SELECT day, month, year, match_time, home_team_id, away_team_id,
+                home_name, away_name, comp_name, is_home, home_goals, away_goals, played
+         FROM career_fixtures_cache
+         WHERE season_label = ?1
+         ORDER BY date_int ASC, home_team_id ASC",
+    )?;
+    let rows = q.query_map(rusqlite::params![season_label], |r| {
+        Ok(bridge::LiveFixture {
+            day: r.get(0)?,
+            month: r.get(1)?,
+            year: r.get(2)?,
+            match_time: r.get(3)?,
+            home_team_id: r.get(4)?,
+            away_team_id: r.get(5)?,
+            home_name: r.get(6)?,
+            away_name: r.get(7)?,
+            comp_name: r.get(8)?,
+            is_home: r.get::<_, i64>(9)? != 0,
+            home_goals: r.get(10)?,
+            away_goals: r.get(11)?,
+            played: r.get::<_, i64>(12)? != 0,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManualFixturePlayerStat {
+    pub playerid: i64,
+    pub name: String,
+    pub position_id: Option<i64>,
+    pub minutes_played: i64,
+    pub goals: i64,
+    pub assists: i64,
+    pub yellow_cards: i64,
+    pub red_cards: i64,
+    pub clean_sheets: i64,
+    pub saves: i64,
+    pub rating: Option<f64>,
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn add_manual_calendar_fixture(
+    state: State<'_, AppState>,
+    season_label: String,
+    date_int: i64,
+    match_time: Option<String>,
+    comp_name: String,
+    comp_id: i64,
+    user_team_id: i64,
+    user_team_name: String,
+    rival_team_id: i64,
+    rival_name: String,
+    is_home: bool,
+    home_goals: Option<i64>,
+    away_goals: Option<i64>,
+    played: bool,
+    player_stats: Vec<ManualFixturePlayerStat>,
+) -> Result<Vec<bridge::LiveFixture>, AppError> {
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    let y = date_int / 10000;
+    let m = (date_int % 10000) / 100;
+    let d = date_int % 100;
+    let (hid, hname, aid, aname) = if is_home {
+        (user_team_id, user_team_name.clone(), rival_team_id, rival_name.clone())
+    } else {
+        (rival_team_id, rival_name.clone(), user_team_id, user_team_name.clone())
+    };
+    let hg = if played { home_goals } else { None };
+    let ag = if played { away_goals } else { None };
+    let played_i: i64 = if played { 1 } else { 0 };
+    let is_home_i: i64 = if is_home { 1 } else { 0 };
+
+    conn.execute(
+        "INSERT INTO career_fixtures_cache (
+            season_label, date_int, home_team_id, away_team_id,
+            day, month, year, match_time, home_name, away_name,
+            comp_name, is_home, home_goals, away_goals, played, is_manual
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 1)
+         ON CONFLICT(season_label, date_int, home_team_id, away_team_id) DO UPDATE SET
+            match_time = COALESCE(excluded.match_time, career_fixtures_cache.match_time),
+            home_name = excluded.home_name,
+            away_name = excluded.away_name,
+            comp_name = excluded.comp_name,
+            is_home = excluded.is_home,
+            home_goals = excluded.home_goals,
+            away_goals = excluded.away_goals,
+            played = excluded.played,
+            is_manual = 1",
+        rusqlite::params![
+            season_label,
+            date_int,
+            hid,
+            aid,
+            d,
+            m,
+            y,
+            match_time,
+            hname,
+            aname,
+            comp_name,
+            is_home_i,
+            hg,
+            ag,
+            played_i,
+        ],
+    )?;
+
+    if played {
+        let (ug, og) = if is_home { (hg, ag) } else { (ag, hg) };
+        let date_str = format_date_int_es(date_int);
+        conn.execute(
+            "INSERT INTO played_matches (
+                season_label, match_date_int, match_date, comp_id, comp_name,
+                user_team_name, home_team_name, away_team_name,
+                user_goals, opp_goals, is_home, source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'manual')
+             ON CONFLICT(season_label, match_date_int, comp_id) DO UPDATE SET
+                comp_name = excluded.comp_name,
+                home_team_name = excluded.home_team_name,
+                away_team_name = excluded.away_team_name,
+                user_goals = COALESCE(excluded.user_goals, played_matches.user_goals),
+                opp_goals = COALESCE(excluded.opp_goals, played_matches.opp_goals),
+                is_home = excluded.is_home",
+            rusqlite::params![
+                season_label,
+                date_int,
+                date_str,
+                comp_id,
+                comp_name,
+                user_team_name,
+                hname,
+                aname,
+                ug,
+                og,
+                is_home_i,
+            ],
+        )?;
+        let match_id: i64 = conn.query_row(
+            "SELECT id FROM played_matches WHERE season_label = ?1 AND match_date_int = ?2 AND comp_id = ?3",
+            rusqlite::params![season_label, date_int, comp_id],
+            |r| r.get(0),
+        )?;
+
+        if !player_stats.is_empty() {
+            let mut stmt_p = conn.prepare(
+                "INSERT INTO played_match_players (
+                    match_id, ea_player_id, player_name, position_id,
+                    minutes_played, goals, assists, yellow_cards, red_cards,
+                    clean_sheets, saves, rating, is_motm
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)
+                 ON CONFLICT(match_id, ea_player_id) DO UPDATE SET
+                    minutes_played = MAX(played_match_players.minutes_played, excluded.minutes_played),
+                    goals = MAX(played_match_players.goals, excluded.goals),
+                    assists = MAX(played_match_players.assists, excluded.assists),
+                    yellow_cards = MAX(played_match_players.yellow_cards, excluded.yellow_cards),
+                    red_cards = MAX(played_match_players.red_cards, excluded.red_cards),
+                    clean_sheets = MAX(played_match_players.clean_sheets, excluded.clean_sheets),
+                    saves = MAX(played_match_players.saves, excluded.saves),
+                    rating = COALESCE(excluded.rating, played_match_players.rating)",
+            )?;
+            for ps in &player_stats {
+                let _ = stmt_p.execute(rusqlite::params![
+                    match_id,
+                    ps.playerid,
+                    ps.name,
+                    ps.position_id,
+                    ps.minutes_played,
+                    ps.goals,
+                    ps.assists,
+                    ps.yellow_cards,
+                    ps.red_cards,
+                    ps.clean_sheets,
+                    ps.saves,
+                    ps.rating,
+                ]);
+            }
+        }
+    }
+
+    let mut q = conn.prepare(
+        "SELECT day, month, year, match_time, home_team_id, away_team_id,
+                home_name, away_name, comp_name, is_home, home_goals, away_goals, played
+         FROM career_fixtures_cache
+         WHERE season_label = ?1
+         ORDER BY date_int ASC, home_team_id ASC",
+    )?;
+    let rows = q.query_map(rusqlite::params![season_label], |r| {
+        Ok(bridge::LiveFixture {
+            day: r.get(0)?,
+            month: r.get(1)?,
+            year: r.get(2)?,
+            match_time: r.get(3)?,
+            home_team_id: r.get(4)?,
+            away_team_id: r.get(5)?,
+            home_name: r.get(6)?,
+            away_name: r.get(7)?,
+            comp_name: r.get(8)?,
+            is_home: r.get::<_, i64>(9)? != 0,
+            home_goals: r.get(10)?,
+            away_goals: r.get(11)?,
+            played: r.get::<_, i64>(12)? != 0,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn sync_live_standings_cache(
+    state: State<'_, AppState>,
+    season_label: String,
+    standings: Vec<bridge::LiveLeagueStanding>,
+) -> Result<Vec<bridge::LiveLeagueStanding>, AppError> {
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    if !standings.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO live_standings_cache (
+                    season_label, league_id, league_name, payload_json, has_played_data, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+                 ON CONFLICT(season_label, league_id) DO UPDATE SET
+                    league_name = excluded.league_name,
+                    payload_json = CASE
+                        WHEN excluded.has_played_data = 1 OR live_standings_cache.has_played_data = 0
+                        THEN excluded.payload_json
+                        ELSE live_standings_cache.payload_json
+                    END,
+                    has_played_data = MAX(live_standings_cache.has_played_data, excluded.has_played_data),
+                    updated_at = datetime('now')",
+            )?;
+            for lg in &standings {
+                let has_data = lg.teams.iter().any(|t| t.played > 0) || lg.fixtures.iter().any(|f| f.played);
+                if let Ok(json_str) = serde_json::to_string(lg) {
+                    let _ = stmt.execute(rusqlite::params![
+                        season_label,
+                        lg.league_id,
+                        lg.league_name,
+                        json_str,
+                        if has_data { 1 } else { 0 },
+                    ]);
+                }
+            }
+        }
+        tx.commit()?;
+    }
+
+    let mut q = conn.prepare(
+        "SELECT payload_json FROM live_standings_cache
+         WHERE season_label = ?1
+         ORDER BY league_name ASC",
+    )?;
+    let rows = q.query_map(rusqlite::params![season_label], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for item in rows {
+        let raw = item?;
+        if let Ok(lg) = serde_json::from_str::<bridge::LiveLeagueStanding>(&raw) {
+            out.push(lg);
+        }
+    }
+    Ok(out)
+}
+
+fn record_match_result_payload_inner(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+    payload: &MatchResultPayload,
+) -> Result<Vec<PlayedMatchRow>, AppError> {
+    use std::collections::HashMap;
+    let (mut d_int, mut d_str) =
+        career_date_parts(payload.career_date.as_ref()).unwrap_or((0, String::new()));
+    if d_int <= 0 {
+        d_int = payload
+            .match_minutes
+            .iter()
+            .filter_map(|m| m.date_int)
+            .max()
+            .unwrap_or(0);
+        if d_int > 0 {
+            d_str = format_date_int_es(d_int);
+        }
+    }
+
+    if !payload.match_minutes.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt_mm = tx.prepare(
+                "INSERT INTO player_match_minutes (season_label, ea_player_id, match_date_int, minsplayed, rating, position_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(season_label, ea_player_id, match_date_int) DO UPDATE SET
+                    minsplayed = MAX(player_match_minutes.minsplayed, excluded.minsplayed),
+                    rating = COALESCE(excluded.rating, player_match_minutes.rating),
+                    position_id = COALESCE(excluded.position_id, player_match_minutes.position_id)",
+            )?;
+            for m in &payload.match_minutes {
+                let row_d = m.date_int.filter(|&v| v > 0).unwrap_or(d_int);
+                if row_d > 0 && m.minsplayed > 0 {
+                    let _ = stmt_mm.execute(rusqlite::params![
+                        season_label,
+                        m.playerid,
+                        row_d,
+                        m.minsplayed,
+                        m.rating,
+                        m.position,
+                    ]);
+                }
+            }
+        }
+        tx.commit()?;
+    }
+
+    // Resolver nombres de jugadores desde payload o tabla local players
+    let mut name_map: HashMap<i64, String> = HashMap::new();
+    for (k, v) in &payload.player_names {
+        if let Ok(pid) = k.parse::<i64>() {
+            name_map.insert(pid, v.clone());
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT ea_player_id, full_name FROM players WHERE ea_player_id IS NOT NULL",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for r in rows.flatten() {
+                name_map.entry(r.0).or_insert(r.1);
+            }
+        }
+    }
+
+    let pos_map: HashMap<i64, i64> = payload
+        .match_minutes
+        .iter()
+        .filter_map(|m| m.position.map(|pos| (m.playerid, pos)))
+        .collect();
+
+    let mut samples: Vec<StatSampleInput> = Vec::new();
+    for st in &payload.player_stats {
+        if let (Some(ut), Some(st_t)) = (payload.user_team_id, st.teamid) {
+            if ut != st_t {
+                continue;
+            }
+        }
+        let cid = st
+            .compobjid
+            .or(st.tournamentid)
+            .or(st.competitionid)
+            .or(st.compid)
+            .or(st.leagueid)
+            .unwrap_or(0);
+        let cname = payload
+            .comp_names
+            .get(&cid.to_string())
+            .cloned()
+            .unwrap_or_else(|| {
+                if cid > 0 {
+                    format!("Competición #{cid}")
+                } else {
+                    "Competición".to_string()
+                }
+            });
+        let pname = name_map
+            .get(&st.playerid)
+            .cloned()
+            .unwrap_or_else(|| format!("Jugador #{}", st.playerid));
+        samples.push(StatSampleInput {
+            ea_player_id: st.playerid,
+            player_name: pname,
+            position_id: pos_map.get(&st.playerid).copied(),
+            comp_id: cid,
+            comp_name: cname,
+            apps: st.app.unwrap_or(0),
+            goals: st.goals.unwrap_or(0),
+            assists: st.assists.unwrap_or(0),
+            yellow_cards: st.yellow.unwrap_or(0),
+            red_cards: st.red.unwrap_or(0),
+            clean_sheets: st.clean_sheets.or(st.cleansheets).unwrap_or(0),
+            saves: st.saves.unwrap_or(0),
+            motm: st.motm.unwrap_or(0),
+            avg_sum: st.avg.unwrap_or(0.0),
+            goals_conceded: st.goals_conceded.unwrap_or(0),
+        });
+    }
+
+    let team_name = payload
+        .user_team_name
+        .as_deref()
+        .unwrap_or("Mi Club");
+    process_stat_samples_diff(
+        conn,
+        season_label,
+        d_int,
+        &d_str,
+        team_name,
+        "match_result",
+        &samples,
+        None,
+    )?;
+
+    // Si POST_MATCH_REPORTS_DISPLAYED llega unos ms después con minutos recién escritos en pmrh,
+    // actualizar minutos/nota/posición en played_match_players sin duplicar goles/asistencias.
+    if !payload.match_minutes.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt_u = tx.prepare(
+                "UPDATE played_match_players
+                 SET minutes_played = CASE WHEN minutes_played <= 0 THEN ?1 ELSE MAX(minutes_played, ?1) END,
+                     rating = COALESCE(rating, ?2),
+                     position_id = COALESCE(position_id, ?3)
+                 WHERE ea_player_id = ?4
+                   AND match_id IN (
+                       SELECT id FROM played_matches
+                       WHERE season_label = ?5 AND match_date_int = ?6
+                   )",
+            )?;
+            for m in &payload.match_minutes {
+                let row_d = m.date_int.filter(|&v| v > 0).unwrap_or(d_int);
+                if row_d > 0 && m.minsplayed > 0 {
+                    let _ = stmt_u.execute(rusqlite::params![
+                        m.minsplayed,
+                        m.rating,
+                        m.position,
+                        m.playerid,
+                        season_label,
+                        row_d,
+                    ]);
+                }
+            }
+        }
+        tx.commit()?;
+    }
+
+    if d_int > 0 {
+        if let Some(detail) = &payload.match_detail {
+            let _ = conn.execute(
+                "UPDATE played_matches
+                 SET possession_home = COALESCE(?1, possession_home),
+                     shots_home = COALESCE(?2, shots_home),
+                     shots_away = COALESCE(?3, shots_away),
+                     shots_on_target_home = COALESCE(?4, shots_on_target_home),
+                     shots_on_target_away = COALESCE(?5, shots_on_target_away)
+                 WHERE season_label = ?6 AND match_date_int = ?7",
+                rusqlite::params![
+                    detail.home_possession.map(|v| v.clamp(0.0, 100.0)),
+                    detail.home_shots.map(|v| v.max(0)),
+                    detail.away_shots.map(|v| v.max(0)),
+                    detail.home_shots_on_target.map(|v| v.max(0)),
+                    detail.away_shots_on_target.map(|v| v.max(0)),
+                    season_label,
+                    d_int,
+                ],
+            );
+        }
+        for ev in &payload.events {
+            if !matches!(
+                ev.event_type.as_str(),
+                "goal" | "assist" | "save" | "motm" | "yellow" | "red" | "substitution"
+            ) {
+                continue;
+            }
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO match_events (
+                    season_label, match_date_int, comp_name, home_team_name, away_team_name,
+                    minute, event_type, ea_player_id, player_name, team_name, detail
+                 ) VALUES (?1, ?2, '', '', '', ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    season_label,
+                    d_int,
+                    ev.minute.map(|m| m.clamp(0, 130)),
+                    ev.event_type,
+                    ev.ea_player_id,
+                    ev.player_name,
+                    ev.team_name,
+                    ev.detail,
+                ],
+            );
+        }
+        // Resumen automático post-partido en el buzón (una vez por fecha)
+        if let Ok((home_name, away_name, ug, og, comp_name)) = conn.query_row(
+            "SELECT home_team_name, away_team_name, user_goals, opp_goals, comp_name
+             FROM played_matches
+             WHERE season_label = ?1 AND match_date_int = ?2 AND user_goals IS NOT NULL
+             ORDER BY comp_id DESC LIMIT 1",
+            rusqlite::params![season_label, d_int],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        ) {
+            if let (Some(ug), Some(og)) = (ug, og) {
+                let subject = format!("Resumen post-partido: {home_name} {ug}-{og} {away_name}");
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM inbox_messages WHERE category = 'match_summary' AND subject = ?1",
+                        [&subject],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if exists == 0 {
+                    let _ = conn.execute(
+                        "INSERT INTO inbox_messages (
+                            in_game_date, category, sender_name, sender_team_id,
+                            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                         ) VALUES (?1, 'match_summary', 'Cuerpo técnico', NULL, NULL, NULL, ?2, ?3, '{}', 'unread', 0)",
+                        rusqlite::params![
+                            d_str,
+                            subject,
+                            format!("{comp_name}: {home_name} {ug}-{og} {away_name}. Revisa el acta en Calendario para onces, minutos y notas."),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    query_played_matches_inner(conn, None)
+}
+
+#[tauri::command]
+pub fn sync_played_matches_from_state(
+    state: State<'_, AppState>,
+    season_label: String,
+    user_team_name: String,
+    career_date: Option<bridge::CareerDate>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+    fixtures: Vec<bridge::LiveFixture>,
+) -> Result<Vec<PlayedMatchRow>, AppError> {
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+    sync_played_matches_from_state_inner(
+        conn,
+        &season_label,
+        &user_team_name,
+        career_date.as_ref(),
+        &squad,
+        &fixtures,
+    )
+}
+
+#[tauri::command]
+pub fn record_match_result_payload(
+    state: State<'_, AppState>,
+    season_label: String,
+    payload: MatchResultPayload,
+) -> Result<Vec<PlayedMatchRow>, AppError> {
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+    record_match_result_payload_inner(conn, &season_label, &payload)
+}
+
+#[tauri::command]
+pub fn list_played_matches(
+    state: State<'_, AppState>,
+    season_label: Option<String>,
+) -> Result<Vec<PlayedMatchRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    query_played_matches_inner(conn, season_label.as_deref())
+}
+
+#[tauri::command]
+pub fn get_player_match_minutes_history(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    season_label: Option<String>,
+) -> Result<Vec<PlayerMatchMinuteRecord>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let sql = if season_label.is_some() {
+        "SELECT pmm.match_date_int, pmm.minsplayed, pmm.rating, pmm.position_id,
+                pm.comp_id, pm.comp_name, pm.user_goals, pm.opp_goals
+         FROM player_match_minutes pmm
+         LEFT JOIN played_matches pm
+           ON pm.id = (
+               SELECT id FROM played_matches
+               WHERE season_label = pmm.season_label
+                 AND match_date_int = pmm.match_date_int
+               ORDER BY comp_id DESC, id DESC LIMIT 1
+           )
+         WHERE pmm.ea_player_id = ?1 AND pmm.season_label = ?2
+         ORDER BY pmm.match_date_int DESC"
+    } else {
+        "SELECT pmm.match_date_int, pmm.minsplayed, pmm.rating, pmm.position_id,
+                pm.comp_id, pm.comp_name, pm.user_goals, pm.opp_goals
+         FROM player_match_minutes pmm
+         LEFT JOIN played_matches pm
+           ON pm.id = (
+               SELECT id FROM played_matches
+               WHERE season_label = pmm.season_label
+                 AND match_date_int = pmm.match_date_int
+               ORDER BY comp_id DESC, id DESC LIMIT 1
+           )
+         WHERE pmm.ea_player_id = ?1
+         ORDER BY pmm.match_date_int DESC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| {
+        let d_int: i64 = r.get(0)?;
+        let ug: Option<i64> = r.get(6)?;
+        let og: Option<i64> = r.get(7)?;
+        let score_label = match (ug, og) {
+            (Some(u), Some(o)) => Some(format!("{u} - {o}")),
+            _ => None,
+        };
+        Ok(PlayerMatchMinuteRecord {
+            match_date_int: d_int,
+            match_date: format_date_int_es(d_int),
+            minsplayed: r.get(1)?,
+            rating: r.get(2)?,
+            position_id: r.get(3)?,
+            comp_id: r.get(4)?,
+            comp_name: r.get(5)?,
+            score_label,
+        })
+    };
+    let mut out = Vec::new();
+    if let Some(sl) = season_label.as_deref() {
+        for row in stmt.query_map(rusqlite::params![ea_player_id, sl], map_row)?.flatten() {
+            out.push(row);
+        }
+    } else {
+        for row in stmt.query_map(rusqlite::params![ea_player_id], map_row)?.flatten() {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TalkResult {
+    pub message: String,
+    pub morale_delta: i64,
+    pub reply: String,
+    pub outcome: String, // positive|neutral|negative|blocked
+    pub context_note: String,
+    pub promise_target_minutes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TalkDeltaRow {
+    pub ea_player_id: i64,
+    pub morale_delta: i64,
+    pub days_ago: i64,
+    pub talk_type: String,
+    pub in_game_date: String,
+}
+
+/// Deltas de charlas recientes para la moral efectiva Touchline en la UI
+/// (decaimiento vida media ~14 días, tope ±15; no se escribe al juego).
+#[tauri::command]
+pub fn list_talk_deltas(
+    state: State<'_, AppState>,
+    in_game_date: String,
+) -> Result<Vec<TalkDeltaRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT ea_player_id, morale_delta, talk_type, in_game_date, outcome
+         FROM player_talks ORDER BY id DESC LIMIT 300",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for (pid, delta, ttype, date, outcome) in rows.flatten() {
+        let days_ago = crate::engine::inbox::days_between_dd_mm_yyyy(&date, &in_game_date)
+            .unwrap_or(999);
+        // in_progress (delta 0) también cuenta para el enfriamiento en la UI.
+        if (0..=90).contains(&days_ago) && (delta != 0 || outcome == "in_progress") {
+            out.push(TalkDeltaRow {
+                ea_player_id: pid,
+                morale_delta: delta,
+                days_ago,
+                talk_type: ttype,
+                in_game_date: date,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Hablar con el jugador: el frontend pasa el LiveSquadPlayer completo (y la
+/// plantilla) y Rust extrae el contexto (forma, minutos, rol, lesión,
+/// transferible, promesa). Enfriamiento 7 días cualquier charla / 14 mismo
+/// tipo; rendimientos decrecientes; delta consumido en moral efectiva.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn talk_to_player(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    player_name: String,
+    talk_type: String,
+    in_game_date: String,
+    player: Option<bridge::LiveSquadPlayer>,
+    squad: Option<Vec<bridge::LiveSquadPlayer>>,
+) -> Result<TalkResult, AppError> {
+    if ea_player_id <= 0 {
+        return Err(AppError::Message("Jugador no válido".to_string()));
+    }
+    if !matches!(
+        talk_type.as_str(),
+        "motivate" | "praise" | "warn" | "promise_minutes" | "discuss_exit"
+    ) {
+        return Err(AppError::Message(format!(
+            "Tipo de charla no válido: {talk_type}"
+        )));
+    }
+    let live = player.or_else(|| {
+        squad
+            .as_ref()
+            .and_then(|sq| sq.iter().find(|p| p.playerid == ea_player_id).cloned())
+    });
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    // Historial de charlas: enfriamiento + rendimientos decrecientes.
+    let mut last_any: Option<i64> = None;
+    let mut last_same: Option<i64> = None;
+    let mut prior_30d = 0_i64;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT talk_type, in_game_date FROM player_talks WHERE ea_player_id = ?1 ORDER BY id DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([ea_player_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (ttype, date) in rows.flatten() {
+                if let Some(days) =
+                    crate::engine::inbox::days_between_dd_mm_yyyy(&date, &in_game_date)
+                {
+                    if days < 0 {
+                        continue;
+                    }
+                    if last_any.is_none() {
+                        last_any = Some(days);
+                    }
+                    if ttype == talk_type && last_same.is_none() {
+                        last_same = Some(days);
+                    }
+                    if days <= 30 {
+                        prior_30d += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(reason) = crate::engine::talks::cooldown_block(last_any, last_same) {
+        return Ok(TalkResult {
+            message: format!("Charla en enfriamiento con {player_name}"),
+            morale_delta: 0,
+            reply: reason.clone(),
+            outcome: "blocked".to_string(),
+            context_note: reason,
+            promise_target_minutes: None,
+        });
+    }
+
+    let (injured_severe, injured_any): (bool, bool) = conn
+        .query_row(
+            "SELECT
+                COALESCE(MAX(CASE WHEN severity = 'severe' THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM player_injuries WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? > 0)),
+        )
+        .unwrap_or((false, false));
+    let has_active_promise: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+
+    let current_year: i64 = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+    let ctx = match &live {
+        Some(p) => crate::engine::talks::context_from_player(
+            p,
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+        ),
+        None => crate::engine::talks::TalkContext {
+            player_name: player_name.clone(),
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+            ..Default::default()
+        },
+    };
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        &in_game_date,
+        (ea_player_id as u64) ^ crate::engine::rng::hash_str(&talk_type),
+    );
+    let outcome = crate::engine::talks::evaluate_talk(&ctx, &talk_type, prior_30d, seed);
+    if outcome.outcome == "blocked" {
+        let reason = outcome
+            .blocked_reason
+            .clone()
+            .unwrap_or_else(|| "Charla no disponible ahora.".to_string());
+        return Ok(TalkResult {
+            message: format!("No puedes tener esta charla con {player_name} ahora"),
+            morale_delta: 0,
+            reply: reason.clone(),
+            outcome: "blocked".to_string(),
+            context_note: if outcome.context_note.is_empty() {
+                reason
+            } else {
+                outcome.context_note.clone()
+            },
+            promise_target_minutes: None,
+        });
+    }
+
+    let subject = match talk_type.as_str() {
+        "motivate" => format!("Charla motivadora con {player_name}"),
+        "praise" => format!("Felicitas a {player_name} por su rendimiento"),
+        "warn" => format!("Advertencia a {player_name}"),
+        "promise_minutes" => format!("Promesa de minutos a {player_name}"),
+        _ => format!("Hablas de su futuro con {player_name}"),
+    };
+    conn.execute(
+        "INSERT INTO player_talks (ea_player_id, player_name, talk_type, in_game_date, morale_delta, message, outcome, context_note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![
+            ea_player_id,
+            player_name,
+            talk_type,
+            in_game_date,
+            outcome.morale_delta,
+            outcome.reply,
+            outcome.outcome,
+            outcome.context_note,
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'player_talk', ?2, NULL, ?3, ?2, ?4, ?5, ?6, 'unread', 0)",
+        rusqlite::params![
+            in_game_date,
+            player_name,
+            ea_player_id,
+            subject,
+            outcome.reply,
+            serde_json::json!({
+                "talk_type": talk_type,
+                "morale_delta": outcome.morale_delta,
+                "outcome": outcome.outcome,
+                "context_note": outcome.context_note,
+            })
+            .to_string(),
+        ],
+    )?;
+    if talk_type == "promise_minutes" {
+        if let Some(target) = outcome.promise_target_minutes {
+            let baseline_minutes = live
+                .as_ref()
+                .and_then(|p| p.minutes_played)
+                .unwrap_or_else(|| {
+                    crate::engine::valuation::estimate_minutes(
+                        live.as_ref().and_then(|p| p.apps).unwrap_or(0),
+                    )
+                });
+            let baseline_matches = live.as_ref().and_then(|p| p.apps).unwrap_or(0);
+            let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
+            conn.execute(
+                "INSERT INTO player_promises (
+                    ea_player_id, player_name, promise_type, baseline_minutes,
+                    baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+                 ) VALUES (?1, ?2, 'minutes', ?3, ?4, ?5, ?6, ?7, 'active', '')",
+                rusqlite::params![
+                    ea_player_id,
+                    player_name,
+                    baseline_minutes.max(0),
+                    baseline_matches.max(0),
+                    target,
+                    in_game_date,
+                    deadline,
+                ],
+            )?;
+        }
+    }
+    Ok(TalkResult {
+        message: subject,
+        morale_delta: outcome.morale_delta,
+        reply: outcome.reply.clone(),
+        outcome: outcome.outcome.clone(),
+        context_note: outcome.context_note.clone(),
+        promise_target_minutes: outcome.promise_target_minutes,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClauseStayResult {
+    pub stays: bool,
+    pub outcome: String,
+    pub morale_delta: i64,
+    pub reply: String,
+    pub context_note: String,
+    pub stay_score: i64,
+    pub new_clause: i64,
+    pub message: String,
+}
+
+/// Cláusula pagada: el club no puede bloquear la salida, pero el mánager
+/// puede hablar con el jugador y ofrecerle renovar ahora o prometerle la
+/// renovación. Reutiliza charlas (player_talks + moral efectiva), promesas
+/// (player_promises tipo 'renewal'), Buzón y Noticias; sin sistemas nuevos.
+/// Tirada determinista por carrera+jugador+comprador+cláusula: repetir la
+/// misma oferta no rerollea y mejorarla solo puede ayudar.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn convince_player_to_stay(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    player_name: String,
+    in_game_date: String,
+    season_label: String,
+    user_team_name: String,
+    buyer_team_id: i64,
+    buyer_team_name: String,
+    buyer_ovr: Option<i64>,
+    user_team_ovr: Option<i64>,
+    clause_fee: i64,
+    offer_kind: String,
+    offered_wage: i64,
+    offered_years: i64,
+    new_clause: i64,
+    player: Option<bridge::LiveSquadPlayer>,
+    squad: Option<Vec<bridge::LiveSquadPlayer>>,
+) -> Result<ClauseStayResult, AppError> {
+    if ea_player_id <= 0 || clause_fee <= 0 || offered_wage <= 0 {
+        return Err(AppError::Message("Oferta de retención no válida".to_string()));
+    }
+    if !matches!(offer_kind.as_str(), "renewal" | "promise_renewal") {
+        return Err(AppError::Message(format!("Tipo de oferta no válido: {offer_kind}")));
+    }
+    let offered_years = offered_years.clamp(1, 6);
+    let new_clause = new_clause.max(clause_fee);
+    let live = player.or_else(|| {
+        squad
+            .as_ref()
+            .and_then(|sq| sq.iter().find(|p| p.playerid == ea_player_id).cloned())
+    });
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    let (injured_severe, injured_any): (bool, bool) = conn
+        .query_row(
+            "SELECT
+                COALESCE(MAX(CASE WHEN severity = 'severe' THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM player_injuries WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? > 0)),
+        )
+        .unwrap_or((false, false));
+    let has_active_promise: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    let current_year: i64 = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+    let ctx = match &live {
+        Some(p) => crate::engine::talks::context_from_player(
+            p,
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+        ),
+        None => crate::engine::talks::TalkContext {
+            player_name: player_name.clone(),
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+            ..Default::default()
+        },
+    };
+    let offer = crate::engine::talks::ClauseStayOffer {
+        kind: offer_kind.clone(),
+        offered_wage,
+        offered_years,
+        new_clause,
+        clause_fee,
+        buyer_name: buyer_team_name.clone(),
+        buyer_ovr,
+        user_team_ovr,
+    };
+    // Sin fecha ni salario en la semilla: anti-reroll y monotonía.
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        "clause-stay",
+        (ea_player_id as u64)
+            ^ ((buyer_team_id as u64).wrapping_mul(0x9E37_79B9))
+            ^ (clause_fee as u64),
+    );
+    let outcome = crate::engine::talks::evaluate_clause_stay(&ctx, &offer, seed);
+    let renewed = outcome.stays && offer_kind == "renewal";
+    let subject = if outcome.stays {
+        if renewed {
+            format!("{player_name} renueva y se queda pese a la cláusula pagada")
+        } else {
+            format!("{player_name} se queda con promesa de renovación")
+        }
+    } else {
+        format!("{player_name} rechaza quedarse y sale por su cláusula")
+    };
+    conn.execute(
+        "INSERT INTO player_talks (ea_player_id, player_name, talk_type, in_game_date, morale_delta, message, outcome, context_note)
+         VALUES (?1, ?2, 'clause_stay', ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            ea_player_id,
+            player_name,
+            in_game_date,
+            outcome.morale_delta,
+            outcome.reply,
+            outcome.outcome,
+            outcome.context_note,
+        ],
+    )?;
+    let talk_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'clause_stay', ?2, ?3, ?4, ?2, ?5, ?6, ?7, 'unread', ?8)",
+        rusqlite::params![
+            in_game_date,
+            player_name,
+            buyer_team_id,
+            ea_player_id,
+            subject,
+            outcome.reply,
+            serde_json::json!({
+                "talk_type": "clause_stay",
+                "offer_kind": offer_kind,
+                "stays": outcome.stays,
+                "stay_score": outcome.stay_score,
+                "clause_fee": clause_fee,
+                "buyer_team_name": buyer_team_name,
+                "offered_wage": offered_wage,
+                "offered_years": offered_years,
+                "new_clause": outcome.new_clause,
+                "morale_delta": outcome.morale_delta,
+                "context_note": outcome.context_note,
+            })
+            .to_string(),
+            if outcome.stays { 0 } else { 1 },
+        ],
+    )?;
+    if outcome.stays && offer_kind == "promise_renewal" {
+        // Promesa registrada (90 días): se cumple al renovar de verdad.
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = 'renewal' AND status = 'active'",
+                [ea_player_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
+            conn.execute(
+                "INSERT INTO player_promises (
+                    ea_player_id, player_name, promise_type, baseline_minutes,
+                    baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+                 ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
+                rusqlite::params![ea_player_id, player_name, in_game_date, deadline],
+            )?;
+        }
+    }
+    insert_news_draft(
+        conn,
+        &crate::engine::news::clause_stay_news(
+            &season_label,
+            &in_game_date,
+            ea_player_id,
+            &player_name,
+            &user_team_name,
+            &buyer_team_name,
+            clause_fee,
+            outcome.stays,
+            renewed,
+            Some(talk_id),
+        ),
+    );
+    Ok(ClauseStayResult {
+        stays: outcome.stays,
+        outcome: outcome.outcome.clone(),
+        morale_delta: outcome.morale_delta,
+        reply: outcome.reply.clone(),
+        context_note: outcome.context_note.clone(),
+        stay_score: outcome.stay_score,
+        new_clause: outcome.new_clause,
+        message: subject,
+    })
+}
+
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversationView {
+    pub session_id: i64,
+    pub player_name: String,
+    pub topic: String,
+    pub turn: i64,
+    pub total_turns: i64,
+    pub mood: String,
+    pub transcript: Vec<crate::engine::talks::ConversationLine>,
+    pub options: Vec<crate::engine::talks::ConversationOption>,
+    pub blocked_reason: Option<String>,
+    pub resolution: Option<crate::engine::talks::ConversationResolution>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClauseConversationInput {
+    pub buyer_team_id: i64,
+    pub buyer_team_name: String,
+    pub buyer_ovr: Option<i64>,
+    pub user_team_ovr: Option<i64>,
+    pub clause_fee: i64,
+    pub offer_kind: String,
+    pub offered_wage: i64,
+    pub offered_years: i64,
+    pub new_clause: i64,
+}
+
+fn conversation_view(
+    session_id: i64,
+    player_name: &str,
+    state: &crate::engine::talks::ConversationState,
+) -> ConversationView {
+    ConversationView {
+        session_id,
+        player_name: player_name.to_string(),
+        topic: state.topic.clone(),
+        turn: state.turn,
+        total_turns: crate::engine::talks::CONVERSATION_TURNS,
+        mood: crate::engine::talks::conversation_mood(state).to_string(),
+        transcript: state.transcript.clone(),
+        options: crate::engine::talks::conversation_options(state),
+        blocked_reason: None,
+        resolution: state.resolution.clone(),
+    }
+}
+
+fn blocked_conversation_view(player_name: &str, topic: &str, reason: String) -> ConversationView {
+    ConversationView {
+        session_id: 0,
+        player_name: player_name.to_string(),
+        topic: topic.to_string(),
+        turn: 0,
+        total_turns: crate::engine::talks::CONVERSATION_TURNS,
+        mood: "neutral".to_string(),
+        transcript: Vec::new(),
+        options: Vec::new(),
+        blocked_reason: Some(reason),
+        resolution: None,
+    }
+}
+
+fn build_talk_context(
+    conn: &Connection,
+    ea_player_id: i64,
+    player_name: &str,
+    in_game_date: &str,
+    live: &Option<bridge::LiveSquadPlayer>,
+) -> crate::engine::talks::TalkContext {
+    let (injured_severe, injured_any): (bool, bool) = conn
+        .query_row(
+            "SELECT
+                COALESCE(MAX(CASE WHEN severity = 'severe' THEN 1 ELSE 0 END), 0),
+                COUNT(*)
+             FROM player_injuries WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? > 0)),
+        )
+        .unwrap_or((false, false));
+    let has_active_promise: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            [ea_player_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    let current_year: i64 = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+    match live {
+        Some(p) => crate::engine::talks::context_from_player(
+            p,
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+        ),
+        None => crate::engine::talks::TalkContext {
+            player_name: player_name.to_string(),
+            current_year,
+            injured_severe,
+            injured_any,
+            has_active_promise,
+            ..Default::default()
+        },
+    }
+}
+
+/// Inicia (o reanuda) una conversación con decisiones con un jugador.
+/// La sesión vive en `player_talks` (outcome='in_progress', estado en
+/// `transcript_json`): abandonar y volver reanuda la misma conversación,
+/// sin reroll. Enfriamientos y bloqueos igual que la charla clásica.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn start_player_conversation(
+    state: State<'_, AppState>,
+    ea_player_id: i64,
+    player_name: String,
+    topic: String,
+    in_game_date: String,
+    player: Option<bridge::LiveSquadPlayer>,
+    squad: Option<Vec<bridge::LiveSquadPlayer>>,
+    clause: Option<ClauseConversationInput>,
+) -> Result<ConversationView, AppError> {
+    if ea_player_id <= 0 {
+        return Err(AppError::Message("Jugador no válido".to_string()));
+    }
+    if !matches!(
+        topic.as_str(),
+        "motivate" | "praise" | "warn" | "promise_minutes" | "discuss_exit" | "clause_stay"
+    ) {
+        return Err(AppError::Message(format!("Tema de conversación no válido: {topic}")));
+    }
+    if topic == "clause_stay" {
+        let c = clause
+            .as_ref()
+            .ok_or_else(|| AppError::Message("Faltan los datos de la cláusula".to_string()))?;
+        if c.clause_fee <= 0 || c.offered_wage <= 0 {
+            return Err(AppError::Message("Oferta de retención no válida".to_string()));
+        }
+        if !matches!(c.offer_kind.as_str(), "renewal" | "promise_renewal") {
+            return Err(AppError::Message(format!("Tipo de oferta no válido: {}", c.offer_kind)));
+        }
+    }
+    let live = player.or_else(|| {
+        squad
+            .as_ref()
+            .and_then(|sq| sq.iter().find(|p| p.playerid == ea_player_id).cloned())
+    });
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+
+    // Historial: enfriamiento, rendimientos decrecientes y sesiones previas.
+    let mut last_any: Option<i64> = None;
+    let mut last_same: Option<i64> = None;
+    let mut prior_30d = 0_i64;
+    let mut sessions: Vec<(i64, String, String, String)> = Vec::new(); // id, talk_type, outcome, transcript_json
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, talk_type, in_game_date, outcome, transcript_json
+         FROM player_talks WHERE ea_player_id = ?1 ORDER BY id DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([ea_player_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            for (id, ttype, date, outcome, transcript_json) in rows.flatten() {
+                if !transcript_json.is_empty() {
+                    sessions.push((id, ttype.clone(), outcome, transcript_json));
+                }
+                if let Some(days) =
+                    crate::engine::inbox::days_between_dd_mm_yyyy(&date, &in_game_date)
+                {
+                    if days < 0 {
+                        continue;
+                    }
+                    if last_any.is_none() {
+                        last_any = Some(days);
+                    }
+                    if ttype == topic && last_same.is_none() {
+                        last_same = Some(days);
+                    }
+                    if days <= 30 {
+                        prior_30d += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reanudar sesión en curso (mismo tema; en cláusula, mismo comprador y
+    // misma cláusula) o devolver la ya resuelta de cláusula si la oferta no
+    // mejora: nada de reroll abandonando la conversación.
+    for (id, ttype, outcome, transcript_json) in &sessions {
+        if *ttype != topic {
+            continue;
+        }
+        let Ok(prev) =
+            serde_json::from_str::<crate::engine::talks::ConversationState>(transcript_json)
+        else {
+            continue;
+        };
+        if topic == "clause_stay" {
+            let c = clause.as_ref().expect("cláusula validada");
+            let same_clause = prev.buyer_team_id == Some(c.buyer_team_id)
+                && prev
+                    .clause_offer
+                    .as_ref()
+                    .map(|o| o.clause_fee == c.clause_fee)
+                    .unwrap_or(false);
+            if !same_clause {
+                continue;
+            }
+            if outcome == "in_progress" {
+                return Ok(conversation_view(*id, &player_name, &prev));
+            }
+            if prev.resolution.as_ref().and_then(|r| r.stays) == Some(true) {
+                return Ok(conversation_view(*id, &player_name, &prev));
+            }
+            // Resuelta y se va: solo se puede reintentar mejorando la oferta.
+            let old = prev.clause_offer.as_ref().expect("oferta previa");
+            let better = c.offered_wage > old.offered_wage
+                || (c.offer_kind == "renewal" && old.kind == "promise_renewal");
+            if !better {
+                return Ok(conversation_view(*id, &player_name, &prev));
+            }
+            break;
+        } else if outcome == "in_progress" {
+            return Ok(conversation_view(*id, &player_name, &prev));
+        }
+    }
+
+    if topic != "clause_stay" {
+        if let Some(reason) = crate::engine::talks::cooldown_block(last_any, last_same) {
+            return Ok(blocked_conversation_view(&player_name, &topic, reason));
+        }
+    }
+
+    let ctx = build_talk_context(conn, ea_player_id, &player_name, &in_game_date, &live);
+    if topic == "promise_minutes" {
+        if ctx.has_active_promise {
+            return Ok(blocked_conversation_view(
+                &player_name,
+                &topic,
+                "Ya tiene una promesa activa; cúmplela antes de prometer otra.".to_string(),
+            ));
+        }
+        if ctx.injured_severe {
+            return Ok(blocked_conversation_view(
+                &player_name,
+                &topic,
+                "Está de baja grave: no puedes prometerle minutos ahora.".to_string(),
+            ));
+        }
+    }
+
+    let (clause_offer, buyer_team_id, seed) = if topic == "clause_stay" {
+        let c = clause.as_ref().expect("cláusula validada");
+        let offer = crate::engine::talks::ClauseStayOffer {
+            kind: c.offer_kind.clone(),
+            offered_wage: c.offered_wage,
+            offered_years: c.offered_years.clamp(1, 6),
+            new_clause: c.new_clause.max(c.clause_fee),
+            clause_fee: c.clause_fee,
+            buyer_name: c.buyer_team_name.clone(),
+            buyer_ovr: c.buyer_ovr,
+            user_team_ovr: c.user_team_ovr,
+        };
+        // Misma semilla anti-reroll que convince_player_to_stay.
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            "clause-stay",
+            (ea_player_id as u64)
+                ^ ((c.buyer_team_id as u64).wrapping_mul(0x9E37_79B9))
+                ^ (c.clause_fee as u64),
+        );
+        (Some(offer), Some(c.buyer_team_id), seed)
+    } else {
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            &in_game_date,
+            (ea_player_id as u64) ^ crate::engine::rng::hash_str(&topic),
+        );
+        (None, None, seed)
+    };
+    let baseline_minutes = live
+        .as_ref()
+        .and_then(|p| p.minutes_played)
+        .unwrap_or_else(|| {
+            crate::engine::valuation::estimate_minutes(
+                live.as_ref().and_then(|p| p.apps).unwrap_or(0),
+            )
+        })
+        .max(0);
+    let baseline_matches = live.as_ref().and_then(|p| p.apps).unwrap_or(0).max(0);
+    let conv = crate::engine::talks::new_conversation(
+        &topic,
+        ctx,
+        prior_30d,
+        seed,
+        clause_offer,
+        buyer_team_id,
+        baseline_minutes,
+        baseline_matches,
+    );
+    conn.execute(
+        "INSERT INTO player_talks (ea_player_id, player_name, talk_type, in_game_date, morale_delta, message, outcome, context_note, transcript_json)
+         VALUES (?1, ?2, ?3, ?4, 0, '', 'in_progress', '', ?5)",
+        rusqlite::params![
+            ea_player_id,
+            player_name,
+            topic,
+            in_game_date,
+            serde_json::to_string(&conv).unwrap_or_default(),
+        ],
+    )?;
+    let session_id = conn.last_insert_rowid();
+    Ok(conversation_view(session_id, &player_name, &conv))
+}
+
+/// Responde a la decisión actual de la conversación. Al resolver (tercera
+/// decisión) aplica consecuencias una sola vez: moral efectiva vía
+/// player_talks, Buzón, promesas y, en cláusula, noticia. Repetir la
+/// llamada sobre una sesión resuelta devuelve el mismo resultado.
+#[tauri::command]
+pub fn reply_player_conversation(
+    state: State<'_, AppState>,
+    session_id: i64,
+    option_id: String,
+    in_game_date: String,
+    season_label: String,
+    user_team_name: String,
+) -> Result<ConversationView, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (ea_player_id, player_name, _talk_type, outcome, transcript_json): (
+        i64,
+        String,
+        String,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT ea_player_id, player_name, talk_type, outcome, transcript_json
+             FROM player_talks WHERE id = ?1",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )
+        .map_err(|_| AppError::Message("Conversación no encontrada".to_string()))?;
+    let conv: crate::engine::talks::ConversationState = serde_json::from_str(&transcript_json)
+        .map_err(|_| AppError::Message("Conversación corrupta o de una versión anterior".to_string()))?;
+    if outcome != "in_progress" || conv.resolution.is_some() {
+        return Ok(conversation_view(session_id, &player_name, &conv));
+    }
+    let conv = crate::engine::talks::conversation_reply(conv, &option_id)
+        .map_err(AppError::Message)?;
+    let transcript_json = serde_json::to_string(&conv).unwrap_or_default();
+    let Some(resolution) = conv.resolution.clone() else {
+        conn.execute(
+            "UPDATE player_talks SET transcript_json = ?1 WHERE id = ?2",
+            rusqlite::params![transcript_json, session_id],
+        )?;
+        return Ok(conversation_view(session_id, &player_name, &conv));
+    };
+
+    // Resolución: consecuencias una sola vez sobre la misma fila.
+    conn.execute(
+        "UPDATE player_talks
+         SET morale_delta = ?1, message = ?2, outcome = ?3, context_note = ?4, transcript_json = ?5
+         WHERE id = ?6 AND outcome = 'in_progress'",
+        rusqlite::params![
+            resolution.morale_delta,
+            resolution.reply,
+            resolution.outcome,
+            resolution.context_note,
+            transcript_json,
+            session_id,
+        ],
+    )?;
+    let is_clause = conv.topic == "clause_stay";
+    let offer = conv.clause_offer.clone();
+    let subject = if is_clause {
+        let o = offer.as_ref().expect("oferta de cláusula");
+        if resolution.stays == Some(true) {
+            if o.kind == "renewal" {
+                format!("{player_name} renueva y se queda pese a la cláusula pagada")
+            } else {
+                format!("{player_name} se queda con promesa de renovación")
+            }
+        } else {
+            format!("{player_name} rechaza quedarse y sale por su cláusula")
+        }
+    } else {
+        match conv.topic.as_str() {
+            "motivate" => format!("Conversación motivadora con {player_name}"),
+            "praise" => format!("Felicitas a {player_name} por su rendimiento"),
+            "warn" => format!("Advertencia a {player_name}"),
+            "promise_minutes" => format!("Promesa de minutos a {player_name}"),
+            _ => format!("Hablas de su futuro con {player_name}"),
+        }
+    };
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6, ?7, ?8, 'unread', ?9)",
+        rusqlite::params![
+            in_game_date,
+            if is_clause { "clause_stay" } else { "player_talk" },
+            player_name,
+            conv.buyer_team_id,
+            ea_player_id,
+            subject,
+            resolution.reply,
+            serde_json::json!({
+                "talk_type": conv.topic,
+                "morale_delta": resolution.morale_delta,
+                "outcome": resolution.outcome,
+                "context_note": resolution.context_note,
+                "rapport": conv.rapport,
+                "choices": conv.choices,
+                "transcript": conv.transcript,
+                "stays": resolution.stays,
+                "stay_score": resolution.stay_score,
+                "offer_kind": offer.as_ref().map(|o| o.kind.clone()),
+                "clause_fee": offer.as_ref().map(|o| o.clause_fee),
+                "buyer_team_name": offer.as_ref().map(|o| o.buyer_name.clone()),
+                "offered_wage": offer.as_ref().map(|o| o.offered_wage),
+                "offered_years": offer.as_ref().map(|o| o.offered_years),
+                "new_clause": resolution.new_clause,
+            })
+            .to_string(),
+            if is_clause && resolution.stays != Some(true) { 1 } else { 0 },
+        ],
+    )?;
+    if let Some(target) = resolution.promise_target_minutes {
+        let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
+        conn.execute(
+            "INSERT INTO player_promises (
+                ea_player_id, player_name, promise_type, baseline_minutes,
+                baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+             ) VALUES (?1, ?2, 'minutes', ?3, ?4, ?5, ?6, ?7, 'active', '')",
+            rusqlite::params![
+                ea_player_id,
+                player_name,
+                conv.baseline_minutes,
+                conv.baseline_matches,
+                target,
+                in_game_date,
+                deadline,
+            ],
+        )?;
+    }
+    if is_clause {
+        let o = offer.as_ref().expect("oferta de cláusula");
+        let stays = resolution.stays == Some(true);
+        if stays && o.kind == "promise_renewal" {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = 'renewal' AND status = 'active'",
+                    [ea_player_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
+                conn.execute(
+                    "INSERT INTO player_promises (
+                        ea_player_id, player_name, promise_type, baseline_minutes,
+                        baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+                     ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
+                    rusqlite::params![ea_player_id, player_name, in_game_date, deadline],
+                )?;
+            }
+        }
+        insert_news_draft(
+            conn,
+            &crate::engine::news::clause_stay_news(
+                &season_label,
+                &in_game_date,
+                ea_player_id,
+                &player_name,
+                &user_team_name,
+                &o.buyer_name,
+                o.clause_fee,
+                stays,
+                stays && o.kind == "renewal",
+                Some(session_id),
+            ),
+        );
+    }
+    Ok(conversation_view(session_id, &player_name, &conv))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonArchiveRow {
+    pub season_label: String,
+    pub user_team_name: String,
+    pub league_name: String,
+    pub league_pos: Option<i64>,
+    pub played: i64,
+    pub won: i64,
+    pub drawn: i64,
+    pub lost: i64,
+    pub gf: i64,
+    pub ga: i64,
+    pub pts: i64,
+    pub trophies: String,
+}
+
+/// Archiva (o actualiza) el resumen de una temporada. La UI lo llama
+/// automáticamente al detectar cambio de temporada y también manualmente.
+#[tauri::command]
+pub fn archive_season(
+    state: State<'_, AppState>,
+    row: SeasonArchiveRow,
+) -> Result<Vec<SeasonArchiveRow>, AppError> {
+    validate_season_label(&row.season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "INSERT INTO season_archive (
+            season_label, user_team_name, league_name, league_pos,
+            played, won, drawn, lost, gf, ga, pts, trophies, archived_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))
+         ON CONFLICT(season_label, user_team_name) DO UPDATE SET
+            league_name = excluded.league_name,
+            league_pos = COALESCE(excluded.league_pos, season_archive.league_pos),
+            played = MAX(season_archive.played, excluded.played),
+            won = MAX(season_archive.won, excluded.won),
+            drawn = MAX(season_archive.drawn, excluded.drawn),
+            lost = MAX(season_archive.lost, excluded.lost),
+            gf = MAX(season_archive.gf, excluded.gf),
+            ga = MAX(season_archive.ga, excluded.ga),
+            pts = MAX(season_archive.pts, excluded.pts),
+            trophies = CASE WHEN excluded.trophies != '' THEN excluded.trophies ELSE season_archive.trophies END,
+            archived_at = datetime('now')",
+        rusqlite::params![
+            row.season_label,
+            row.user_team_name,
+            row.league_name,
+            row.league_pos,
+            row.played.max(0),
+            row.won.max(0),
+            row.drawn.max(0),
+            row.lost.max(0),
+            row.gf.max(0),
+            row.ga.max(0),
+            row.pts.max(0),
+            row.trophies,
+        ],
+    )?;
+    list_season_archive_inner(conn)
+}
+
+fn list_season_archive_inner(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<SeasonArchiveRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT season_label, user_team_name, league_name, league_pos,
+                played, won, drawn, lost, gf, ga, pts, trophies
+         FROM season_archive ORDER BY season_label ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(SeasonArchiveRow {
+            season_label: r.get(0)?,
+            user_team_name: r.get(1)?,
+            league_name: r.get(2)?,
+            league_pos: r.get(3)?,
+            played: r.get(4)?,
+            won: r.get(5)?,
+            drawn: r.get(6)?,
+            lost: r.get(7)?,
+            gf: r.get(8)?,
+            ga: r.get(9)?,
+            pts: r.get(10)?,
+            trophies: r.get(11)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+#[tauri::command]
+pub fn list_season_archive(
+    state: State<'_, AppState>,
+) -> Result<Vec<SeasonArchiveRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_season_archive_inner(conn)
+}
+
+/// Avisos automáticos de sanción por acumulación: apercibidos con 4 amarillas
+/// (ciclo habitual de 5) y sancionados al llegar a múltiplos de 5.
+#[tauri::command]
+pub fn generate_sanction_alerts(
+    state: State<'_, AppState>,
+    squad: Vec<bridge::LiveSquadPlayer>,
+    in_game_date: String,
+) -> Result<usize, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut created = 0usize;
+    for p in &squad {
+        let yellows = p.yellow_cards.unwrap_or(0);
+        let (subject, body) = if yellows > 0 && yellows % 5 == 0 {
+            (
+                format!(
+                    "Sanción por acumulación: {} ({} amarillas)",
+                    p.name.as_deref().unwrap_or("Jugador"),
+                    yellows
+                ),
+                "Cumple ciclo de tarjetas: revisa si está sancionado para el próximo partido de su competición.".to_string(),
+            )
+        } else if yellows % 5 == 4 {
+            (
+                format!(
+                    "Apercibido de sanción: {} ({} amarillas)",
+                    p.name.as_deref().unwrap_or("Jugador"),
+                    yellows
+                ),
+                "Una amarilla más y cumplirá ciclo de sanción. Valora rotarlo o pedirle cautela.".to_string(),
+            )
+        } else {
+            continue;
+        };
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM inbox_messages WHERE category = 'sanction_alert' AND subject = ?1",
+                [&subject],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            if yellows > 0 && yellows % 5 == 0 {
+                let season = season_label_from_date_str(&in_game_date);
+                insert_news_draft(
+                    conn,
+                    &crate::engine::news::sanction_news(
+                        &season,
+                        &in_game_date,
+                        p.playerid,
+                        p.name.as_deref().unwrap_or("Jugador"),
+                        yellows,
+                    ),
+                );
+            }
+            conn.execute(
+                "INSERT INTO inbox_messages (
+                    in_game_date, category, sender_name, sender_team_id,
+                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                 ) VALUES (?1, 'sanction_alert', 'Competición', NULL, ?2, ?3, ?4, ?5, '{}', 'unread', 1)",
+                rusqlite::params![
+                    in_game_date,
+                    p.playerid,
+                    p.name.clone().unwrap_or_default(),
+                    subject,
+                    body,
+                ],
+            )?;
+            created += 1;
+        }
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn simulate_other_league_stats(
+    players: Vec<crate::engine::simulation::SimPlayerInput>,
+    matchdays: i64,
+    seed: u64,
+) -> Vec<crate::engine::simulation::SimPlayerStats> {
+    crate::engine::simulation::simulate_other_league_stats(&players, matchdays, seed)
+}
+
+#[tauri::command]
+pub fn preview_performance_ovr(
+    players: Vec<crate::engine::simulation::PerformanceOvrInput>,
+) -> Vec<crate::engine::simulation::PerformanceOvrResult> {
+    players
+        .iter()
+        .map(crate::engine::simulation::performance_ovr)
+        .collect()
+}
+
+
+// ---------------------------------------------------------------------------
+// Sexta pasada: rueda de prensa, ojeo con informes y academia.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PressView {
+    pub session_id: i64,
+    pub kind: String,
+    pub title: String,
+    pub turn: i64,
+    pub total_turns: i64,
+    pub mood: String,
+    pub transcript: Vec<crate::engine::talks::ConversationLine>,
+    pub options: Vec<crate::engine::talks::ConversationOption>,
+    pub blocked_reason: Option<String>,
+    pub resolution: Option<crate::engine::press::PressResolution>,
+    pub dedupe_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PressDeltaRow {
+    pub board_delta: i64,
+    pub fans_delta: i64,
+    pub squad_delta: i64,
+    pub days_ago: i64,
+    pub in_game_date: String,
+    pub kind: String,
+}
+
+fn press_title(ctx: &crate::engine::press::PressContext) -> String {
+    if ctx.kind == "post" {
+        match (ctx.user_goals, ctx.opp_goals) {
+            (Some(u), Some(o)) => format!(
+                "Rueda de prensa post-partido: {} {u}-{o} {} ({})",
+                ctx.user_team_name, ctx.opponent_name, ctx.comp_name
+            ),
+            _ => format!("Rueda de prensa post-partido ante {}", ctx.opponent_name),
+        }
+    } else {
+        format!(
+            "Rueda de prensa previa: {} vs {} ({})",
+            ctx.user_team_name, ctx.opponent_name, ctx.comp_name
+        )
+    }
+}
+
+fn press_view(
+    session_id: i64,
+    dedupe_key: &str,
+    state: &crate::engine::press::PressState,
+) -> PressView {
+    PressView {
+        session_id,
+        kind: state.ctx.kind.clone(),
+        title: press_title(&state.ctx),
+        turn: state.turn,
+        total_turns: crate::engine::press::PRESS_TURNS,
+        mood: crate::engine::press::press_mood(state).to_string(),
+        transcript: state.transcript.clone(),
+        options: crate::engine::press::press_options(state),
+        blocked_reason: None,
+        resolution: state.resolution.clone(),
+        dedupe_key: dedupe_key.to_string(),
+    }
+}
+
+/// Inicia (o reanuda) la rueda de prensa de un partido. Una por partido y
+/// tipo (`dedupe_key` único): repetir no genera otra ni permite reroll.
+#[tauri::command]
+pub fn start_press_conference(
+    state: State<'_, AppState>,
+    input: crate::engine::press::PressContext,
+) -> Result<PressView, AppError> {
+    if !matches!(input.kind.as_str(), "pre" | "post") {
+        return Err(AppError::Message(format!(
+            "Tipo de rueda de prensa no válido: {}",
+            input.kind
+        )));
+    }
+    validate_season_label(&input.season_label)?;
+    if input.opponent_name.trim().is_empty() || input.match_date_int <= 0 {
+        return Err(AppError::Message(
+            "Faltan el rival o la fecha del partido para la rueda de prensa".to_string(),
+        ));
+    }
+    if input.kind == "post" && (input.user_goals.is_none() || input.opp_goals.is_none()) {
+        return Err(AppError::Message(
+            "La rueda post-partido necesita el resultado registrado".to_string(),
+        ));
+    }
+    let dedupe_key = format!(
+        "press:{}:{}:{}:{}",
+        input.kind,
+        input.season_label,
+        input.match_date_int,
+        input.opponent_name.trim().to_lowercase()
+    );
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    if let Ok((id, transcript_json)) = conn.query_row(
+        "SELECT id, transcript_json FROM press_conferences WHERE dedupe_key = ?1",
+        [&dedupe_key],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    ) {
+        let prev: crate::engine::press::PressState = serde_json::from_str(&transcript_json)
+            .map_err(|_| AppError::Message("Rueda de prensa corrupta".to_string()))?;
+        return Ok(press_view(id, &dedupe_key, &prev));
+    }
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        &dedupe_key,
+        crate::engine::rng::hash_str(&input.opponent_name),
+    );
+    let press = crate::engine::press::new_press(input.clone(), seed);
+    conn.execute(
+        "INSERT INTO press_conferences (
+            dedupe_key, kind, season_label, in_game_date, match_date_int,
+            comp_name, opponent_name, is_home, user_goals, opp_goals,
+            outcome, transcript_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'in_progress', ?11)",
+        rusqlite::params![
+            dedupe_key,
+            input.kind,
+            input.season_label,
+            input.in_game_date,
+            input.match_date_int,
+            input.comp_name,
+            input.opponent_name,
+            if input.is_home { 1 } else { 0 },
+            input.user_goals,
+            input.opp_goals,
+            serde_json::to_string(&press).unwrap_or_default(),
+        ],
+    )?;
+    let session_id = conn.last_insert_rowid();
+    Ok(press_view(session_id, &dedupe_key, &press))
+}
+
+/// Responde a la pregunta actual. Al resolver aplica consecuencias una sola
+/// vez: deltas Directiva/Afición/Vestuario (consumidos con decaimiento en
+/// Club), mensaje en Buzón y noticia de club.
+#[tauri::command]
+pub fn reply_press_conference(
+    state: State<'_, AppState>,
+    session_id: i64,
+    option_id: String,
+    season_label: String,
+    user_team_name: String,
+) -> Result<PressView, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (dedupe_key, outcome, transcript_json): (String, String, String) = conn
+        .query_row(
+            "SELECT dedupe_key, outcome, transcript_json FROM press_conferences WHERE id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| AppError::Message("Rueda de prensa no encontrada".to_string()))?;
+    let press: crate::engine::press::PressState = serde_json::from_str(&transcript_json)
+        .map_err(|_| AppError::Message("Rueda de prensa corrupta".to_string()))?;
+    if outcome != "in_progress" || press.resolution.is_some() {
+        return Ok(press_view(session_id, &dedupe_key, &press));
+    }
+    let press = crate::engine::press::press_reply(press, &option_id).map_err(AppError::Message)?;
+    let transcript_json = serde_json::to_string(&press).unwrap_or_default();
+    let Some(resolution) = press.resolution.clone() else {
+        conn.execute(
+            "UPDATE press_conferences SET transcript_json = ?1 WHERE id = ?2",
+            rusqlite::params![transcript_json, session_id],
+        )?;
+        return Ok(press_view(session_id, &dedupe_key, &press));
+    };
+    conn.execute(
+        "UPDATE press_conferences
+         SET outcome = ?1, board_delta = ?2, fans_delta = ?3, squad_delta = ?4,
+             headline = ?5, transcript_json = ?6
+         WHERE id = ?7 AND outcome = 'in_progress'",
+        rusqlite::params![
+            resolution.outcome,
+            resolution.board_delta,
+            resolution.fans_delta,
+            resolution.squad_delta,
+            resolution.headline,
+            transcript_json,
+            session_id,
+        ],
+    )?;
+    let transcript_text = press
+        .transcript
+        .iter()
+        .map(|l| {
+            format!(
+                "{}: {}",
+                if l.speaker == "manager" { "Tú" } else { "Prensa" },
+                l.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'press_conference', 'Prensa', NULL, NULL, NULL, ?2, ?3, ?4, 'unread', 0)",
+        rusqlite::params![
+            press.ctx.in_game_date,
+            resolution.headline,
+            format!("{}\n\n{}", resolution.context_note, transcript_text),
+            serde_json::json!({
+                "kind": press.ctx.kind,
+                "board_delta": resolution.board_delta,
+                "fans_delta": resolution.fans_delta,
+                "squad_delta": resolution.squad_delta,
+                "outcome": resolution.outcome,
+                "choices": press.choices,
+            })
+            .to_string(),
+        ],
+    )?;
+    insert_news_draft(
+        conn,
+        &crate::engine::news::NewsDraft {
+            dedupe_key: format!("press:{session_id}"),
+            season_label: if season_label.trim().is_empty() {
+                press.ctx.season_label.clone()
+            } else {
+                season_label
+            },
+            in_game_date: press.ctx.in_game_date.clone(),
+            date_int: crate::engine::news::date_int_from_es(&press.ctx.in_game_date),
+            category: "club".to_string(),
+            importance: 2,
+            source_type: "press_conference".to_string(),
+            source_id: Some(session_id),
+            headline: resolution.headline.clone(),
+            body: format!(
+                "{} {}",
+                resolution.context_note,
+                if user_team_name.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("Declaraciones del mánager de {user_team_name} en rueda de prensa.")
+                }
+            ),
+            payload_json: serde_json::json!({ "nav": "club_info" }).to_string(),
+            ea_player_id: None,
+            ea_team_id: None,
+        },
+    );
+    Ok(press_view(session_id, &dedupe_key, &press))
+}
+
+/// Deltas recientes de ruedas de prensa para Directiva/Afición/Vestuario
+/// (decaimiento en la UI, igual que la moral efectiva de las charlas).
+#[tauri::command]
+pub fn list_press_deltas(
+    state: State<'_, AppState>,
+    in_game_date: String,
+) -> Result<Vec<PressDeltaRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT board_delta, fans_delta, squad_delta, in_game_date, kind
+         FROM press_conferences WHERE outcome != 'in_progress' ORDER BY id DESC LIMIT 60",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for (board, fans, squad, date, kind) in rows.flatten() {
+        let days_ago = crate::engine::inbox::days_between_dd_mm_yyyy(&date, &in_game_date)
+            .unwrap_or(999);
+        if (0..=90).contains(&days_ago) {
+            out.push(PressDeltaRow {
+                board_delta: board,
+                fans_delta: fans,
+                squad_delta: squad,
+                days_ago,
+                in_game_date: date,
+                kind,
+            });
+        }
+    }
+    Ok(out)
+}
+
+// --- Ojeo con informes ---
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScoutRow {
+    pub id: i64,
+    pub name: String,
+    pub focus_type: String,
+    pub focus_value: String,
+    pub judging_ability: i64,
+    pub judging_potential: i64,
+    pub status: String,
+    pub created_date: String,
+    pub last_report_date: String,
+    pub reports_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScoutReportRow {
+    pub id: i64,
+    pub scout_id: i64,
+    pub scout_name: String,
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub team_name: String,
+    pub league_name: String,
+    pub position: String,
+    pub age: Option<i64>,
+    pub ovr: i64,
+    pub pot: i64,
+    pub observed_ovr: i64,
+    pub observed_pot: i64,
+    pub grade: String,
+    pub score: i64,
+    pub recommendation: String,
+    pub summary: String,
+    pub strengths: String,
+    pub concerns: String,
+    pub est_value: i64,
+    pub est_wage: i64,
+    pub contract_until: i64,
+    pub in_game_date: String,
+    pub season_label: String,
+    pub status: String,
+}
+
+fn validate_scout_focus(focus_type: &str) -> Result<(), AppError> {
+    if matches!(
+        focus_type,
+        "league" | "position" | "free_agents" | "prospects" | "expiring" | "any"
+    ) {
+        Ok(())
+    } else {
+        Err(AppError::Message(format!(
+            "Foco de ojeo no válido: {focus_type}"
+        )))
+    }
+}
+
+fn scout_ratings(conn: &Connection, salt: &str) -> (i64, i64) {
+    let mut rng = crate::engine::rng::Rng::new(crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        "scout",
+        crate::engine::rng::hash_str(salt),
+    ));
+    (8 + rng.below(10), 8 + rng.below(10))
+}
+
+fn list_scouts_inner(conn: &Connection) -> Result<Vec<ScoutRow>, AppError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM scouts", [], |r| r.get(0))?;
+    if count == 0 {
+        // Equipo de ojeo inicial de Touchline (editable/borrable).
+        for (name, focus_type, focus_value) in [
+            ("Ojeador jefe", "prospects", ""),
+            ("Ojeador 2", "free_agents", ""),
+            ("Ojeador 3", "any", ""),
+        ] {
+            let (ja, jp) = scout_ratings(conn, name);
+            conn.execute(
+                "INSERT INTO scouts (name, focus_type, focus_value, judging_ability, judging_potential)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![name, focus_type, focus_value, ja, jp],
+            )?;
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.name, s.focus_type, s.focus_value, s.judging_ability,
+                s.judging_potential, s.status, s.created_date, s.last_report_date,
+                (SELECT COUNT(*) FROM scout_reports r WHERE r.scout_id = s.id)
+         FROM scouts s ORDER BY s.id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ScoutRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            focus_type: r.get(2)?,
+            focus_value: r.get(3)?,
+            judging_ability: r.get(4)?,
+            judging_potential: r.get(5)?,
+            status: r.get(6)?,
+            created_date: r.get(7)?,
+            last_report_date: r.get(8)?,
+            reports_count: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+#[tauri::command]
+pub fn list_scouts(state: State<'_, AppState>) -> Result<Vec<ScoutRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_scouts_inner(conn)
+}
+
+#[tauri::command]
+pub fn create_scout(
+    state: State<'_, AppState>,
+    name: String,
+    focus_type: String,
+    focus_value: String,
+    in_game_date: String,
+) -> Result<Vec<ScoutRow>, AppError> {
+    validate_scout_focus(&focus_type)?;
+    let name = if name.trim().is_empty() {
+        "Ojeador".to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (ja, jp) = scout_ratings(conn, &format!("{name}|{in_game_date}"));
+    conn.execute(
+        "INSERT INTO scouts (name, focus_type, focus_value, judging_ability, judging_potential, created_date)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![name, focus_type, focus_value.trim(), ja, jp, in_game_date],
+    )?;
+    list_scouts_inner(conn)
+}
+
+#[tauri::command]
+pub fn update_scout_assignment(
+    state: State<'_, AppState>,
+    scout_id: i64,
+    name: String,
+    focus_type: String,
+    focus_value: String,
+) -> Result<Vec<ScoutRow>, AppError> {
+    validate_scout_focus(&focus_type)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE scouts SET name = CASE WHEN ?1 != '' THEN ?1 ELSE name END,
+                focus_type = ?2, focus_value = ?3 WHERE id = ?4",
+        rusqlite::params![name.trim(), focus_type, focus_value.trim(), scout_id],
+    )?;
+    list_scouts_inner(conn)
+}
+
+#[tauri::command]
+pub fn delete_scout(
+    state: State<'_, AppState>,
+    scout_id: i64,
+) -> Result<Vec<ScoutRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute("DELETE FROM scouts WHERE id = ?1", [scout_id])?;
+    list_scouts_inner(conn)
+}
+
+fn list_scout_reports_inner(
+    conn: &Connection,
+    status: Option<&str>,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.scout_id, COALESCE(s.name, ''), r.ea_player_id, r.player_name,
+                r.team_name, r.league_name, r.position, r.age, r.ovr, r.pot,
+                r.observed_ovr, r.observed_pot, r.grade, r.score, r.recommendation,
+                r.summary, r.strengths, r.concerns, r.est_value, r.est_wage,
+                r.contract_until, r.in_game_date, r.season_label, r.status
+         FROM scout_reports r LEFT JOIN scouts s ON s.id = r.scout_id
+         WHERE (?1 IS NULL OR r.status = ?1)
+         ORDER BY CASE r.status WHEN 'shortlisted' THEN 0 WHEN 'new' THEN 1 ELSE 2 END,
+                  r.score DESC, r.id DESC
+         LIMIT 300",
+    )?;
+    let rows = stmt.query_map([status], |r| {
+        Ok(ScoutReportRow {
+            id: r.get(0)?,
+            scout_id: r.get(1)?,
+            scout_name: r.get(2)?,
+            ea_player_id: r.get(3)?,
+            player_name: r.get(4)?,
+            team_name: r.get(5)?,
+            league_name: r.get(6)?,
+            position: r.get(7)?,
+            age: r.get(8)?,
+            ovr: r.get(9)?,
+            pot: r.get(10)?,
+            observed_ovr: r.get(11)?,
+            observed_pot: r.get(12)?,
+            grade: r.get(13)?,
+            score: r.get(14)?,
+            recommendation: r.get(15)?,
+            summary: r.get(16)?,
+            strengths: r.get(17)?,
+            concerns: r.get(18)?,
+            est_value: r.get(19)?,
+            est_wage: r.get(20)?,
+            contract_until: r.get(21)?,
+            in_game_date: r.get(22)?,
+            season_label: r.get(23)?,
+            status: r.get(24)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+#[tauri::command]
+pub fn list_scout_reports(
+    state: State<'_, AppState>,
+    status: Option<String>,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_scout_reports_inner(conn, status.as_deref())
+}
+
+#[tauri::command]
+pub fn set_scout_report_status(
+    state: State<'_, AppState>,
+    report_id: i64,
+    status: String,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    if !matches!(status.as_str(), "new" | "shortlisted" | "dismissed") {
+        return Err(AppError::Message(format!(
+            "Estado de informe no válido: {status}"
+        )));
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    conn.execute(
+        "UPDATE scout_reports SET status = ?1 WHERE id = ?2",
+        rusqlite::params![status, report_id],
+    )?;
+    list_scout_reports_inner(conn, None)
+}
+
+/// Ejecuta la asignación de un ojeador sobre jugadores reales sincronizados
+/// (BD de la carrera), excluyendo tu plantilla. Genera/actualiza hasta 12
+/// informes; los marcados como objetivo/descartados conservan su estado.
+#[tauri::command]
+pub fn run_scout_assignment(
+    state: State<'_, AppState>,
+    scout_id: i64,
+    in_game_date: String,
+    season_label: String,
+    user_team_id: Option<i64>,
+    reference_year: i64,
+) -> Result<Vec<ScoutReportRow>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let (focus_type, focus_value, ja, jp): (String, String, i64, i64) = conn
+        .query_row(
+            "SELECT focus_type, focus_value, judging_ability, judging_potential FROM scouts WHERE id = ?1",
+            [scout_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| AppError::Message("Ojeador no encontrado".to_string()))?;
+
+    // Género y nivel medio de tu plantilla desde la BD sincronizada.
+    let (gender, squad_avg_ovr): (i64, Option<i64>) = match user_team_id {
+        Some(tid) => {
+            let g: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(gender, 0) FROM teams WHERE ea_team_id = ?1",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let avg: Option<f64> = conn
+                .query_row(
+                    "SELECT AVG(p.ovr) FROM players p JOIN teams t ON t.id = p.team_id
+                     WHERE t.ea_team_id = ?1 AND p.is_retired = 0",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(None);
+            (g, avg.map(|v| v.round() as i64))
+        }
+        None => (0, None),
+    };
+    // Necesidad por posición: menos de 2 en tu plantilla.
+    let mut position_counts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    if let Some(tid) = user_team_id {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT p.position, COUNT(*) FROM players p JOIN teams t ON t.id = p.team_id
+             WHERE t.ea_team_id = ?1 AND p.is_retired = 0 GROUP BY p.position",
+        ) {
+            if let Ok(rows) = stmt.query_map([tid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (pos, n) in rows.flatten() {
+                    position_counts.insert(pos, n);
+                }
+            }
+        }
+    }
+
+    let free_cond = "(t.id IS NULL OR t.league_id IS NULL OR t.is_national_team = 1 \
+                     OR t.ea_team_id IN (111592, 131368) OR l.ea_league_id IN (78, 2136, 383))";
+    let mut sql = format!(
+        "SELECT p.ea_player_id, p.full_name,
+                CASE WHEN {free_cond} THEN 'Agente Libre' ELSE t.name END,
+                COALESCE(l.name, ''), p.position, p.birth_date, p.ovr, p.pot,
+                p.market_value, p.wage, p.contract_until, p.attributes_json,
+                CASE WHEN {free_cond} THEN 1 ELSE 0 END
+         FROM players p
+         LEFT JOIN teams t ON t.id = p.team_id
+         LEFT JOIN leagues l ON l.id = t.league_id
+         WHERE p.ea_player_id IS NOT NULL AND p.ea_player_id > 0
+           AND p.is_retired = 0 AND p.gender = ?1
+           AND (?2 IS NULL OR t.ea_team_id IS NULL OR t.ea_team_id != ?2)"
+    );
+    let mut binds: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Integer(gender),
+        user_team_id.map(rusqlite::types::Value::Integer).unwrap_or(rusqlite::types::Value::Null),
+    ];
+    match focus_type.as_str() {
+        "league" => {
+            sql.push_str(" AND l.name = ?");
+            binds.push(rusqlite::types::Value::Text(focus_value.clone()));
+        }
+        "position" => {
+            sql.push_str(" AND (p.position = ? OR (',' || p.secondary_positions || ',') LIKE ?)");
+            binds.push(rusqlite::types::Value::Text(focus_value.clone()));
+            binds.push(rusqlite::types::Value::Text(format!("%,{},%", focus_value)));
+        }
+        "free_agents" => {
+            sql.push_str(&format!(" AND {free_cond}"));
+        }
+        "prospects" => {
+            sql.push_str(" AND p.birth_date != '' AND CAST(substr(p.birth_date, 1, 4) AS INTEGER) >= ? AND p.pot >= 76");
+            binds.push(rusqlite::types::Value::Integer(reference_year - 21));
+        }
+        "expiring" => {
+            sql.push_str(&format!(" AND NOT {free_cond} AND p.contract_until <= ?"));
+            binds.push(rusqlite::types::Value::Integer(reference_year + 1));
+        }
+        _ => {
+            sql.push_str(" AND p.ovr >= 70");
+        }
+    }
+    sql.push_str(" ORDER BY p.pot DESC, p.ovr DESC LIMIT 160");
+
+    struct Cand {
+        ea_player_id: i64,
+        name: String,
+        team: String,
+        league: String,
+        position: String,
+        birth_date: String,
+        ovr: i64,
+        pot: i64,
+        market_value: i64,
+        wage: i64,
+        contract_until: i64,
+        attributes_json: String,
+        is_free: bool,
+    }
+    let mut candidates: Vec<Cand> = Vec::new();
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            Ok(Cand {
+                ea_player_id: r.get(0)?,
+                name: r.get(1)?,
+                team: r.get(2)?,
+                league: r.get(3)?,
+                position: r.get(4)?,
+                birth_date: r.get(5)?,
+                ovr: r.get(6)?,
+                pot: r.get(7)?,
+                market_value: r.get(8)?,
+                wage: r.get(9)?,
+                contract_until: r.get(10)?,
+                attributes_json: r.get(11)?,
+                is_free: r.get::<_, i64>(12)? != 0,
+            })
+        })?;
+        for row in rows.flatten() {
+            candidates.push(row);
+        }
+    }
+    if candidates.is_empty() {
+        return Err(AppError::Message(
+            "Sin candidatos para esa asignación: sincroniza la partida o cambia el foco del ojeador."
+                .to_string(),
+        ));
+    }
+
+    let profile = crate::engine::scouting::ScoutProfile {
+        judging_ability: ja,
+        judging_potential: jp,
+    };
+    let mut assessed: Vec<(i64, Cand, crate::engine::scouting::ScoutAssessment, Option<i64>, i64, i64)> =
+        Vec::new();
+    for cand in candidates {
+        let age = cand
+            .birth_date
+            .get(0..4)
+            .and_then(|y| y.parse::<i64>().ok())
+            .map(|y| (reference_year - y).clamp(15, 55));
+        let est_value = if cand.market_value > 0 {
+            cand.market_value
+        } else {
+            crate::engine::valuation::estimate_market_value(cand.ovr, cand.pot, age, cand.is_free)
+        };
+        let est_wage = if cand.wage > 0 {
+            cand.wage
+        } else {
+            crate::engine::valuation::estimate_weekly_wage(cand.ovr, false)
+        };
+        let attributes: Vec<(String, i64)> =
+            serde_json::from_str::<serde_json::Value>(&cand.attributes_json)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .map(|map| {
+                    map.into_iter()
+                        .filter_map(|(k, v)| v.as_i64().map(|n| (k, n)))
+                        .collect()
+                })
+                .unwrap_or_default();
+        let need = position_counts.get(&cand.position).copied().unwrap_or(0) < 2;
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            &in_game_date,
+            (scout_id as u64).wrapping_mul(1_000_003) ^ (cand.ea_player_id as u64),
+        );
+        let assessment = crate::engine::scouting::assess_candidate(
+            &profile,
+            &crate::engine::scouting::ScoutCandidate {
+                ea_player_id: cand.ea_player_id,
+                player_name: cand.name.clone(),
+                team_name: cand.team.clone(),
+                league_name: cand.league.clone(),
+                position: cand.position.clone(),
+                age,
+                ovr: cand.ovr,
+                pot: cand.pot,
+                est_value,
+                est_wage,
+                contract_until: cand.contract_until,
+                current_year: reference_year,
+                attributes,
+            },
+            squad_avg_ovr,
+            need,
+            seed,
+        );
+        assessed.push((assessment.score, cand, assessment, age, est_value, est_wage));
+    }
+    assessed.sort_by(|a, b| b.0.cmp(&a.0));
+    assessed.truncate(12);
+
+    for (_, cand, a, age, est_value, est_wage) in &assessed {
+        conn.execute(
+            "INSERT INTO scout_reports (
+                scout_id, ea_player_id, player_name, team_name, league_name, position,
+                age, ovr, pot, observed_ovr, observed_pot, grade, score, recommendation,
+                summary, strengths, concerns, est_value, est_wage, contract_until,
+                in_game_date, season_label, status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                       ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 'new')
+             ON CONFLICT(scout_id, ea_player_id, season_label) DO UPDATE SET
+                player_name = excluded.player_name, team_name = excluded.team_name,
+                league_name = excluded.league_name, position = excluded.position,
+                age = excluded.age, ovr = excluded.ovr, pot = excluded.pot,
+                observed_ovr = excluded.observed_ovr, observed_pot = excluded.observed_pot,
+                grade = excluded.grade, score = excluded.score,
+                recommendation = excluded.recommendation, summary = excluded.summary,
+                strengths = excluded.strengths, concerns = excluded.concerns,
+                est_value = excluded.est_value, est_wage = excluded.est_wage,
+                contract_until = excluded.contract_until, in_game_date = excluded.in_game_date",
+            rusqlite::params![
+                scout_id,
+                cand.ea_player_id,
+                cand.name,
+                cand.team,
+                cand.league,
+                cand.position,
+                age,
+                cand.ovr,
+                cand.pot,
+                a.observed_ovr,
+                a.observed_pot,
+                a.grade,
+                a.score,
+                a.recommendation,
+                a.summary,
+                a.strengths,
+                a.concerns,
+                est_value,
+                est_wage,
+                cand.contract_until,
+                in_game_date,
+                season_label,
+            ],
+        )?;
+    }
+    conn.execute(
+        "UPDATE scouts SET last_report_date = ?1 WHERE id = ?2",
+        rusqlite::params![in_game_date, scout_id],
+    )?;
+    list_scout_reports_inner(conn, None)
+}
+
+// --- Academia / canteranos ---
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AcademyPlayerRow {
+    pub id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub full_name: String,
+    pub birth_date: String,
+    pub age: i64,
+    pub position: String,
+    pub position_id: i64,
+    pub nationality: String,
+    pub height: i64,
+    pub weight: i64,
+    pub preferred_foot: i64,
+    pub skill_moves: i64,
+    pub weak_foot: i64,
+    pub ovr: i64,
+    pub pot: i64,
+    pub attributes_json: String,
+    pub trait_label: String,
+    pub status: String,
+    pub intake_season: String,
+    pub joined_date: String,
+    pub last_evaluated_date: String,
+    pub ea_player_id: Option<i64>,
+    pub promoted_date: String,
+    pub coach_grade: String,
+    pub coach_recommendation: String,
+    pub progress_note: String,
+    pub training_focus: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AcademyScoutMissionRow {
+    pub id: i64,
+    pub scout_label: String,
+    pub country_name: String,
+    pub position_focus: String,
+    pub duration_months: i64,
+    pub start_date: String,
+    pub next_report_date: String,
+    pub end_date: String,
+    pub reports_done: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AcademyEventRow {
+    pub id: i64,
+    pub academy_player_id: i64,
+    pub player_name: String,
+    pub in_game_date: String,
+    pub event_type: String,
+    pub ovr_before: i64,
+    pub ovr_after: i64,
+    pub pot: i64,
+    pub note: String,
+}
+
+fn academy_age(birth_date: &str, ref_date_es: &str) -> i64 {
+    let birth_year = birth_date
+        .get(0..4)
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(2008);
+    let ref_year = ref_date_es
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(birth_year + 16);
+    (ref_year - birth_year).clamp(14, 30)
+}
+
+fn list_academy_inner(
+    conn: &Connection,
+    status: Option<&str>,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, first_name, last_name, full_name, birth_date, position, position_id,
+                nationality, height, weight, preferred_foot, skill_moves, weak_foot,
+                ovr, pot, attributes_json, trait_label, status, intake_season,
+                joined_date, last_evaluated_date, ea_player_id, promoted_date,
+                coach_grade, coach_recommendation, progress_note,
+                COALESCE(training_focus, 'balanced')
+         FROM academy_players
+         WHERE (?1 IS NULL OR status = ?1)
+         ORDER BY CASE status WHEN 'academy' THEN 0 WHEN 'scouted' THEN 1 WHEN 'promoted' THEN 2 ELSE 3 END,
+                  pot DESC, ovr DESC",
+    )?;
+    let rows = stmt.query_map([status], |r| {
+        let birth_date: String = r.get(4)?;
+        let joined_date: String = r.get(19)?;
+        let last_evaluated_date: String = r.get(20)?;
+        let ref_date = if last_evaluated_date.is_empty() {
+            joined_date.clone()
+        } else {
+            last_evaluated_date.clone()
+        };
+        Ok(AcademyPlayerRow {
+            id: r.get(0)?,
+            first_name: r.get(1)?,
+            last_name: r.get(2)?,
+            full_name: r.get(3)?,
+            age: academy_age(&birth_date, &ref_date),
+            birth_date,
+            position: r.get(5)?,
+            position_id: r.get(6)?,
+            nationality: r.get(7)?,
+            height: r.get(8)?,
+            weight: r.get(9)?,
+            preferred_foot: r.get(10)?,
+            skill_moves: r.get(11)?,
+            weak_foot: r.get(12)?,
+            ovr: r.get(13)?,
+            pot: r.get(14)?,
+            attributes_json: r.get(15)?,
+            trait_label: r.get(16)?,
+            status: r.get(17)?,
+            intake_season: r.get(18)?,
+            joined_date,
+            last_evaluated_date,
+            ea_player_id: r.get(21)?,
+            promoted_date: r.get(22)?,
+            coach_grade: r.get(23)?,
+            coach_recommendation: r.get(24)?,
+            progress_note: r.get(25)?,
+            training_focus: r.get(26)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+
+#[tauri::command]
+pub fn list_academy_players(
+    state: State<'_, AppState>,
+    status: Option<String>,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_academy_inner(conn, status.as_deref())
+}
+
+/// Nueva hornada de cantera de la temporada (una por temporada). Los
+/// canteranos son ficticios de Touchline: EA no permite crear futbolistas
+/// desde el bridge, así que viven en la BD propia hasta su promoción.
+#[tauri::command]
+pub fn generate_academy_intake(
+    state: State<'_, AppState>,
+    season_label: String,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM academy_players WHERE intake_season = ?1",
+        [&season_label],
+        |r| r.get(0),
+    )?;
+    if exists > 0 {
+        return Err(AppError::Message(format!(
+            "Ya existe la hornada de cantera de {season_label}. La próxima llegará la temporada que viene."
+        )));
+    }
+    let current_year = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(2025);
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        &format!("academy-intake:{season_label}"),
+        0xACADE,
+    );
+    let count = 6 + (seed % 3) as i64;
+    let youths = crate::engine::academy::generate_intake(seed, current_year, count);
+    for youth in &youths {
+        let (grade, recommendation) =
+            crate::engine::academy::coach_assessment(youth.ovr, youth.pot, youth.age);
+        let attributes_json = serde_json::Value::Object(
+            youth
+                .attributes
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::from(*v)))
+                .collect(),
+        )
+        .to_string();
+        conn.execute(
+            "INSERT INTO academy_players (
+                first_name, last_name, full_name, birth_date, position, position_id,
+                nationality, height, weight, preferred_foot, skill_moves, weak_foot,
+                ovr, pot, attributes_json, trait_label, status, intake_season,
+                joined_date, last_evaluated_date, coach_grade, coach_recommendation,
+                progress_note
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                       ?15, ?16, 'academy', ?17, ?18, ?18, ?19, ?20, ?21)",
+            rusqlite::params![
+                youth.first_name,
+                youth.last_name,
+                format!("{} {}", youth.first_name, youth.last_name).trim(),
+                youth.birth_date,
+                youth.position,
+                youth.position_id,
+                youth.nationality,
+                youth.height,
+                youth.weight,
+                youth.preferred_foot,
+                youth.skill_moves,
+                youth.weak_foot,
+                youth.ovr,
+                youth.pot,
+                attributes_json,
+                youth.trait_label,
+                season_label,
+                in_game_date,
+                grade,
+                recommendation,
+                format!("Llega a la academia: {}", youth.trait_label),
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+             VALUES (?1, ?2, 'intake', 0, ?3, ?4, ?5)",
+            rusqlite::params![
+                id,
+                in_game_date,
+                youth.ovr,
+                youth.pot,
+                format!("Hornada {season_label}: {}", youth.trait_label),
+            ],
+        )?;
+    }
+    insert_news_draft(
+        conn,
+        &crate::engine::news::NewsDraft {
+            dedupe_key: format!("academy-intake:{season_label}"),
+            season_label: season_label.clone(),
+            in_game_date: in_game_date.clone(),
+            date_int: crate::engine::news::date_int_from_es(&in_game_date),
+            category: "club".to_string(),
+            importance: 1,
+            source_type: "academy".to_string(),
+            source_id: None,
+            headline: format!("Nueva hornada en la academia ({season_label})"),
+            body: format!(
+                "{} jóvenes se incorporan a la cantera. El cuerpo técnico seguirá su progresión en Touchline FC.",
+                youths.len()
+            ),
+            payload_json: serde_json::json!({ "nav": "academy" }).to_string(),
+            ea_player_id: None,
+            ea_team_id: None,
+        },
+    );
+    list_academy_inner(conn, None)
+}
+
+/// Evalúa la progresión de la cantera según los días in-game transcurridos
+/// desde la última evaluación de cada jugador (mínimo 28 días).
+#[tauri::command]
+pub fn evaluate_academy_progress(
+    state: State<'_, AppState>,
+    in_game_date: String,
+    season_label: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let players = list_academy_inner(conn, Some("academy"))?;
+    for p in &players {
+        let from = if p.last_evaluated_date.is_empty() {
+            p.joined_date.clone()
+        } else {
+            p.last_evaluated_date.clone()
+        };
+        let days = crate::engine::inbox::days_between_dd_mm_yyyy(&from, &in_game_date)
+            .unwrap_or(0);
+        if days < 28 {
+            continue;
+        }
+        let seed = crate::engine::rng::career_date_seed(
+            &career_seed(conn).to_string(),
+            &in_game_date,
+            (p.id as u64).wrapping_mul(0x9E37_79B9),
+        );
+        let age = academy_age(&p.birth_date, &in_game_date);
+        let (mut new_ovr, mut note) =
+            crate::engine::academy::progress_youth(p.ovr, p.pot, age, days, seed);
+        if p.training_focus != "balanced" && new_ovr < p.pot {
+            new_ovr = (new_ovr + 1).min(p.pot);
+            note = format!("{note} · Plan {} (+1 OVR)", training_focus_label(&p.training_focus));
+        }
+        let (grade, recommendation) =
+            crate::engine::academy::coach_assessment(new_ovr, p.pot, age);
+        conn.execute(
+            "UPDATE academy_players SET ovr = ?1, last_evaluated_date = ?2,
+                    coach_grade = ?3, coach_recommendation = ?4, progress_note = ?5
+             WHERE id = ?6 AND status = 'academy'",
+            rusqlite::params![new_ovr, in_game_date, grade, recommendation, note, p.id],
+        )?;
+        conn.execute(
+            "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+             VALUES (?1, ?2, 'progress', ?3, ?4, ?5, ?6)",
+            rusqlite::params![p.id, in_game_date, p.ovr, new_ovr, p.pot, note],
+        )?;
+    }
+    list_academy_inner(conn, None)
+}
+
+#[tauri::command]
+pub fn release_academy_player(
+    state: State<'_, AppState>,
+    academy_player_id: i64,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let changed = conn.execute(
+        "UPDATE academy_players SET status = 'released' WHERE id = ?1 AND status = 'academy'",
+        [academy_player_id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::Message(
+            "Canterano no encontrado o ya no está en la academia".to_string(),
+        ));
+    }
+    let (ovr, pot): (i64, i64) = conn
+        .query_row(
+            "SELECT ovr, pot FROM academy_players WHERE id = ?1",
+            [academy_player_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    conn.execute(
+        "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+         VALUES (?1, ?2, 'release', ?3, ?3, ?4, 'Sale de la academia')",
+        rusqlite::params![academy_player_id, in_game_date, ovr, pot],
+    )?;
+    list_academy_inner(conn, None)
+}
+
+/// Registra la promoción tras reutilizar un jugador existente del juego vía
+/// bridge (transfer_player + edit_player desde la UI). No crea ningún
+/// futbolista en EA: enlaza el ea_player_id reutilizado con el canterano.
+#[tauri::command]
+pub fn mark_academy_promoted(
+    state: State<'_, AppState>,
+    academy_player_id: i64,
+    ea_player_id: i64,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    if ea_player_id <= 0 {
+        return Err(AppError::Message("Jugador del juego no válido".to_string()));
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let already: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM academy_players WHERE ea_player_id = ?1 AND id != ?2",
+        rusqlite::params![ea_player_id, academy_player_id],
+        |r| r.get(0),
+    )?;
+    if already > 0 {
+        return Err(AppError::Message(
+            "Ese jugador del juego ya está enlazado a otro canterano".to_string(),
+        ));
+    }
+    let (full_name, ovr, pot): (String, i64, i64) = conn
+        .query_row(
+            "SELECT full_name, ovr, pot FROM academy_players WHERE id = ?1 AND status = 'academy'",
+            [academy_player_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| {
+            AppError::Message("Canterano no encontrado o ya no está en la academia".to_string())
+        })?;
+    conn.execute(
+        "UPDATE academy_players SET status = 'promoted', ea_player_id = ?1, promoted_date = ?2,
+                progress_note = 'Promocionado al primer equipo'
+         WHERE id = ?3",
+        rusqlite::params![ea_player_id, in_game_date, academy_player_id],
+    )?;
+    conn.execute(
+        "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+         VALUES (?1, ?2, 'promotion', ?3, ?3, ?4, 'Sube al primer equipo (jugador del juego reutilizado vía bridge)')",
+        rusqlite::params![academy_player_id, in_game_date, ovr, pot],
+    )?;
+    let season_label = season_label_from_date_str(&in_game_date);
+    insert_news_draft(
+        conn,
+        &crate::engine::news::NewsDraft {
+            dedupe_key: format!("academy-promotion:{academy_player_id}"),
+            season_label,
+            in_game_date: in_game_date.clone(),
+            date_int: crate::engine::news::date_int_from_es(&in_game_date),
+            category: "club".to_string(),
+            importance: 2,
+            source_type: "academy".to_string(),
+            source_id: Some(academy_player_id),
+            headline: format!("{full_name} sube al primer equipo desde la cantera"),
+            body: format!(
+                "El canterano {full_name} (OVR {ovr}, potencial {pot}) promociona al primer equipo."
+            ),
+            payload_json: serde_json::json!({ "nav": "academy", "ea_player_id": ea_player_id })
+                .to_string(),
+            ea_player_id: Some(ea_player_id),
+            ea_team_id: None,
+        },
+    );
+    conn.execute(
+        "INSERT INTO inbox_messages (
+            in_game_date, category, sender_name, sender_team_id,
+            ea_player_id, player_name, subject, body, payload_json, status, requires_action
+         ) VALUES (?1, 'academy', 'Academia', NULL, ?2, ?3, ?4, ?5, '{}', 'unread', 0)",
+        rusqlite::params![
+            in_game_date,
+            ea_player_id,
+            full_name,
+            format!("{full_name} promociona al primer equipo"),
+            "Sincroniza en EA FC 25 para verlo en tu plantilla con su nombre y atributos de canterano.",
+        ],
+    )?;
+    list_academy_inner(conn, None)
+}
+
+#[tauri::command]
+pub fn list_academy_events(
+    state: State<'_, AppState>,
+    academy_player_id: Option<i64>,
+) -> Result<Vec<AcademyEventRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut stmt = conn.prepare(
+        "SELECT e.id, e.academy_player_id, COALESCE(a.full_name, ''), e.in_game_date,
+                e.event_type, e.ovr_before, e.ovr_after, e.pot, e.note
+         FROM academy_events e
+         LEFT JOIN academy_players a ON a.id = e.academy_player_id
+         WHERE (?1 IS NULL OR e.academy_player_id = ?1)
+         ORDER BY e.id DESC LIMIT 80",
+    )?;
+    let rows = stmt.query_map([academy_player_id], |r| {
+        Ok(AcademyEventRow {
+            id: r.get(0)?,
+            academy_player_id: r.get(1)?,
+            player_name: r.get(2)?,
+            in_game_date: r.get(3)?,
+            event_type: r.get(4)?,
+            ovr_before: r.get(5)?,
+            ovr_after: r.get(6)?,
+            pot: r.get(7)?,
+            note: r.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn training_focus_label(focus: &str) -> &'static str {
+    match focus {
+        "attack" => "Ataque / Definición",
+        "playmaking" => "Creación / Pase",
+        "physical" => "Físico / Ritmo",
+        "defense" => "Defensa / Táctica",
+        "goalkeeper" => "Portería",
+        _ => "Equilibrado",
+    }
+}
+
+fn list_academy_missions_inner(conn: &Connection) -> Result<Vec<AcademyScoutMissionRow>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, scout_label, country_name, position_focus, duration_months,
+                start_date, next_report_date, end_date, reports_done, status
+         FROM academy_scout_missions
+         ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(AcademyScoutMissionRow {
+            id: r.get(0)?,
+            scout_label: r.get(1)?,
+            country_name: r.get(2)?,
+            position_focus: r.get(3)?,
+            duration_months: r.get(4)?,
+            start_date: r.get(5)?,
+            next_report_date: r.get(6)?,
+            end_date: r.get(7)?,
+            reports_done: r.get(8)?,
+            status: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn position_matches_focus(pos: &str, focus: &str) -> bool {
+    match focus {
+        "Portero" => pos == "POR",
+        "Defensa" => matches!(pos, "LD" | "DFC" | "LI" | "CAD" | "CAI"),
+        "Centrocampista" => matches!(pos, "MCD" | "MC" | "MCO"),
+        "Extremo" => matches!(pos, "MD" | "MI" | "ED" | "EI"),
+        "Delantero" => matches!(pos, "SD" | "DC"),
+        _ => true,
+    }
+}
+
+fn spawn_mission_prospects(
+    conn: &Connection,
+    mission_id: i64,
+    scout_label: &str,
+    country_name: &str,
+    position_focus: &str,
+    season_label: &str,
+    in_game_date: &str,
+    report_seq: i64,
+) -> Result<Vec<String>, AppError> {
+    let current_year = in_game_date
+        .split('/')
+        .nth(2)
+        .and_then(|y| y.parse::<i64>().ok())
+        .unwrap_or(2025);
+    let seed = crate::engine::rng::career_date_seed(
+        &career_seed(conn).to_string(),
+        in_game_date,
+        (mission_id as u64)
+            .wrapping_mul(0x9E37_79B9)
+            .wrapping_add(report_seq as u64 * 7919),
+    );
+    // Generar una hornada candidata y seleccionar 2-3 prospectos coherentes con el filtro
+    let pool = crate::engine::academy::generate_intake(seed, current_year, 8);
+    let mut picked: Vec<_> = pool
+        .iter()
+        .filter(|y| position_matches_focus(&y.position, position_focus))
+        .take(3)
+        .cloned()
+        .collect();
+    if picked.is_empty() {
+        picked = pool.into_iter().take(2).collect();
+    }
+    let mut names = Vec::new();
+    for mut y in picked {
+        if country_name != "Cualquiera" && !country_name.trim().is_empty() {
+            y.nationality = country_name.to_string();
+        }
+        let full_name = format!("{} {}", y.first_name, y.last_name);
+        let attrs_map: serde_json::Map<String, serde_json::Value> = y
+            .attributes
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect();
+        let attrs_json = serde_json::Value::Object(attrs_map).to_string();
+        let (grade, recommendation) =
+            crate::engine::academy::coach_assessment(y.ovr, y.pot, y.age);
+        conn.execute(
+            "INSERT INTO academy_players (
+                first_name, last_name, full_name, birth_date, position, position_id,
+                nationality, height, weight, preferred_foot, skill_moves, weak_foot,
+                ovr, pot, attributes_json, trait_label, status, intake_season,
+                joined_date, last_evaluated_date, coach_grade, coach_recommendation, progress_note, training_focus
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'scouted', ?17, ?18, ?18, ?19, ?20, ?21, 'balanced')",
+            rusqlite::params![
+                y.first_name,
+                y.last_name,
+                full_name,
+                y.birth_date,
+                y.position,
+                y.position_id,
+                y.nationality,
+                y.height,
+                y.weight,
+                y.preferred_foot,
+                y.skill_moves,
+                y.weak_foot,
+                y.ovr,
+                y.pot,
+                attrs_json,
+                y.trait_label,
+                season_label,
+                in_game_date,
+                grade,
+                recommendation,
+                format!("Ojeado por {scout_label} ({country_name})"),
+            ],
+        )?;
+        let inserted_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+             VALUES (?1, ?2, 'scouted', ?3, ?3, ?4, ?5)",
+            rusqlite::params![
+                inserted_id,
+                in_game_date,
+                y.ovr,
+                y.pot,
+                format!("Informe de {scout_label} en {country_name}"),
+            ],
+        )?;
+        names.push(format!("{full_name} ({}, {}/{})", y.position, y.ovr, y.pot));
+    }
+    if !names.is_empty() {
+        let _ = conn.execute(
+            "INSERT INTO inbox_messages (
+                in_game_date, category, sender_name, sender_team_id,
+                ea_player_id, player_name, subject, body, payload_json, status, requires_action
+             ) VALUES (?1, 'board_report', ?2, NULL, NULL, '', ?3, ?4, '{}', 'unread', 0)",
+            rusqlite::params![
+                in_game_date,
+                scout_label,
+                format!("Informe de cantera ({country_name}): {} prospectos", names.len()),
+                format!(
+                    "{scout_label} ha enviado un informe de juveniles en {country_name} ({position_focus}): {}. Revísalos en la pestaña Academia para incorporarlos con clic derecho.",
+                    names.join(" · ")
+                ),
+            ],
+        );
+    }
+    Ok(names)
+}
+
+#[tauri::command]
+pub fn list_academy_missions(state: State<'_, AppState>) -> Result<Vec<AcademyScoutMissionRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    list_academy_missions_inner(conn)
+}
+
+#[tauri::command]
+pub fn start_academy_mission(
+    state: State<'_, AppState>,
+    scout_label: String,
+    country_name: String,
+    position_focus: String,
+    duration_months: i64,
+    in_game_date: String,
+    season_label: String,
+) -> Result<(Vec<AcademyScoutMissionRow>, Vec<AcademyPlayerRow>), AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let months = duration_months.clamp(1, 12);
+    let next_report = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
+    let end_date = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, months * 30);
+    conn.execute(
+        "INSERT INTO academy_scout_missions (
+            scout_label, country_name, position_focus, duration_months,
+            start_date, next_report_date, end_date, reports_done, status
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'active')",
+        rusqlite::params![
+            scout_label,
+            country_name,
+            position_focus,
+            months,
+            in_game_date,
+            next_report,
+            end_date,
+        ],
+    )?;
+    let mid = conn.last_insert_rowid();
+    spawn_mission_prospects(
+        conn,
+        mid,
+        &scout_label,
+        &country_name,
+        &position_focus,
+        &season_label,
+        &in_game_date,
+        1,
+    )?;
+    Ok((list_academy_missions_inner(conn)?, list_academy_inner(conn, None)?))
+}
+
+#[tauri::command]
+pub fn tick_academy_missions(
+    state: State<'_, AppState>,
+    in_game_date: String,
+    season_label: String,
+    force_report: Option<bool>,
+) -> Result<(Vec<AcademyScoutMissionRow>, Vec<AcademyPlayerRow>), AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let missions = list_academy_missions_inner(conn)?;
+    let today_int = crate::engine::news::date_int_from_es(&in_game_date);
+    let force = force_report.unwrap_or(false);
+    for m in missions.into_iter().filter(|m| m.status == "active") {
+        let next_int = crate::engine::news::date_int_from_es(&m.next_report_date);
+        let end_int = crate::engine::news::date_int_from_es(&m.end_date);
+        if force || (today_int > 0 && next_int > 0 && today_int >= next_int) {
+            let seq = m.reports_done + 1;
+            spawn_mission_prospects(
+                conn,
+                m.id,
+                &m.scout_label,
+                &m.country_name,
+                &m.position_focus,
+                &season_label,
+                &in_game_date,
+                seq,
+            )?;
+            let next_rep = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
+            let done = end_int > 0 && today_int >= end_int || seq >= m.duration_months;
+            conn.execute(
+                "UPDATE academy_scout_missions
+                 SET reports_done = ?1, next_report_date = ?2, status = ?3
+                 WHERE id = ?4",
+                rusqlite::params![
+                    seq,
+                    next_rep,
+                    if done { "completed" } else { "active" },
+                    m.id,
+                ],
+            )?;
+        }
+    }
+    Ok((list_academy_missions_inner(conn)?, list_academy_inner(conn, None)?))
+}
+
+#[tauri::command]
+pub fn recruit_academy_prospect(
+    state: State<'_, AppState>,
+    academy_player_id: i64,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let changed = conn.execute(
+        "UPDATE academy_players
+         SET status = 'academy', joined_date = ?1, last_evaluated_date = ?1,
+             progress_note = 'Incorporado a la Academia desde informe de ojeo'
+         WHERE id = ?2 AND status = 'scouted'",
+        rusqlite::params![in_game_date, academy_player_id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::Message(
+            "El prospecto no está pendiente de incorporación".to_string(),
+        ));
+    }
+    let (ovr, pot): (i64, i64) = conn
+        .query_row(
+            "SELECT ovr, pot FROM academy_players WHERE id = ?1",
+            [academy_player_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    conn.execute(
+        "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+         VALUES (?1, ?2, 'joined', ?3, ?3, ?4, 'Subido a la Academia desde informe')",
+        rusqlite::params![academy_player_id, in_game_date, ovr, pot],
+    )?;
+    list_academy_inner(conn, None)
+}
+
+#[tauri::command]
+pub fn set_academy_training_focus(
+    state: State<'_, AppState>,
+    academy_player_id: i64,
+    training_focus: String,
+    in_game_date: String,
+) -> Result<Vec<AcademyPlayerRow>, AppError> {
+    let valid = matches!(
+        training_focus.as_str(),
+        "balanced" | "attack" | "playmaking" | "physical" | "defense" | "goalkeeper"
+    );
+    if !valid {
+        return Err(AppError::Message("Plan de entrenamiento no válido".to_string()));
+    }
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let label = training_focus_label(&training_focus);
+    let note = format!("Plan personalizado activo: {label}");
+    conn.execute(
+        "UPDATE academy_players SET training_focus = ?1, progress_note = ?2 WHERE id = ?3",
+        rusqlite::params![training_focus, note, academy_player_id],
+    )?;
+    let (ovr, pot): (i64, i64) = conn
+        .query_row(
+            "SELECT ovr, pot FROM academy_players WHERE id = ?1",
+            [academy_player_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    conn.execute(
+        "INSERT INTO academy_events (academy_player_id, in_game_date, event_type, ovr_before, ovr_after, pot, note)
+         VALUES (?1, ?2, 'evaluation', ?3, ?3, ?4, ?5)",
+        rusqlite::params![academy_player_id, in_game_date, ovr, pot, note],
+    )?;
+    list_academy_inner(conn, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_club_scoped_season_stats_splits_pre_transfer_and_debut() {
+        let dir = std::env::temp_dir().join("touchline_stats_split_test.db");
+        let _ = std::fs::remove_file(&dir);
+        let mut conn = db::open_connection(&dir).expect("open temp db");
+        db::run_migrations(&conn).expect("run migrations");
+
+        record_player_movement_inner(
+            &conn,
+            "2041/42",
+            "31/8/2041",
+            482380,
+            "José Luis López",
+            Some(244),
+            "Real Zaragoza",
+            Some(240),
+            "Atlético de Madrid",
+            15_000_000,
+            "signing",
+            MovementDetails::default(),
+        );
+
+        let raw_on_transfer_day = RawSeasonStatInput {
+            ea_player_id: 482380,
+            player_name: "José Luis López".to_string(),
+            ea_team_id: 240,
+            team_name: "Atlético de Madrid".to_string(),
+            ovr: Some(72),
+            apps: 3,
+            minutes_played: 228,
+            goals: 1,
+            assists: 0,
+            xg: 1.15,
+            avg_rating: 55.0,
+            yellow_cards: 1,
+            red_cards: 0,
+            clean_sheets: 0,
+            xg_estimated: false,
+            minutes_estimated: false,
+        };
+
+        {
+            let tx = conn.transaction().unwrap();
+            let saved_new =
+                upsert_club_scoped_season_stat(&tx, "2041/42", Some("31/8/2041"), &raw_on_transfer_day)
+                    .unwrap();
+            tx.commit().unwrap();
+            assert!(!saved_new);
+        }
+
+        let zar_apps: i64 = conn
+            .query_row(
+                "SELECT apps FROM player_season_history WHERE ea_player_id = 482380 AND ea_team_id = 244",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(zar_apps, 3);
+
+        let after_debut = RawSeasonStatInput {
+            apps: 4,
+            minutes_played: 304,
+            goals: 2,
+            xg: 2.10,
+            avg_rating: 61.25,
+            ..raw_on_transfer_day
+        };
+        {
+            let tx = conn.transaction().unwrap();
+            let saved_new =
+                upsert_club_scoped_season_stat(&tx, "2041/42", Some("2/9/2041"), &after_debut)
+                    .unwrap();
+            tx.commit().unwrap();
+            assert!(saved_new);
+        }
+
+        let (atleti_apps, atleti_goals, atleti_rating): (i64, i64, f64) = conn
+            .query_row(
+                "SELECT apps, goals, avg_rating FROM player_season_history WHERE ea_player_id = 482380 AND ea_team_id = 240",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(atleti_apps, 1);
+        assert_eq!(atleti_goals, 1);
+        assert!((atleti_rating - 80.0).abs() < 0.01);
+
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn test_pending_transfer_schedules_and_executes_on_window_open() {
+        let dir = std::env::temp_dir().join("touchline_pending_transfer_test.db");
+        let _ = std::fs::remove_file(&dir);
+        let mut conn = db::open_connection(&dir).expect("open temp db");
+        db::run_migrations(&conn).expect("run migrations");
+
+        let pending = schedule_pending_transfer_inner(
+            &conn,
+            &SchedulePendingTransferInput {
+                season_label: "2041/42".to_string(),
+                agreed_date: "15/10/2041".to_string(),
+                effective_date: "1/1/2042".to_string(),
+                effective_date_int: 20420101,
+                action: "transfer_player".to_string(),
+                transfer_type: "signing".to_string(),
+                ea_player_id: 482380,
+                db_player_id: None,
+                player_name: "José Luis López".to_string(),
+                from_team_id: Some(244),
+                from_team_name: "Real Zaragoza".to_string(),
+                to_team_id: Some(240),
+                to_team_name: "Atlético de Madrid".to_string(),
+                fee: 15_000_000,
+                signing_bonus: 500_000,
+                wage: 35_000,
+                contract_years: 4,
+                release_clause: -1,
+                loan_months: 0,
+                buy_option_type: "none".to_string(),
+                buy_option_fee: 0,
+                sell_on_pct: 10,
+                notes: "4 años · 10% futura venta".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+
+        // En noviembre todavía no vence el acuerdo
+        let early = process_due_pending_transfers_inner(
+            &mut conn,
+            "15/11/2041",
+            20411115,
+            "2041/42",
+            2041,
+        )
+        .unwrap();
+        assert!(early.is_empty());
+
+        // Al abrir el mercado de enero (1/1/2042), se ejecuta automáticamente y se registra
+        let executed = process_due_pending_transfers_inner(
+            &mut conn,
+            "1/1/2042",
+            20420101,
+            "2041/42",
+            2042,
+        )
+        .unwrap();
+        assert_eq!(executed.len(), 1);
+        assert!(query_pending_transfers_inner(&conn).unwrap().is_empty());
+        let pm_fee: i64 = conn
+            .query_row(
+                "SELECT fee FROM player_movements WHERE ea_player_id = 482380",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pm_fee, 15_000_000);
+
+        // Rechazar cualquier operación con selección nacional (ej. México = 1386 o 113010)
+        let nat_err = schedule_pending_transfer_inner(
+            &conn,
+            &SchedulePendingTransferInput {
+                season_label: "2041/42".to_string(),
+                agreed_date: "15/10/2041".to_string(),
+                effective_date: "1/1/2042".to_string(),
+                effective_date_int: 20420101,
+                action: "loan_player".to_string(),
+                transfer_type: "loan_out".to_string(),
+                ea_player_id: 999999,
+                db_player_id: None,
+                player_name: "Eduardo Ramírez".to_string(),
+                from_team_id: Some(240),
+                from_team_name: "Atlético de Madrid".to_string(),
+                to_team_id: Some(113010),
+                to_team_name: "México".to_string(),
+                fee: 0,
+                signing_bonus: 0,
+                wage: 25_000,
+                contract_years: 1,
+                release_clause: -1,
+                loan_months: 12,
+                buy_option_type: "none".to_string(),
+                buy_option_fee: 0,
+                sell_on_pct: 0,
+                notes: "".to_string(),
+            },
+        );
+        assert!(nat_err.is_err());
+
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn test_match_recording_snapshot_diff_and_player_minutes_history() {
+        let dir = std::env::temp_dir().join("touchline_played_matches_test.db");
+        let _ = std::fs::remove_file(&dir);
+        let mut conn = db::open_connection(&dir).expect("open temp db");
+        db::run_migrations(&conn).expect("run migrations");
+
+        // 1) Primera conexión: semilla snapshot con 2 partidos previos + backfill de minutos de 14/8
+        let initial_squad = vec![bridge::LiveSquadPlayer {
+            playerid: 1001,
+            name: Some("Sigurd Bjarnason".to_string()),
+            ovr: Some(83),
+            pot: Some(92),
+            position_id: Some(0),
+            jersey: Some(1),
+            contract_until: Some(2046),
+            wage: Some(80_000),
+            release_clause: None,
+            nationality_id: None,
+            transfer_listed: false,
+            loan_listed: false,
+            apps: Some(1),
+            minutes_played: Some(120),
+            recent_minutes_14d: Some(120),
+            match_minutes: vec![bridge::LiveMatchMinuteEntry {
+                date_int: 20410814,
+                mins: 120,
+                rating: Some(7.8),
+                position: Some(0),
+            }],
+            goals: Some(0),
+            assists: Some(0),
+            xg: None,
+            avg_rating: Some(7.8),
+            yellow_cards: Some(0),
+            red_cards: Some(0),
+            clean_sheets: Some(0),
+            morale: None,
+            squad_role: Some(1),
+            comp_stats: vec![bridge::LiveCompStat {
+                comp_id: Some(88),
+                comp_name: "UEFA Super Cup".to_string(),
+                apps: 1,
+                minutes_played: None,
+                goals: 0,
+                assists: 0,
+                avg_rating: Some(7.8),
+                avg_raw: Some(7.8),
+                yellow_cards: 0,
+                red_cards: 0,
+                clean_sheets: 0,
+                saves: Some(4),
+                motm: Some(0),
+                goals_conceded: Some(1),
+                xg: None,
+            }],
+            game_injured: false,
+            game_injury_type: None,
+            game_recovery_days: None,
+            age: None,
+        }];
+        let seeded = sync_played_matches_from_state_inner(
+            &mut conn,
+            "2041/42",
+            "Atlético de Madrid",
+            Some(&bridge::CareerDate {
+                day: 31,
+                month: 8,
+                year: 2041,
+                hour: None,
+                minute: None,
+            }),
+            &initial_squad,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].source, "pmrh_backfill");
+        assert_eq!(seeded[0].players[0].minutes_played, 120);
+
+        // 2) Se juega un nuevo partido (2/9/2041) en LALIGA (comp 1333): match_result captura el delta exacto
+        let mut comp_names = std::collections::HashMap::new();
+        comp_names.insert("1333".to_string(), "LALIGA EA SPORTS".to_string());
+        let mut player_names = std::collections::HashMap::new();
+        player_names.insert("1001".to_string(), "Sigurd Bjarnason".to_string());
+        player_names.insert("1002".to_string(), "Valentino Fuchs".to_string());
+
+        let after_match = record_match_result_payload_inner(
+            &mut conn,
+            "2041/42",
+            &MatchResultPayload {
+                user_team_id: Some(240),
+                user_team_name: Some("Atlético de Madrid".to_string()),
+                career_date: Some(bridge::CareerDate {
+                    day: 2,
+                    month: 9,
+                    year: 2041,
+                    hour: None,
+                    minute: None,
+                }),
+                comp_names,
+                player_names,
+                match_minutes: vec![
+                    MatchResultMinEntry {
+                        playerid: 1001,
+                        date_int: Some(20410902),
+                        minsplayed: 90,
+                        rating: Some(8.4),
+                        position: Some(0),
+                    },
+                    MatchResultMinEntry {
+                        playerid: 1002,
+                        date_int: Some(20410902),
+                        minsplayed: 82,
+                        rating: Some(9.2),
+                        position: Some(23),
+                    },
+                ],
+                player_stats: vec![
+                    MatchResultStatPayload {
+                        playerid: 1001,
+                        teamid: Some(240),
+                        compobjid: Some(1333),
+                        tournamentid: None,
+                        competitionid: None,
+                        compid: None,
+                        leagueid: None,
+                        app: Some(1),
+                        goals: Some(0),
+                        assists: Some(0),
+                        yellow: Some(0),
+                        red: Some(0),
+                        clean_sheets: Some(1),
+                        cleansheets: None,
+                        saves: Some(5),
+                        motm: Some(0),
+                        avg: Some(8.4),
+                        goals_conceded: Some(0),
+                    },
+                    MatchResultStatPayload {
+                        playerid: 1002,
+                        teamid: Some(240),
+                        compobjid: Some(1333),
+                        tournamentid: None,
+                        competitionid: None,
+                        compid: None,
+                        leagueid: None,
+                        app: Some(1),
+                        goals: Some(2),
+                        assists: Some(1),
+                        yellow: Some(1),
+                        red: Some(0),
+                        clean_sheets: Some(0),
+                        cleansheets: None,
+                        saves: Some(0),
+                        motm: Some(1),
+                        avg: Some(9.2),
+                        goals_conceded: Some(0),
+                    },
+                ],
+                match_detail: None,
+                events: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(after_match.len(), 2);
+        let latest = &after_match[0];
+        assert_eq!(latest.match_date, "2/9/2041");
+        assert_eq!(latest.comp_name, "LALIGA EA SPORTS");
+        assert_eq!(latest.user_goals, Some(2));
+        assert_eq!(latest.opp_goals, Some(0));
+        assert_eq!(latest.players.len(), 2);
+
+        // Verificar que la ficha del jugador muestra ambos partidos reales con sus minutos y competición
+        let mut stmt = conn
+            .prepare(
+                "SELECT pmm.match_date_int, pmm.minsplayed, pm.comp_name
+                 FROM player_match_minutes pmm
+                 LEFT JOIN played_matches pm
+                   ON pm.season_label = pmm.season_label
+                  AND pm.match_date_int = pmm.match_date_int
+                 WHERE pmm.ea_player_id = 1001
+                 ORDER BY pmm.match_date_int DESC",
+            )
+            .unwrap();
+        let rows: Vec<(i64, i64, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (20410902, 90, Some("LALIGA EA SPORTS".to_string())));
+        assert_eq!(rows[1], (20410814, 120, Some("Partido disputado".to_string())));
+
+        drop(stmt);
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
+    }
+    #[test]
+    fn test_transfer_history_dedupe_and_news_backfill_idempotent() {
+        let dir = std::env::temp_dir().join("touchline_dedupe_news_test.db");
+        let _ = std::fs::remove_file(&dir);
+        let conn = db::open_connection(&dir).expect("open temp db");
+        db::run_migrations(&conn).expect("run migrations");
+
+        let add = |date: &str| {
+            add_transfer_history_entry_inner(
+                &conn,
+                "2041/42",
+                date,
+                777,
+                "Jugador Siete",
+                Some(10),
+                "Club Origen",
+                Some(20),
+                "Mi Club",
+                12_000_000,
+                40_000,
+                "signing",
+                "",
+                MovementDetails::default(),
+            )
+            .unwrap()
+        };
+        assert!(add("15/8/2041"), "primer registro crea");
+        assert!(!add("16/8/2041"), "reintento en ventana corta no duplica");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM club_transfer_history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Backfill de noticias idempotente: dos pasadas, mismo total.
+        generate_news_backfill_inner(&conn, "2041/42", "20/8/2041", "Mi Club", 0);
+        let first = list_news_inner(&conn, Some("2041/42"), 120, 0).unwrap();
+        generate_news_backfill_inner(&conn, "2041/42", "20/8/2041", "Mi Club", 0);
+        let second = list_news_inner(&conn, Some("2041/42"), 120, 0).unwrap();
+        assert!(!first.is_empty(), "debe nacer al menos la noticia del fichaje");
+        assert_eq!(first.len(), second.len());
+        assert!(first.iter().any(|n| n.category == "fichaje"));
+
+        // Índice único parcial: un solo pending por jugador.
+        conn.execute(
+            "INSERT INTO pending_transfers (
+                season_label, agreed_date, effective_date, effective_date_int, action,
+                transfer_type, ea_player_id, player_name, from_team_name, to_team_name,
+                fee, status
+             ) VALUES ('2041/42', '15/10/2041', '1/1/2042', 20420101, 'transfer_player',
+                       'signing', 777, 'Jugador Siete', 'Club Origen', 'Mi Club', 100, 'pending')",
+            [],
+        )
+        .unwrap();
+        let dup = conn.execute(
+            "INSERT INTO pending_transfers (
+                season_label, agreed_date, effective_date, effective_date_int, action,
+                transfer_type, ea_player_id, player_name, from_team_name, to_team_name,
+                fee, status
+             ) VALUES ('2041/42', '16/10/2041', '1/1/2042', 20420101, 'transfer_player',
+                       'signing', 777, 'Jugador Siete', 'Club Origen', 'Mi Club', 100, 'pending')",
+            [],
+        );
+        assert!(dup.is_err(), "segundo pending del mismo jugador debe fallar");
+
+        // season_label estricto
+        assert!(validate_season_label("2041/42").is_ok());
+        assert!(validate_season_label("2041/43").is_err());
+        assert!(validate_season_label("temporada").is_err());
+
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
+    }
 }

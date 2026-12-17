@@ -56,22 +56,26 @@ fn ea_days_to_iso(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn position_code_to_label(pos: i64) -> &'static str {
+/// Mapa completo de IDs de posición EA (0-27). Los IDs laterales
+/// (4/6 DFC, 9/11 MCD, 13/15 MC, 17/19 MCO, 20/22 SD, 24/26 DC) antes
+/// caían en "MED" y rompían filtros y pizarra.
+pub fn position_code_to_label(pos: i64) -> &'static str {
     match pos {
         0 => "POR",
+        1 => "DFC", // líbero
         2 => "CAD",
         3 => "LD",
-        5 => "DFC",
+        4 | 5 | 6 => "DFC",
         7 => "LI",
         8 => "CAI",
-        10 => "MCD",
+        9 | 10 | 11 => "MCD",
         12 => "MD",
-        14 => "MC",
+        13 | 14 | 15 => "MC",
         16 => "MI",
-        18 => "MCO",
-        21 => "SD",
+        17 | 18 | 19 => "MCO",
+        20 | 21 | 22 => "SD",
         23 => "ED",
-        25 => "DC",
+        24 | 25 | 26 => "DC",
         27 => "EI",
         _ => "MED",
     }
@@ -127,6 +131,7 @@ pub fn import_seed_csvs(
     let mut team_to_ea_league: HashMap<i64, i64> = HashMap::new();
     let mut non_club_teams: std::collections::HashSet<i64> =
         FREE_AGENT_TEAMS.into_iter().collect();
+    let mut national_teams: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let ltl_csv = seed_dir.join("leagueteamlinks.csv");
     if ltl_csv.exists() {
         let mut rdr = csv::Reader::from_path(&ltl_csv)?;
@@ -139,6 +144,9 @@ pub fn import_seed_csvs(
             ) {
                 if IGNORED_LEAGUES.contains(&lid) {
                     non_club_teams.insert(tid);
+                    if lid == 78 || lid == 2136 {
+                        national_teams.insert(tid);
+                    }
                 } else {
                     team_to_ea_league.insert(tid, lid);
                 }
@@ -191,7 +199,7 @@ pub fn import_seed_csvs(
         let mut rdr = csv::Reader::from_path(&leagues_csv)?;
         let idx = header_index(rdr.headers()?);
         let mut stmt = tx.prepare(
-            "INSERT INTO leagues (ea_league_id, name, country, tier, reputation, gender)
+            "INSERT OR IGNORE INTO leagues (ea_league_id, name, country, tier, reputation, gender)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for rec in rdr.records() {
@@ -209,9 +217,10 @@ pub fn import_seed_csvs(
             let tier = get_i64(&rec, &idx, "level").unwrap_or(1).max(1);
             let gender = get_i64(&rec, &idx, "iswomencompetition").unwrap_or(0);
 
-            stmt.execute(params![ea_lid, name, country, tier, 60, gender])?;
-            ea_league_to_internal.insert(ea_lid, tx.last_insert_rowid());
-            leagues_imported += 1;
+            if stmt.execute(params![ea_lid, name, country, tier, 60, gender])? > 0 {
+                ea_league_to_internal.insert(ea_lid, tx.last_insert_rowid());
+                leagues_imported += 1;
+            }
         }
     }
 
@@ -222,8 +231,8 @@ pub fn import_seed_csvs(
         let mut rdr = csv::Reader::from_path(&teams_csv)?;
         let idx = header_index(rdr.headers()?);
         let mut stmt = tx.prepare(
-            "INSERT INTO teams (ea_team_id, league_id, name, budget, wage_budget, reputation, ovr, gender)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR IGNORE INTO teams (ea_team_id, league_id, name, budget, wage_budget, reputation, ovr, gender, is_national_team)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         for rec in rdr.records() {
             let rec = rec?;
@@ -238,11 +247,19 @@ pub fn import_seed_csvs(
                 .and_then(|ea_lid| ea_league_to_internal.get(ea_lid))
                 .copied();
             let ovr = get_i64(&rec, &idx, "overallrating").unwrap_or(70);
-            let worth = get_i64(&rec, &idx, "clubworth").unwrap_or(10_000) * 1_000;
-            let rep = get_i64(&rec, &idx, "internationalprestige").unwrap_or(5) * 10;
+            let worth = get_i64(&rec, &idx, "clubworth").unwrap_or(10_000).max(0).saturating_mul(1_000);
+            let rep = get_i64(&rec, &idx, "internationalprestige").unwrap_or(5).clamp(0, 10) * 10;
             let gender = get_i64(&rec, &idx, "gender").unwrap_or(0);
+            let is_nat = if national_teams.contains(&ea_tid)
+                || (1300..=1499).contains(&ea_tid)
+                || (113000..=113999).contains(&ea_tid)
+            {
+                1_i64
+            } else {
+                0_i64
+            };
 
-            stmt.execute(params![
+            let inserted = stmt.execute(params![
                 ea_tid,
                 internal_league_id,
                 name,
@@ -250,10 +267,13 @@ pub fn import_seed_csvs(
                 worth / 40,
                 rep,
                 ovr,
-                gender
+                gender,
+                is_nat
             ])?;
-            ea_team_to_internal.insert(ea_tid, tx.last_insert_rowid());
-            teams_imported += 1;
+            if inserted > 0 {
+                ea_team_to_internal.insert(ea_tid, tx.last_insert_rowid());
+                teams_imported += 1;
+            }
         }
     }
 
@@ -300,7 +320,7 @@ pub fn import_seed_csvs(
         let mut rdr = csv::Reader::from_path(&players_csv)?;
         let idx = header_index(rdr.headers()?);
         let mut stmt = tx.prepare(
-            "INSERT INTO players (
+            "INSERT OR IGNORE INTO players (
                 ea_player_id, team_id, first_name, last_name, full_name,
                 birth_date, nationality_id, nationality, position_id, position, secondary_positions,
                 jersey_number, ovr, pot, pace, skill_moves, weak_foot, preferred_foot,
@@ -350,7 +370,7 @@ pub fn import_seed_csvs(
             let pot = get_i64(&rec, &idx, "potential").unwrap_or(ovr);
             let sprint = get_i64(&rec, &idx, "sprintspeed").unwrap_or(50);
             let accel = get_i64(&rec, &idx, "acceleration").unwrap_or(50);
-            let pace = (sprint + accel) / 2;
+            let pace = (sprint.clamp(1, 99) + accel.clamp(1, 99)) / 2;
             // En EA CSV, skillmoves va de 0..4 (0 = 1 estrella, 4 = 5 estrellas)
             let skill_moves = (get_i64(&rec, &idx, "skillmoves").unwrap_or(0) + 1).clamp(1, 5);
             let weak_foot = get_i64(&rec, &idx, "weakfootabilitytypecode")
@@ -372,7 +392,7 @@ pub fn import_seed_csvs(
             let contract_until = get_i64(&rec, &idx, "contractvaliduntil").unwrap_or(2026);
             let is_retired = get_i64(&rec, &idx, "isretiring").unwrap_or(0);
 
-            stmt.execute(params![
+            players_imported += stmt.execute(params![
                 ea_pid,
                 internal_team_id,
                 first_name,
@@ -398,10 +418,15 @@ pub fn import_seed_csvs(
                 contract_until,
                 is_retired
             ])?;
-            players_imported += 1;
         }
     }
 
+    if players_imported == 0 || teams_imported == 0 {
+        return Err(AppError::Message(
+            "Los CSV semilla no contenían equipos/jugadores válidos; no se creó la carrera."
+                .to_string(),
+        ));
+    }
     tx.commit()?;
 
     Ok(ImportSummary {

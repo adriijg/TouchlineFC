@@ -9,3 +9,5 @@ data-seed/*.csv
 *.dmp
 .env
 .env.*
+
+src-tauri/gen/schemas/linux-schema.json

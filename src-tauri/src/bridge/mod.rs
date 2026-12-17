@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -82,6 +83,29 @@ pub struct LiveLeagueLeaders {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveLeagueFixture {
+    #[serde(default)]
+    pub matchday: i64,
+    pub day: i64,
+    pub month: i64,
+    pub year: i64,
+    #[serde(default)]
+    pub date_int: i64,
+    #[serde(default)]
+    pub match_time: Option<String>,
+    pub home_team_id: i64,
+    pub away_team_id: i64,
+    pub home_name: String,
+    pub away_name: String,
+    #[serde(default)]
+    pub home_goals: Option<i64>,
+    #[serde(default)]
+    pub away_goals: Option<i64>,
+    #[serde(default)]
+    pub played: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveLeagueStanding {
     pub league_id: i64,
     pub league_name: String,
@@ -90,6 +114,8 @@ pub struct LiveLeagueStanding {
     pub teams: Vec<LiveStandingTeam>,
     #[serde(default)]
     pub leaders: LiveLeagueLeaders,
+    #[serde(default)]
+    pub fixtures: Vec<LiveLeagueFixture>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,9 +145,17 @@ pub struct LiveCompStat {
     pub goals: i64,
     pub assists: i64,
     pub avg_rating: Option<f64>,
+    #[serde(default)]
+    pub avg_raw: Option<f64>,
     pub yellow_cards: i64,
     pub red_cards: i64,
     pub clean_sheets: i64,
+    #[serde(default)]
+    pub saves: Option<i64>,
+    #[serde(default)]
+    pub motm: Option<i64>,
+    #[serde(default)]
+    pub goals_conceded: Option<i64>,
     pub xg: Option<f64>,
 }
 
@@ -132,6 +166,16 @@ pub struct LivePlayerMorale {
     pub playtime: Option<i64>,
     pub team_perf: Option<i64>,
     pub player_perf: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveMatchMinuteEntry {
+    pub date_int: i64,
+    pub mins: i64,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub position: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +199,10 @@ pub struct LiveSquadPlayer {
     #[serde(default)]
     pub minutes_played: Option<i64>,
     #[serde(default)]
+    pub recent_minutes_14d: Option<i64>,
+    #[serde(default)]
+    pub match_minutes: Vec<LiveMatchMinuteEntry>,
+    #[serde(default)]
     pub goals: Option<i64>,
     #[serde(default)]
     pub assists: Option<i64>,
@@ -174,16 +222,169 @@ pub struct LiveSquadPlayer {
     pub morale: Option<LivePlayerMorale>,
     #[serde(default)]
     pub comp_stats: Vec<LiveCompStat>,
+    #[serde(default)]
+    pub game_injured: bool,
+    #[serde(default)]
+    pub game_injury_type: Option<i64>,
+    #[serde(default)]
+    pub game_recovery_days: Option<i64>,
+    /// Edad si el bridge la expone; None en payloads antiguos.
+    #[serde(default)]
+    pub age: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTransferHistoryItem {
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub from_team_id: Option<i64>,
+    pub from_team_name: String,
+    pub to_team_id: Option<i64>,
+    pub to_team_name: String,
+    #[serde(default)]
+    pub fee: i64,
+    #[serde(default)]
+    pub transfer_type: String,
+    #[serde(default)]
+    pub in_game_date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSeasonStatEntry {
+    pub ea_player_id: i64,
+    pub player_name: String,
+    pub ea_team_id: i64,
+    pub team_name: String,
+    #[serde(default)]
+    pub apps: i64,
+    #[serde(default)]
+    pub goals: i64,
+    #[serde(default)]
+    pub assists: i64,
+    #[serde(default)]
+    pub clean_sheets: i64,
+    #[serde(default)]
+    pub yellow_cards: i64,
+    #[serde(default)]
+    pub red_cards: i64,
+    #[serde(default)]
+    pub avg_rating: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePlayerLink {
+    pub ea_player_id: i64,
+    pub ea_team_id: i64,
+    #[serde(default)]
+    pub jersey: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveYouthPlayer {
+    pub playerid: i64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub ovr: Option<i64>,
+    #[serde(default)]
+    pub pot: Option<i64>,
+    #[serde(default)]
+    pub position_id: Option<i64>,
+    #[serde(default)]
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub age: Option<i64>,
+    #[serde(default)]
+    pub height: Option<i64>,
+    #[serde(default)]
+    pub weight: Option<i64>,
+    #[serde(default)]
+    pub preferred_foot: Option<i64>,
+    #[serde(default)]
+    pub skill_moves: Option<i64>,
+    #[serde(default)]
+    pub weak_foot: Option<i64>,
+    #[serde(default)]
+    pub months_in_squad: i64,
+    #[serde(default)]
+    pub player_tier: Option<i64>,
+    #[serde(default)]
+    pub player_type: Option<i64>,
+    #[serde(default)]
+    pub potential_variance: Option<i64>,
+    #[serde(default)]
+    pub swing_low_potential: Option<i64>,
+    #[serde(default)]
+    pub appearances: i64,
+    #[serde(default)]
+    pub goals: i64,
+    #[serde(default)]
+    pub attributes: std::collections::HashMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveYouthScout {
+    pub scoutid: i64,
+    #[serde(default)]
+    pub experience: i64,
+    #[serde(default)]
+    pub knowledge: i64,
+    #[serde(default)]
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub region_id: Option<i64>,
+    #[serde(default)]
+    pub state: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveYouthMission {
+    pub scoutid: i64,
+    #[serde(default)]
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub player_position: Option<i64>,
+    #[serde(default)]
+    pub player_type: Option<i64>,
+    #[serde(default)]
+    pub duration_id: Option<i64>,
+    #[serde(default)]
+    pub mission_cost: Option<i64>,
+    #[serde(default)]
+    pub returning_date: Option<i64>,
+    #[serde(default)]
+    pub preferred_position1: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePlayerAward {
+    pub playerid: i64,
+    #[serde(default)]
+    pub player_name: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<i64>,
+    #[serde(default)]
+    pub team_name: Option<String>,
+    #[serde(default)]
+    pub season: Option<i64>,
+    #[serde(default)]
+    pub typeid: i64,
+    #[serde(default)]
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerStatePayload {
     pub schema_version: Option<i64>,
     pub in_cm: bool,
+    #[serde(default)]
+    pub partial: bool,
     pub user_team_id: Option<i64>,
     pub user_team_name: Option<String>,
     #[serde(default)]
     pub user_league_id: Option<i64>,
+    #[serde(default)]
+    pub is_national_team: bool,
     pub transfer_budget: Option<i64>,
     pub career_date: Option<CareerDate>,
     pub trigger_event: Option<String>,
@@ -198,6 +399,20 @@ pub struct CareerStatePayload {
     pub standings: Vec<LiveLeagueStanding>,
     #[serde(default)]
     pub comp_progress: Vec<LiveCompProgress>,
+    #[serde(default)]
+    pub transfer_history: Vec<LiveTransferHistoryItem>,
+    #[serde(default)]
+    pub all_player_stats: Vec<LiveSeasonStatEntry>,
+    #[serde(default)]
+    pub player_links: Vec<LivePlayerLink>,
+    #[serde(default)]
+    pub youth_academy: Vec<LiveYouthPlayer>,
+    #[serde(default)]
+    pub youth_scouts: Vec<LiveYouthScout>,
+    #[serde(default)]
+    pub youth_missions: Vec<LiveYouthMission>,
+    #[serde(default)]
+    pub player_awards: Vec<LivePlayerAward>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +430,8 @@ pub struct CommandAckPayload {
     pub ok: bool,
     pub message: Option<String>,
     pub executed_at: Option<i64>,
+    #[serde(default)]
+    pub processed_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -334,24 +551,63 @@ pub fn read_pending_command(bridge_dir: &Path) -> Option<BridgeCommand> {
     serde_json::from_str(&raw).ok()
 }
 
+static COMMAND_SEQ: AtomicU64 = AtomicU64::new(0);
+static COMMAND_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn write_command(
     bridge_dir: &Path,
     action: &str,
     payload: serde_json::Value,
 ) -> Result<BridgeCommand, AppError> {
+    // Serializa el read-modify-write de la cola: dos comandos en el mismo
+    // segundo no deben pisarse ni compartir id/tmp.
+    let _lock = COMMAND_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     std::fs::create_dir_all(bridge_dir)?;
     let ts = now_unix_secs();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let seq = COMMAND_SEQ.fetch_add(1, Ordering::SeqCst);
     let cmd = BridgeCommand {
-        id: format!("cmd-{ts}"),
+        id: format!("cmd-{ts}-{nanos:09}-{seq}"),
         action: action.to_string(),
         payload,
         created_at: ts,
     };
-    let json = serde_json::to_string_pretty(&cmd)
+    let final_path = bridge_dir.join("command.json");
+    let mut queue: Vec<BridgeCommand> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(&final_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != "{}" {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(arr) = val.get("queue").and_then(|q| q.as_array()) {
+                    for item in arr {
+                        if let Ok(existing) = serde_json::from_value::<BridgeCommand>(item.clone()) {
+                            queue.push(existing);
+                        }
+                    }
+                } else if let Ok(existing) = serde_json::from_value::<BridgeCommand>(val) {
+                    queue.push(existing);
+                }
+            }
+        }
+    }
+    queue.push(cmd.clone());
+
+    let out_val = if queue.len() == 1 {
+        serde_json::to_value(&cmd)
+    } else {
+        Ok(serde_json::json!({ "queue": queue }))
+    }
+    .map_err(|e| AppError::Message(format!("Error serializando comando: {e}")))?;
+
+    let json = serde_json::to_string_pretty(&out_val)
         .map_err(|e| AppError::Message(format!("Error serializando comando: {e}")))?;
 
-    let tmp_path = bridge_dir.join("command.json.tmp");
-    let final_path = bridge_dir.join("command.json");
+    let tmp_path = bridge_dir.join(format!("command.json.{seq}.tmp"));
     std::fs::write(&tmp_path, json)?;
     std::fs::rename(&tmp_path, &final_path)?;
     Ok(cmd)
