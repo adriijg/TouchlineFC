@@ -225,11 +225,34 @@ fn calc_age_from_iso(birth_date: &str, ref_year: i64) -> Option<i64> {
     Some((ref_year - y).clamp(15, 55))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NationalityOption {
+    pub id: i64,
+    pub name: String,
+}
+
 pub fn list_nationalities(conn: &Connection) -> Result<Vec<String>, AppError> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT nationality FROM players WHERE nationality != '' ORDER BY nationality ASC",
     )?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub fn list_nationality_options(conn: &Connection) -> Result<Vec<NationalityOption>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT nationality_id, MIN(nationality) AS name
+         FROM players
+         WHERE nationality_id IS NOT NULL AND nationality_id > 0 AND nationality != ''
+         GROUP BY nationality_id
+         ORDER BY name ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(NationalityOption {
+            id: r.get(0)?,
+            name: r.get(1)?,
+        })
+    })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 

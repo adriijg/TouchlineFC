@@ -561,6 +561,23 @@ local function collect_user_squad(user_team_id, cdate)
                 r = tpl_inj_tbl:GetNextValidRecord()
             end
         end
+        local ttpl_inj_tbl = LE.db:GetTable("temp_teamplayerlinks")
+        if ttpl_inj_tbl and ttpl_inj_tbl.fields and ttpl_inj_tbl.fields.playerid and ttpl_inj_tbl.fields.injury then
+            local get_t = ttpl_inj_tbl.GetRecordFieldValue
+            local r = safe_first_record(ttpl_inj_tbl)
+            while r > 0 do
+                local ok_p, pid_raw = pcall(get_t, ttpl_inj_tbl, r, "playerid")
+                local pid = ok_p and tonumber(pid_raw) or nil
+                if pid and team_pids[pid] then
+                    local ok_iv, iv_raw = pcall(get_t, ttpl_inj_tbl, r, "injury")
+                    local iv = ok_iv and tonumber(iv_raw) or 0
+                    if iv and iv > 0 and not tpl_injury_by_pid[pid] then
+                        tpl_injury_by_pid[pid] = iv
+                    end
+                end
+                r = ttpl_inj_tbl:GetNextValidRecord()
+            end
+        end
 
         local cplg_tbl = LE.db:GetTable("career_playerlastgrowth")
         if cplg_tbl and cplg_tbl.fields and cplg_tbl.fields.playerid and cplg_tbl.fields.injuryduration then
@@ -642,10 +659,25 @@ local function collect_user_squad(user_team_id, cdate)
                 local lg_inj = lg_inj_by_pid[pid]
                 if lg_inj and lg_inj.dur and lg_inj.dur > 0 then
                     local rem = lg_inj.dur
-                    if lg_inj.date >= 20000101 and cdate and cdate.year and cdate.month and cdate.day then
-                        local iy = math.floor(lg_inj.date / 10000)
-                        local im = math.floor((lg_inj.date % 10000) / 100)
-                        local id = lg_inj.date % 100
+                    local iy, im, id = nil, nil, nil
+                    if lg_inj.date >= 20000101 then
+                        iy = math.floor(lg_inj.date / 10000)
+                        im = math.floor((lg_inj.date % 10000) / 100)
+                        id = lg_inj.date % 100
+                    elseif lg_inj.date >= 100000 and lg_inj.date <= 250000 then
+                        -- Fecha EA (días desde 1582-10-15 -> JDN 2299161)
+                        local jdn = math.floor(lg_inj.date) + 2299161
+                        local a = jdn + 32044
+                        local b = math.floor((4 * a + 3) / 146097)
+                        local c = a - math.floor((146097 * b) / 4)
+                        local d = math.floor((4 * c + 3) / 1461)
+                        local e = c - math.floor((1461 * d) / 4)
+                        local m = math.floor((5 * e + 2) / 153)
+                        id = e - math.floor((153 * m + 2) / 5) + 1
+                        im = m + 3 - 12 * math.floor(m / 10)
+                        iy = 100 * b + d - 4800 + math.floor(m / 10)
+                    end
+                    if iy and im and id and cdate and cdate.year and cdate.month and cdate.day then
                         local t_inj = os.time({ year = iy, month = im, day = id, hour = 12 })
                         local t_cur = os.time({ year = cdate.year, month = cdate.month, day = cdate.day, hour = 12 })
                         if t_inj and t_cur then
@@ -653,7 +685,7 @@ local function collect_user_squad(user_team_id, cdate)
                             rem = lg_inj.dur - elapsed
                         end
                     end
-                    if rem > 0 and (game_inj or lg_inj.date >= 20000101) then
+                    if rem > 0 and (game_inj or iy ~= nil) then
                         game_inj = true
                         game_rec_days = game_rec_days or rem
                     elseif game_inj and not game_rec_days then
@@ -3286,7 +3318,7 @@ local function execute_single_command(cmd)
             return ok_w
         end
         local ALLOWED_PLAYER_NUM_FIELDS = {
-            overallrating = true, potential = true, birthdate = true, modifier = true,
+            overallrating = true, potential = true, birthdate = true, modifier = true, nationality = true,
             preferredposition1 = true, preferredposition2 = true, preferredposition3 = true, preferredposition4 = true,
             height = true, weight = true, preferredfoot = true, skillmoves = true, weakfootabilitytypecode = true,
             contractvaliduntil = true,
@@ -3328,8 +3360,18 @@ local function execute_single_command(cmd)
                             if ALLOWED_PLAYER_NUM_FIELDS[k] and pl_tbl.fields[k] and num_v ~= nil then
                                 if ATTR_1_99[k] then
                                     num_v = clamp_num(num_v, 1, 99)
-                                elseif k:sub(1, 17) == "preferredposition" then
+                                elseif k == "preferredposition1" then
                                     num_v = clamp_num(num_v, 0, 27)
+                                elseif k:sub(1, 17) == "preferredposition" then
+                                    local fdesc = pl_tbl.fields[k] and pl_tbl.fields[k].fld_desc
+                                    local min_v = (fdesc and tonumber(fdesc.min)) or -1
+                                    if num_v < 0 then
+                                        num_v = min_v
+                                    else
+                                        num_v = clamp_num(num_v, min_v, 27)
+                                    end
+                                elseif k == "nationality" then
+                                    num_v = clamp_num(num_v, 1, 300)
                                 elseif k == "skillmoves" or k == "weakfootabilitytypecode" then
                                     num_v = clamp_num(num_v, 1, 5)
                                 elseif k == "preferredfoot" then

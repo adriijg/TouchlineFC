@@ -76,6 +76,7 @@ pub fn run() {
             commands::list_teams,
             commands::list_players,
             commands::list_nationalities,
+            commands::list_nationality_options,
             commands::get_bridge_status,
             commands::send_bridge_command,
             commands::detect_live_editor,

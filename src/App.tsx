@@ -676,6 +676,7 @@ export function App() {
     y: number;
     dateStr: string;
   } | null>(null);
+  const [nationalityOptions, setNationalityOptions] = useState<Array<{ id: number; name: string }>>([]);
   const [editPlayerModal, setEditPlayerModal] = useState<{
     player: PlayerRow;
     isOwnSquad: boolean;
@@ -686,9 +687,12 @@ export function App() {
     jerseyName: string;
     birthYear: number;
     birthMonthDay: string;
+    nationalityId: number | null;
+    nationalityName: string;
     ovr: number;
     pot: number;
     positionId: number;
+    secondaryPositions: number[];
     height: number;
     weight: number;
     preferredFoot: number;
@@ -2145,6 +2149,9 @@ export function App() {
     setLeagues(lg);
     setTeams(tm);
     setNationalities(nats);
+    invoke<Array<{ id: number; name: string }>>("list_nationality_options")
+      .then(setNationalityOptions)
+      .catch(() => {});
     setPlayers(pl);
     setRules(rl);
   }
@@ -3516,6 +3523,15 @@ export function App() {
                             ? refYear - detailPlayer.age
                             : refYear - 22;
                         const initMonthDay = bdMatch ? bdMatch[2] : "06-15";
+                        const initPosId =
+                          liveDetail?.position_id ??
+                          labelToPosId[(detailPlayer.position || "").toUpperCase()] ??
+                          14;
+                        const initSecPos = (detailPlayer.secondary_positions || "")
+                          .split(",")
+                          .map((s) => labelToPosId[s.trim().toUpperCase()])
+                          .filter((id): id is number => typeof id === "number" && id !== initPosId)
+                          .slice(0, 3);
                         setEditPlayerModal({
                           player: detailPlayer,
                           isOwnSquad: Boolean(liveDetail),
@@ -3526,12 +3542,12 @@ export function App() {
                           jerseyName: detailPlayer.jersey_name || initLast || detailPlayer.full_name,
                           birthYear: initBirthYear,
                           birthMonthDay: initMonthDay,
+                          nationalityId: detailPlayer.nationality_id ?? null,
+                          nationalityName: detailPlayer.nationality ?? "",
                           ovr: liveDetail?.ovr ?? detailPlayer.ovr,
                           pot: liveDetail?.pot ?? detailPlayer.pot,
-                          positionId:
-                            liveDetail?.position_id ??
-                            labelToPosId[(detailPlayer.position || "").toUpperCase()] ??
-                            14,
+                          positionId: initPosId,
+                          secondaryPositions: initSecPos,
                           height: detailPlayer.height || 180,
                           weight: detailPlayer.weight || 75,
                           preferredFoot: detailPlayer.preferred_foot || 1,
@@ -7722,6 +7738,28 @@ export function App() {
                               </button>
                             )}
                             <strong className="ellipsis">{p.name ?? `#${p.playerid}`}</strong>
+                            {activeInjuriesMap.has(p.playerid) && (
+                              <span
+                                title={`Lesionado: ${activeInjuriesMap.get(p.playerid)?.injury_name ?? "Baja médica"}`}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  width: 15,
+                                  height: 15,
+                                  borderRadius: 3,
+                                  background: "rgba(239, 68, 68, 0.18)",
+                                  border: "1px solid rgba(239, 68, 68, 0.55)",
+                                  color: "#ef4444",
+                                  fontSize: "0.72rem",
+                                  fontWeight: 900,
+                                  lineHeight: 1,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                +
+                              </span>
+                            )}
                             {flag && <img src={flag} alt="" className="flag-icon" />}
                           </div>
                         </td>
@@ -7816,7 +7854,7 @@ export function App() {
                                         ? "Infiltrado 100%"
                                         : inj.severity === "knock"
                                           ? `Tocado ~${inj.fitness_impact}%`
-                                          : `Baja +${inj.remaining_days}d`}
+                                          : `Lesionado (${inj.remaining_days}d)`}
                                     </span>
                                   )}
                                   {pt && (
@@ -13979,6 +14017,10 @@ export function App() {
             const eaBirthDays = Math.round(
               (Date.UTC(clampedBirthYear, bm - 1, bd) - Date.UTC(1582, 9, 15)) / 86_400_000
             );
+            const uniqueSecIds = Array.from(
+              new Set(em.secondaryPositions.filter((id) => id >= 0 && id !== em.positionId))
+            ).slice(0, 3);
+            const secondaryPositionsCsv = uniqueSecIds.map((id) => posIdToLabel(id)).join(",");
             const updated = await invoke<PlayerRow | null>("update_player_in_db", {
               input: {
                 ea_player_id: em.player.ea_player_id,
@@ -13991,6 +14033,9 @@ export function App() {
                 pot: Math.max(1, Math.min(99, Math.round(em.pot))),
                 position_id: em.positionId,
                 position_label: posIdToLabel(em.positionId),
+                secondary_positions: secondaryPositionsCsv,
+                nationality_id: em.nationalityId,
+                nationality: em.nationalityName,
                 height: Math.max(140, Math.min(225, Math.round(em.height))),
                 weight: Math.max(45, Math.min(130, Math.round(em.weight))),
                 preferred_foot: em.preferredFoot,
@@ -14011,6 +14056,10 @@ export function App() {
               potential: Math.max(1, Math.min(99, Math.round(em.pot))),
               birthdate: eaBirthDays,
               preferredposition1: em.positionId,
+              preferredposition2: uniqueSecIds[0] ?? -1,
+              preferredposition3: uniqueSecIds[1] ?? -1,
+              preferredposition4: uniqueSecIds[2] ?? -1,
+              ...(em.nationalityId && em.nationalityId > 0 ? { nationality: em.nationalityId } : {}),
               height: Math.max(140, Math.min(225, Math.round(em.height))),
               weight: Math.max(45, Math.min(130, Math.round(em.weight))),
               preferredfoot: em.preferredFoot,
@@ -14149,6 +14198,38 @@ export function App() {
                           setEditPlayerModal((p) => (p ? { ...p, birthYear: Number(e.target.value) || refYear - 20 } : null))
                         }
                       />
+                    </label>
+                    <label>
+                      Nacionalidad
+                      <select
+                        value={em.nationalityId ?? ""}
+                        onChange={(e) => {
+                          const nid = e.target.value ? Number(e.target.value) : null;
+                          const found = nationalityOptions.find((n) => n.id === nid);
+                          setEditPlayerModal((p) =>
+                            p
+                              ? {
+                                  ...p,
+                                  nationalityId: nid,
+                                  nationalityName: found?.name ?? p.nationalityName,
+                                }
+                              : null
+                          );
+                        }}
+                      >
+                        <option value="">Sin especificar</option>
+                        {em.nationalityId &&
+                          !nationalityOptions.some((n) => n.id === em.nationalityId) && (
+                            <option value={em.nationalityId}>
+                              {em.nationalityName || `País #${em.nationalityId}`}
+                            </option>
+                          )}
+                        {nationalityOptions.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.name}
+                          </option>
+                        ))}
+                      </select>
                     </label>
                     <label>
                       Pie hábil
@@ -14306,6 +14387,46 @@ export function App() {
                         ))}
                       </select>
                     </label>
+                  </div>
+
+                  <div className="editor-stats-summary-bar" style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}>
+                    {[0, 1, 2].map((slotIdx) => {
+                      const val = em.secondaryPositions[slotIdx] ?? -1;
+                      return (
+                        <label key={slotIdx}>
+                          Posición secundaria {slotIdx + 1}
+                          <select
+                            value={val}
+                            onChange={(e) => {
+                              const nextVal = Number(e.target.value);
+                              setEditPlayerModal((p) => {
+                                if (!p) return null;
+                                const next = [...p.secondaryPositions];
+                                while (next.length <= slotIdx) next.push(-1);
+                                next[slotIdx] = nextVal;
+                                return {
+                                  ...p,
+                                  secondaryPositions: next.filter(
+                                    (id, idx) => id >= 0 && id !== p.positionId && next.indexOf(id) === idx
+                                  ),
+                                };
+                              });
+                            }}
+                          >
+                            <option value={-1}>Ninguna</option>
+                            {POS_SELECT_OPTIONS.filter(
+                              (opt) =>
+                                opt.id !== em.positionId &&
+                                (opt.id === val || !em.secondaryPositions.includes(opt.id))
+                            ).map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      );
+                    })}
                   </div>
 
                   <div className="editor-attrs-grid">

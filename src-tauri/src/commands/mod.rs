@@ -304,6 +304,15 @@ pub fn list_nationalities(state: State<'_, AppState>) -> Result<Vec<String>, App
 }
 
 #[tauri::command]
+pub fn list_nationality_options(
+    state: State<'_, AppState>,
+) -> Result<Vec<queries::NationalityOption>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    queries::list_nationality_options(conn)
+}
+
+#[tauri::command]
 pub fn get_bridge_status() -> BridgeStatus {
     let bridge_dir = default_bridge_dir();
     BridgeStatus {
@@ -895,6 +904,12 @@ pub struct UpdatePlayerDbInput {
     pub pot: i64,
     pub position_id: i64,
     pub position_label: String,
+    #[serde(default)]
+    pub secondary_positions: Option<String>,
+    #[serde(default)]
+    pub nationality_id: Option<i64>,
+    #[serde(default)]
+    pub nationality: Option<String>,
     pub height: i64,
     pub weight: i64,
     pub preferred_foot: i64,
@@ -949,16 +964,19 @@ pub fn update_player_in_db(
              pot = ?8,
              position_id = ?9,
              position = ?10,
-             height = ?11,
-             weight = ?12,
-             preferred_foot = ?13,
-             skill_moves = ?14,
-             weak_foot = ?15,
-             jersey_number = COALESCE(?16, jersey_number),
-             wage = COALESCE(?17, wage),
-             contract_until = COALESCE(?18, contract_until),
-             attributes_json = ?19
-         WHERE ea_player_id = ?20",
+             secondary_positions = COALESCE(?11, secondary_positions),
+             nationality_id = COALESCE(?12, nationality_id),
+             nationality = COALESCE(NULLIF(?13, ''), nationality),
+             height = ?14,
+             weight = ?15,
+             preferred_foot = ?16,
+             skill_moves = ?17,
+             weak_foot = ?18,
+             jersey_number = COALESCE(?19, jersey_number),
+             wage = COALESCE(?20, wage),
+             contract_until = COALESCE(?21, contract_until),
+             attributes_json = ?22
+         WHERE ea_player_id = ?23",
         rusqlite::params![
             fn_t,
             ln_t,
@@ -970,6 +988,9 @@ pub fn update_player_in_db(
             input.pot.clamp(1, 99),
             input.position_id.clamp(0, 27),
             input.position_label,
+            input.secondary_positions.as_deref(),
+            input.nationality_id.filter(|&id| id > 0),
+            input.nationality.as_deref().map(str::trim),
             input.height.clamp(140, 225),
             input.weight.clamp(45, 130),
             input.preferred_foot.clamp(1, 2),
@@ -4114,14 +4135,60 @@ pub fn process_due_pending_transfers(
     // Primero se encolan las órdenes al bridge; solo si eso funciona se marcan
     // como ejecutados en BD. Antes se marcaban y el error de envío se tragaba,
     // perdiendo el fichaje acordado.
-    let due_preview: Vec<PendingTransferRow> = {
+    let (due_preview, superseded_ids): (Vec<PendingTransferRow>, Vec<(PendingTransferRow, String)>) = {
         let guard = lock_db(&state)?;
         let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
-        query_pending_transfers_inner(conn)?
+        let mut valid = Vec::new();
+        let mut cancelled = Vec::new();
+        for pt in query_pending_transfers_inner(conn)?
             .into_iter()
             .filter(|pt| pt.effective_date_int <= current_date_int)
-            .collect()
+        {
+            if (pt.action == "sell_player" || pt.action == "loan_player") && pt.from_team_id.is_some() {
+                let cur_team: Option<(Option<i64>, String)> = conn
+                    .query_row(
+                        "SELECT p.team_id, COALESCE(t.name, 'otro club')
+                         FROM players p
+                         LEFT JOIN teams t ON t.ea_team_id = p.team_id
+                         WHERE p.ea_player_id = ?1
+                         LIMIT 1",
+                        [pt.ea_player_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                if let Some((Some(cur_tid), cur_tname)) = cur_team {
+                    if Some(cur_tid) != pt.from_team_id && Some(cur_tid) != pt.to_team_id {
+                        cancelled.push((pt, cur_tname));
+                        continue;
+                    }
+                }
+            }
+            valid.push(pt);
+        }
+        (valid, cancelled)
     };
+    if !superseded_ids.is_empty() {
+        let guard = lock_db(&state)?;
+        let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+        for (pt, cur_tname) in &superseded_ids {
+            let _ = conn.execute(
+                "UPDATE pending_transfers SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
+                [pt.id],
+            );
+            let subj = format!("Preacuerdo anulado: {}", pt.player_name);
+            let body = format!(
+                "{} ya salió hacia {} antes de la apertura del mercado, por lo que queda sin efecto el preacuerdo con {}.",
+                pt.player_name, cur_tname, pt.to_team_name
+            );
+            let _ = conn.execute(
+                "INSERT INTO inbox_messages (
+                    in_game_date, category, sender_name, sender_team_id,
+                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                 ) VALUES (?1, 'board_report', 'Dirección Deportiva', NULL, ?2, ?3, ?4, ?5, '{}', 'unread', 0)",
+                rusqlite::params![current_date, pt.ea_player_id, pt.player_name, subj, body],
+            );
+        }
+    }
     let bridge_dir = default_bridge_dir();
     for pt in &due_preview {
         let payload = match pt.action.as_str() {
@@ -4307,6 +4374,43 @@ pub fn sync_live_transfer_history(
                 .unwrap_or(0);
             if item_key == 0 || has_later == 0 {
                 sync_player_team_in_db(conn, item.ea_player_id, item.to_team_id, 0);
+                // Si el jugador ya tenía un preacuerdo de salida pendiente hacia otro club (p.ej. PSG)
+                // y en el juego se marchó antes por cláusula o traspaso a otro club (p.ej. Chelsea),
+                // anulamos el preacuerdo pendiente para evitar un movimiento duplicado en enero.
+                if let Some(uid) = user_team_id {
+                    if item.from_team_id == Some(uid) && item.to_team_id.is_some() {
+                        let superseded: Option<(i64, String, String)> = conn
+                            .query_row(
+                                "SELECT id, player_name, to_team_name FROM pending_transfers
+                                 WHERE status = 'pending'
+                                   AND ea_player_id = ?1
+                                   AND action IN ('sell_player', 'loan_player')
+                                   AND COALESCE(to_team_id, -1) != COALESCE(?2, -1)
+                                 LIMIT 1",
+                                rusqlite::params![item.ea_player_id, item.to_team_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .ok();
+                        if let Some((pt_id, pname, pt_to)) = superseded {
+                            let _ = conn.execute(
+                                "UPDATE pending_transfers SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
+                                [pt_id],
+                            );
+                            let subj = format!("Preacuerdo anulado por traspaso previo: {pname}");
+                            let body = format!(
+                                "{pname} ha salido hacia {} dentro de EA FC 25 (ej. pago de cláusula), por lo que queda anulado automáticamente el preacuerdo pendiente con {pt_to}.",
+                                item.to_team_name
+                            );
+                            let _ = conn.execute(
+                                "INSERT INTO inbox_messages (
+                                    in_game_date, category, sender_name, sender_team_id,
+                                    ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                                 ) VALUES (?1, 'board_report', 'Dirección Deportiva', NULL, ?2, ?3, ?4, ?5, '{}', 'unread', 0)",
+                                rusqlite::params![item.in_game_date, item.ea_player_id, pname, subj, body],
+                            );
+                        }
+                    }
+                }
             }
         }
         tx.commit()?;
