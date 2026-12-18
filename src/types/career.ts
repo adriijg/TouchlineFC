@@ -575,6 +575,8 @@ export interface CareerStatePayload {
   youth_scouts?: LiveYouthScout[];
   youth_missions?: LiveYouthMission[];
   player_awards?: LivePlayerAward[];
+  board_confidence?: number | null;
+  manager_prestige?: number | null;
   team_sheets?: Record<string, { formation_id?: number | null; starters: number[] }>;
 }
 

@@ -9296,6 +9296,39 @@ pub fn preview_performance_ovr(
         .collect()
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct DynamicOvrUpdateInput {
+    pub ea_player_id: i64,
+    pub new_ovr: i64,
+}
+
+#[tauri::command]
+pub fn apply_dynamic_ovr_updates(
+    state: State<'_, AppState>,
+    updates: Vec<DynamicOvrUpdateInput>,
+) -> Result<usize, AppError> {
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+    let tx = conn.transaction()?;
+    let mut updated = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE players
+             SET ovr = ?1,
+                 pot = MAX(pot, ?1)
+             WHERE ea_player_id = ?2",
+        )?;
+        for u in &updates {
+            let ovr = u.new_ovr.clamp(40, 99);
+            if u.ea_player_id > 0 {
+                updated += stmt.execute(rusqlite::params![ovr, u.ea_player_id])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
 
 // ---------------------------------------------------------------------------
 // Sexta pasada: rueda de prensa, ojeo con informes y academia.

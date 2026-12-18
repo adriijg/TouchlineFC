@@ -302,7 +302,12 @@ local function collect_user_squad(user_team_id, cdate)
     local morale_tbl = LE and LE.db and LE.db:GetTable("career_playermorale")
     if morale_tbl then
         local mf = morale_tbl.fields or {}
-        local f_morale = mf.morale and "morale" or (mf.overallmorale and "overallmorale") or nil
+        local f_morale = mf.morale and "morale"
+            or (mf.overallmorale and "overallmorale")
+            or (mf.currentmorale and "currentmorale")
+            or (mf.player_morale and "player_morale")
+            or (mf.moralelevel and "moralelevel")
+            or nil
         local f_contract = mf.contract and "contract" or (mf.contractmorale and "contractmorale") or nil
         local f_playtime = mf.playtime and "playtime" or (mf.playtimemorale and "playtimemorale") or nil
         local f_teamperf = mf.teamperf and "teamperf" or (mf.teamperformancemorale and "teamperformancemorale") or nil
@@ -2364,6 +2369,35 @@ local function export_career_state(trigger_event, full_sync)
         return sheets
     end
 
+    local board_confidence = nil
+    local manager_prestige = nil
+    if LE and LE.db then
+        local mi_tbl = LE.db:GetTable("career_managerinfo")
+        if mi_tbl and mi_tbl.fields then
+            local mr = safe_first_record(mi_tbl)
+            if mr > 0 then
+                local mf = mi_tbl.fields
+                local bc_col = (mf.boardconfidence and "boardconfidence")
+                    or (mf.confidence and "confidence")
+                    or (mf.boardrating and "boardrating")
+                    or (mf.manager_rating and "manager_rating")
+                    or nil
+                local mp_col = (mf.managerprestige and "managerprestige")
+                    or (mf.prestige and "prestige")
+                    or (mf.reputation and "reputation")
+                    or nil
+                if bc_col then
+                    local ok_bc, v_bc = pcall(mi_tbl.GetRecordFieldValue, mi_tbl, mr, bc_col)
+                    if ok_bc and tonumber(v_bc) then board_confidence = tonumber(v_bc) end
+                end
+                if mp_col then
+                    local ok_mp, v_mp = pcall(mi_tbl.GetRecordFieldValue, mi_tbl, mr, mp_col)
+                    if ok_mp and tonumber(v_mp) then manager_prestige = tonumber(v_mp) end
+                end
+            end
+        end
+    end
+
     local payload = {
         schema_version = 2,
         in_cm = true,
@@ -2373,6 +2407,8 @@ local function export_career_state(trigger_event, full_sync)
         user_league_id = user_league_id,
         is_national_team = is_national_team,
         transfer_budget = transfer_budget,
+        board_confidence = board_confidence,
+        manager_prestige = manager_prestige,
         career_date = cdate,
         trigger_event = trigger_event or "manual",
         updated_at = safe_time(),

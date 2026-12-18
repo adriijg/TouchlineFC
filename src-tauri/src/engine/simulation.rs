@@ -213,18 +213,18 @@ pub fn performance_ovr(input: &PerformanceOvrInput) -> PerformanceOvrResult {
     if cs_delta.abs() >= 0.4 {
         reasons.push(format!("{} porterías a cero", input.clean_sheets));
     }
-    // Edad continua: jóvenes con minutos crecen, veteranos declinan.
+    // Edad continua: jóvenes con minutos crecen, veteranos declinan (salvo alto rendimiento).
     let minutes_factor = (minutes as f64 / 2700.0).clamp(0.2, 1.0);
     let age_delta = if input.age <= 21 {
-        1.1 * minutes_factor
+        1.2 * minutes_factor
     } else if input.age <= 24 {
-        0.55 * minutes_factor
+        0.6 * minutes_factor
     } else if input.age >= 34 {
-        -1.3
+        if rating_raw >= 7.4 && minutes >= 1800 { -0.5 } else { -1.3 }
     } else if input.age >= 32 {
-        -0.9
+        if rating_raw >= 7.4 && minutes >= 1800 { -0.3 } else { -0.9 }
     } else if input.age >= 30 {
-        -0.45
+        if rating_raw >= 7.3 && minutes >= 1800 { -0.1 } else { -0.45 }
     } else {
         0.0
     };
@@ -235,10 +235,23 @@ pub fn performance_ovr(input: &PerformanceOvrInput) -> PerformanceOvrResult {
             "declive por edad".to_string()
         });
     }
-    let delta_f = (rating_delta + production_delta + cs_delta + age_delta).clamp(-3.0, 4.0);
+    // Penalización por mal rendimiento sostenido independientemente de la edad.
+    let flop_penalty = if rating_raw > 0.0 && rating_raw < 6.3 && minutes >= 900 {
+        reasons.push("bajo rendimiento sostenido".to_string());
+        -0.8
+    } else {
+        0.0
+    };
+    let delta_f = (rating_delta + production_delta + cs_delta + age_delta + flop_penalty).clamp(-3.0, 4.0);
     let mut suggested = ovr + delta_f.round() as i64;
-    if suggested > pot + 1 {
-        suggested = pot + 1;
+    // El POT estático deja de ser un muro rígido si el futbolista rinde a nivel élite.
+    let pot_ceiling = if delta_f >= 1.5 && rating_raw >= 7.4 && minutes >= 1600 {
+        pot + 3
+    } else {
+        pot + 1
+    };
+    if suggested > pot_ceiling {
+        suggested = pot_ceiling;
     }
     suggested = suggested.clamp(40, 99);
     PerformanceOvrResult {
@@ -305,6 +318,23 @@ mod tests {
             apps: 34, minutes: 2900, avg_rating: 7.6, goals: 20, assists: 8,
             clean_sheets: 0, is_goalkeeper_or_defender: false,
         });
-        assert!(r.delta >= 2 && r.suggested_ovr <= 88);
+        assert!(r.delta >= 2 && r.suggested_ovr <= 90);
+    }
+
+    #[test]
+    fn dynamic_ovr_breaks_static_pot_when_elite_and_penalizes_flop() {
+        let breakout = performance_ovr(&PerformanceOvrInput {
+            ea_player_id: 10, name: "Revelación".into(), ovr: 76, pot: 77, age: 22,
+            apps: 32, minutes: 2600, avg_rating: 7.8, goals: 18, assists: 9,
+            clean_sheets: 0, is_goalkeeper_or_defender: false,
+        });
+        assert!(breakout.suggested_ovr > 77 && breakout.suggested_ovr <= 80);
+
+        let flop = performance_ovr(&PerformanceOvrInput {
+            ea_player_id: 11, name: "Bajo nivel".into(), ovr: 84, pot: 86, age: 26,
+            apps: 20, minutes: 1500, avg_rating: 6.0, goals: 1, assists: 0,
+            clean_sheets: 0, is_goalkeeper_or_defender: false,
+        });
+        assert!(flop.delta < 0);
     }
 }

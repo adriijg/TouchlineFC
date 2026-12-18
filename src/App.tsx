@@ -484,6 +484,10 @@ export function App() {
   const [showInfirmary, setShowInfirmary] = useState<boolean>(false);
   const [detailSeasonHistory, setDetailSeasonHistory] = useState<PlayerSeasonHistoryRow[]>([]);
   const [detailCompStats, setDetailCompStats] = useState<PlayerCompetitionStatRow[]>([]);
+  const [dynamicOvrOpen, setDynamicOvrOpen] = useState(false);
+  const [dynamicOvrRows, setDynamicOvrRows] = useState<PerformanceOvrResult[]>([]);
+  const [dynamicOvrSelected, setDynamicOvrSelected] = useState<Set<number>>(() => new Set());
+  const [dynamicOvrBusy, setDynamicOvrBusy] = useState(false);
   const [detailMovements, setDetailMovements] = useState<PlayerMovementRow[]>([]);
   const [detailMatchMinutes, setDetailMatchMinutes] = useState<PlayerMatchMinuteRecord[]>([]);
   const [playedMatches, setPlayedMatches] = useState<PlayedMatchRow[]>([]);
@@ -6041,7 +6045,10 @@ export function App() {
                 <div className="morale-grid">
                   <div className="morale-card">
                     <span className="morale-label">Confianza Directiva</span>
-                    <strong>{boardMood}% · {moodLabel(boardMood)}</strong>
+                    <strong>
+                      {boardMood}% · {moodLabel(boardMood)}
+                      {liveState?.board_confidence != null ? ` (EA: ${liveState.board_confidence}%)` : ""}
+                    </strong>
                     <div className="fm-confidence-bar"><span style={{ width: `${boardMood}%` }} /></div>
                     <small className="muted">
                       {userStanding
@@ -7177,6 +7184,40 @@ export function App() {
                   title="Ordenar XI inicial automáticamente según la formación"
                 >
                   Auto-11
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={async () => {
+                    const perfPlayers = (liveState?.squad ?? []).map((pl) => ({
+                      ea_player_id: pl.playerid,
+                      name: pl.name ?? `Jugador #${pl.playerid}`,
+                      ovr: pl.ovr ?? 65,
+                      pot: pl.pot ?? pl.ovr ?? 65,
+                      age: pl.age ?? 25,
+                      apps: pl.apps ?? 0,
+                      minutes: getLiveMinutes(pl),
+                      avg_rating: pl.avg_rating ?? 0,
+                      goals: pl.goals ?? 0,
+                      assists: pl.assists ?? 0,
+                      clean_sheets: pl.clean_sheets ?? 0,
+                      is_goalkeeper_or_defender: ["POR", "DFC", "LD", "LI", "CAD", "CAI"].includes(
+                        posIdToLabel(pl.position_id)
+                      ),
+                    }));
+                    const res = await invoke<PerformanceOvrResult[]>("preview_performance_ovr", {
+                      players: perfPlayers,
+                    });
+                    setDynamicOvrRows(res);
+                    setDynamicOvrSelected(
+                      new Set(res.filter((r) => r.delta !== 0).map((r) => r.ea_player_id))
+                    );
+                    setDynamicOvrOpen(true);
+                  }}
+                  disabled={!liveState?.in_cm || orderedSquad.length === 0}
+                  title="Evalúa y aplica subidas/bajadas de OVR por rendimiento real (superando el POT estático)"
+                >
+                  Overall Dinámico
                 </button>
                 <button
                   type="button"
@@ -11064,58 +11105,6 @@ export function App() {
                       <button
                         key={y}
                         type="button"
-                        className={transferModal.years === y ? "active" : ""}
-                        onClick={() => setTransferModal({ ...transferModal, years: y })}
-                      >
-                        {y} {y === 1 ? "año" : "años"}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="money-control">
-                  <div className="money-head">
-                    <span>Prima de fichaje</span>
-                    <strong>{formatMoney(transferModal.signingBonus)}</strong>
-                  </div>
-                  <div className="step-btns">
-                    {[
-                      { label: "0 €", val: 0 },
-                      { label: "-500 K€", delta: -500_000 },
-                      { label: "-100 K€", delta: -100_000 },
-                      { label: "+100 K€", delta: 100_000 },
-                      { label: "+500 K€", delta: 500_000 },
-                    ].map((b) => (
-                      <button
-                        key={b.label}
-                        type="button"
-                        className="btn-step"
-                        onClick={() =>
-                          setTransferModal({
-                            ...transferModal,
-                            signingBonus:
-                              b.val !== undefined
-                                ? b.val
-                                : Math.max(0, transferModal.signingBonus + (b.delta ?? 0)),
-                          })
-                        }
-                      >
-                        {b.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="money-control">
-                  <div className="money-head">
-                    <span>Cláusula de rescisión</span>
-                    <strong>
-                      {transferModal.releaseClause > 0
-                        ? formatMoney(transferModal.releaseClause)
-                        : "Sin cláusula"}
-                    </strong>
-                  </div>
-                  <div className="pill-select">
                     {[
                       { label: "Sin", val: 0 },
                       {
@@ -14317,6 +14306,135 @@ export function App() {
             refreshNews();
           }}
         />
+      )}
+
+      {dynamicOvrOpen && (
+        <div className="modal-backdrop" onClick={() => !dynamicOvrBusy && setDynamicOvrOpen(false)}>
+          <div className="card modal modal-wide" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 880 }}>
+            <div className="section-head">
+              <div>
+                <h3 style={{ margin: 0 }}>Motor de Overall Dinámico</h3>
+                <small className="muted">
+                  Evalúa rendimiento real (nota media, goles/asistencias/porterías a cero, minutos y edad) reduciendo el límite estático del POT.
+                </small>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={dynamicOvrBusy}
+                onClick={() => setDynamicOvrOpen(false)}
+              >
+                Cerrar
+              </button>
+            </div>
+            <div className="table-wrap" style={{ maxHeight: 420, overflowY: "auto", marginTop: 10 }}>
+              <table className="compact-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 32 }}>Sel.</th>
+                    <th>Jugador</th>
+                    <th className="num">OVR</th>
+                    <th className="num">Sugerido</th>
+                    <th className="num">Δ</th>
+                    <th>Motivo</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dynamicOvrRows.map((row) => {
+                    const checked = dynamicOvrSelected.has(row.ea_player_id);
+                    const deltaColor =
+                      row.delta > 0 ? "#4ade80" : row.delta < 0 ? "#f87171" : "var(--muted)";
+                    return (
+                      <tr key={row.ea_player_id}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={dynamicOvrBusy || row.delta === 0}
+                            onChange={(e) => {
+                              setDynamicOvrSelected((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(row.ea_player_id);
+                                else next.delete(row.ea_player_id);
+                                return next;
+                              });
+                            }}
+                          />
+                        </td>
+                        <td><strong>{row.name}</strong></td>
+                        <td className="num">{row.current_ovr}</td>
+                        <td className="num"><strong>{row.suggested_ovr}</strong></td>
+                        <td className="num" style={{ color: deltaColor, fontWeight: 700 }}>
+                          {row.delta > 0 ? `+${row.delta}` : row.delta}
+                        </td>
+                        <td className="muted" style={{ fontSize: "0.78rem" }}>{row.reason}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="modal-actions" style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={dynamicOvrBusy}
+                onClick={() => setDynamicOvrOpen(false)}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={dynamicOvrBusy || dynamicOvrSelected.size === 0}
+                onClick={async () => {
+                  const chosen = dynamicOvrRows.filter(
+                    (r) => dynamicOvrSelected.has(r.ea_player_id) && r.delta !== 0
+                  );
+                  if (chosen.length === 0) return;
+                  setDynamicOvrBusy(true);
+                  try {
+                    await invoke<number>("apply_dynamic_ovr_updates", {
+                      updates: chosen.map((r) => ({
+                        ea_player_id: r.ea_player_id,
+                        new_ovr: r.suggested_ovr,
+                      })),
+                    });
+                    for (const r of chosen) {
+                      await sendBridgeAction("edit_player", {
+                        ea_player_id: r.ea_player_id,
+                        fields: {
+                          overallrating: r.suggested_ovr,
+                        },
+                      });
+                    }
+                    await sendBridgeAction("sync_state");
+                    setDynamicOvrOpen(false);
+                    setNoticeModal({
+                      tone: "success",
+                      title: "Overall Dinámico aplicado",
+                      message: `Se han actualizado ${chosen.length} jugadores en TouchlineFC y enviado la actualización a EA FC 25.`,
+                      details: chosen.map(
+                        (r) => `${r.name}: ${r.current_ovr} → ${r.suggested_ovr} (${r.delta > 0 ? `+${r.delta}` : r.delta})`
+                      ),
+                    });
+                  } catch (err) {
+                    setNoticeModal({
+                      tone: "error",
+                      title: "Error al aplicar Overall Dinámico",
+                      message: String(err),
+                    });
+                  } finally {
+                    setDynamicOvrBusy(false);
+                  }
+                }}
+              >
+                {dynamicOvrBusy
+                  ? "Aplicando..."
+                  : `Aplicar (${dynamicOvrSelected.size}) en TouchlineFC y EA FC 25`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {noticeModal && (

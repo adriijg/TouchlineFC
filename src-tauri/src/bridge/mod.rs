@@ -424,6 +424,10 @@ pub struct CareerStatePayload {
     #[serde(default)]
     pub player_awards: Vec<LivePlayerAward>,
     #[serde(default)]
+    pub board_confidence: Option<i64>,
+    #[serde(default)]
+    pub manager_prestige: Option<i64>,
+    #[serde(default)]
     pub team_sheets: std::collections::HashMap<String, LiveTeamSheet>,
 }
 

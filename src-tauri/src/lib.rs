@@ -154,6 +154,7 @@ pub fn run() {
             commands::generate_sanction_alerts,
             commands::simulate_other_league_stats,
             commands::preview_performance_ovr,
+            commands::apply_dynamic_ovr_updates,
             commands::start_press_conference,
             commands::reply_press_conference,
             commands::list_press_deltas,

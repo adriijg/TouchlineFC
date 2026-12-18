@@ -451,6 +451,22 @@ export function AcademyView({
           >
             Ver atributos reales en EA FC 25
           </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              const p = contextMenu.player;
+              setContextMenu(null);
+              setNotice(
+                `Para ascender a ${
+                  p.name || `Juvenil #${p.playerid}`
+                } al primer equipo sin corromper la academia de EA FC 25, promuévelo desde la pantalla de Academia dentro del juego; Live Editor no permite eliminar registros de career_youthplayers desde Lua. En cuanto lo asciendas en el juego, pulsa «Sincronizar FC 25» y aparecerá automáticamente en tu Plantilla.`
+              );
+              void sendBridgeAction("sync_state", {});
+            }}
+          >
+            Subir al primer equipo (info)
+          </button>
           <div style={{ paddingTop: 4, borderTop: "1px solid var(--border)" }}>
             <small className="muted" style={{ display: "block", padding: "2px 6px" }}>
               Entrenamiento personalizado (aplica en EA FC 25)
