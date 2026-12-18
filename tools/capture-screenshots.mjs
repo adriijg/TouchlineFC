@@ -27,6 +27,7 @@ const inbox=[
  {id:1,created_at:"",in_game_date:"16/12/2025",category:"sanction_alert",sender_name:"Competición",sender_team_id:null,ea_player_id:1005,player_name:"Pivote",subject:"Apercibido de sanción",body:"Pivote acumula 4 amarillas: la próxima le costará un partido.",payload_json:"{}",status:"unread",requires_action:false},
  {id:2,created_at:"",in_game_date:"11/12/2025",category:"match_summary",sender_name:"Cuerpo técnico",sender_team_id:null,ea_player_id:null,player_name:null,subject:"Resumen: Real Ejemplo 2-1 Otro FC",body:"Victoria en FA Cup con goles del Delantero y el Extremo Derecho.",payload_json:"{}",status:"read",requires_action:false},
  {id:4,created_at:"",in_game_date:"16/12/2025",category:"transfer_offer",sender_name:"Rival FC",sender_team_id:241,ea_player_id:1009,player_name:"Delantero",subject:"Oferta formal por Delantero (80,0 M€)",body:"El Rival FC paga la cláusula de rescisión de Delantero (80,0 M€). El club no puede bloquear la salida, pero el jugador aún puede decidir quedarse.",payload_json:JSON.stringify({offered_fee:80000000,max_fee:80000000,buyer_team_id:241,buyer_team_name:"Rival FC",buyer_ovr:84,buyer_budget:120000000,estimated_value:65000000,release_clause:80000000,contract_years_left:2}),status:"unread",requires_action:true},
+ {id:5,created_at:"",in_game_date:"16/12/2025",category:"unhappy_player",sender_name:"Suplente Uno",sender_team_id:null,ea_player_id:1011,player_name:"Suplente Uno",subject:"Suplente Uno pide más minutos o una cesión",body:"Míster, quiero jugar. Si no voy a tener minutos, prefiero salir cedido o buscar una salida.",payload_json:"{}",status:"unread",requires_action:true},
  {id:3,created_at:"",in_game_date:"15/12/2025",category:"player_talk",sender_name:"Delantero",sender_team_id:null,ea_player_id:1009,player_name:"Delantero",subject:"Respuesta de Delantero",body:"Gracias, míster. Seguiré trabajando para el equipo.",payload_json:"{}",status:"read",requires_action:false},
 ];
 const played=[{id:1,season_label:"2025/26",match_date_int:20251210,match_date:"10/12/2025",comp_id:99,comp_name:"FA Cup",user_team_name:"Real Ejemplo",home_team_name:"Real Ejemplo",away_team_name:"Otro FC",user_goals:2,opp_goals:1,is_home:true,source:"mock",home_possession:58,away_possession:42,home_shots:14,away_shots:8,home_shots_on_target:6,away_shots_on_target:3,events:[{minute:23,event_type:"goal",ea_player_id:1009,player_name:"Delantero",team_name:"Real Ejemplo",detail:""},{minute:71,event_type:"goal",ea_player_id:1008,player_name:"Extremo Derecho",team_name:"Real Ejemplo",detail:""}],players:squad.slice(0,11).map((p,i)=>({ea_player_id:p.playerid,player_name:p.name,position_id:p.position_id,minutes_played:90,goals:i===9?1:i===8?1:0,assists:i===10?1:0,yellow_cards:0,red_cards:0,clean_sheets:0,saves:i===0?3:0,rating:7.4,is_starter:true,is_motm:i===9}))}];
@@ -35,7 +36,7 @@ const news=[
  {id:4,dedupe_key:"lesion:1",season_label:"2025/26",in_game_date:"14/12/2025",date_int:20251214,category:"lesion",importance:2,source_type:"injury",source_id:1,headline:"Suplente Dos, baja por molestia muscular",body:"Parte médico de Touchline FC: Suplente Dos sufre una molestia muscular. Baja estimada de 14 días; alta prevista el 28/12/2025.",payload_json:JSON.stringify({nav:"squad",ea_player_id:1012}),ea_player_id:1012,ea_team_id:null,is_read:false,created_at:""},
  {id:3,dedupe_key:"hito:1009:goals:10",season_label:"2025/26",in_game_date:"10/12/2025",date_int:20251210,category:"hito",importance:2,source_type:"milestone",source_id:null,headline:"Delantero alcanza los 10 goles esta temporada",body:"Delantero suma ya 10 goles esta temporada con Real Ejemplo.",payload_json:JSON.stringify({nav:"squad",ea_player_id:1009}),ea_player_id:1009,ea_team_id:null,is_read:true,created_at:""},
  {id:2,dedupe_key:"fichaje:1",season_label:"2025/26",in_game_date:"1/8/2025",date_int:20250801,category:"fichaje",importance:3,source_type:"transfer",source_id:1,headline:"Delantero ficha por Real Ejemplo",body:"Delantero llega a Real Ejemplo procedente de Otro FC por 30,0 M€.",payload_json:JSON.stringify({nav:"market",ea_player_id:1009}),ea_player_id:1009,ea_team_id:null,is_read:true,created_at:""},
- {id:1,dedupe_key:"competicion:lider:13:240:20251216",season_label:"2025/26",in_game_date:"16/12/2025",date_int:20251216,category:"competicion",importance:1,source_type:"leader",source_id:null,headline:"Real Ejemplo lidera Premier League",body:"Real Ejemplo encabeza Premier League con 36 puntos.",payload_json:JSON.stringify({nav:"leagues"}),ea_player_id:null,ea_team_id:240,is_read:false,created_at:""},
+ {id:1,dedupe_key:"competicion:lider:13:240:20251216",season_label:"2025/26",in_game_date:"16/12/2025",date_int:20251216,category:"competicion",importance:1,source_type:"leader",source_id:null,headline:"Cambio de liderato: Real Ejemplo lidera Premier League",body:"Real Ejemplo encabeza Premier League con 36 puntos.",payload_json:JSON.stringify({nav:"leagues"}),ea_player_id:null,ea_team_id:240,is_read:false,created_at:""},
 ];
 const talkDeltas=[{ea_player_id:1009,morale_delta:6,days_ago:10,talk_type:"praise",in_game_date:"6/12/2025"}];
 const pressDeltas=[{board_delta:2,fans_delta:3,squad_delta:1,days_ago:6,in_game_date:"10/12/2025",kind:"post"}];
@@ -228,12 +229,16 @@ await page.screenshot({path:`${outDir}12-rueda-prensa.png`});
 console.log("12-rueda-prensa");
 const closePress=page.getByRole("button",{name:/Salir|Cerrar/}).first();
 if(await closePress.count()){await closePress.click();await page.waitForTimeout(500);}
-const scoutBtn=page.locator('button[title="Ojeadores e informes"]').first();
+const marketBtn=page.locator('button[title="HUB de Fichajes y Mercado"]').first();
+if(await marketBtn.count()){await marketBtn.click();await page.waitForTimeout(700);}
+const scoutBtn=page.getByRole("button",{name:"Ojeo",exact:true}).first();
 if(await scoutBtn.count()){await scoutBtn.click();await page.waitForTimeout(900);}
 await page.evaluate(()=>{const el=document.querySelector(".panel-scroll");if(el)el.scrollTop=1100;window.scrollTo(0,1100);});await page.waitForTimeout(400);
 await page.screenshot({path:`${outDir}13-ojeo-informes.png`});
 console.log("13-ojeo-informes");
-const academyBtn=page.locator('button[title="Cantera y promoción al primer equipo"]').first();
+const squadBtnAcademy=page.locator('button[title="Plantilla y Enfermería"]').first();
+if(await squadBtnAcademy.count()){await squadBtnAcademy.click();await page.waitForTimeout(700);}
+const academyBtn=page.getByRole("button",{name:"Academia",exact:true}).first();
 if(await academyBtn.count()){await academyBtn.click();await page.waitForTimeout(900);}
 await page.screenshot({path:`${outDir}14-academia.png`});
 console.log("14-academia");
@@ -256,8 +261,34 @@ await page.screenshot({path:`${outDir}16-ajustes-grid.png`});
 console.log("16-ajustes-grid");
 const hubBtn2=page.locator('button[title="Inicio · HUB del Mánager"]').first();
 if(await hubBtn2.count()){await hubBtn2.click();await page.waitForTimeout(800);}
-await page.evaluate(()=>{const el=document.querySelector(".hub-news-card");if(el)el.scrollIntoView();});
+await page.evaluate(()=>{const el=document.querySelector(".hub-news-carousel");if(el)el.scrollIntoView();});
 await page.waitForTimeout(400);
 await page.screenshot({path:`${outDir}17-hub-noticias-grid.png`});
 console.log("17-hub-noticias-grid");
+// Pasada pantalla por pantalla: escudos/carrusel HUB, arte noticias, subpáginas e interacciones
+await page.evaluate(()=>window.scrollTo(0,0));await page.waitForTimeout(400);
+await page.screenshot({path:`${outDir}18-hub-escudos-carrusel.png`});
+console.log("18-hub-escudos-carrusel");
+const newsBtn=page.locator('button[title="Noticias del Club"]').first();
+if(await newsBtn.count()){await newsBtn.click();await page.waitForTimeout(800);}
+await page.screenshot({path:`${outDir}19-noticias-arte.png`});
+console.log("19-noticias-arte");
+const marketBtn2=page.locator('button[title="HUB de Fichajes y Mercado"]').first();
+if(await marketBtn2.count()){await marketBtn2.click();await page.waitForTimeout(700);}
+const scoutBtn2=page.getByRole("button",{name:"Ojeo",exact:true}).first();
+if(await scoutBtn2.count()){await scoutBtn2.click();await page.waitForTimeout(800);}
+await page.screenshot({path:`${outDir}20-fichajes-ojeo-subpagina.png`});
+console.log("20-fichajes-ojeo-subpagina");
+const squadBtn3=page.locator('button[title="Plantilla y Enfermería"]').first();
+if(await squadBtn3.count()){await squadBtn3.click();await page.waitForTimeout(700);}
+const academyBtn2=page.getByRole("button",{name:"Academia",exact:true}).first();
+if(await academyBtn2.count()){await academyBtn2.click();await page.waitForTimeout(800);}
+await page.screenshot({path:`${outDir}21-plantilla-academia-subpagina.png`});
+console.log("21-plantilla-academia-subpagina");
+const inboxBtn2=page.locator('button[title="Buzón de Mensajes"]').first();
+if(await inboxBtn2.count()){await inboxBtn2.click();await page.waitForTimeout(800);}
+const unhappyMsg=page.locator("text=Suplente Uno pide más minutos").first();
+if(await unhappyMsg.count()){await unhappyMsg.click();await page.waitForTimeout(600);}
+await page.screenshot({path:`${outDir}22-buzon-interacciones.png`});
+console.log("22-buzon-interacciones");
 await browser.close();

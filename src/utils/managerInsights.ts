@@ -13,6 +13,8 @@ export interface ManagerAlert {
   title: string;
   detail: string;
   playerId?: number;
+  /** Tema de conversación sugerido para resolverla hablando. */
+  talkTopic?: string;
 }
 
 export interface TransferWindowStatus {
@@ -133,44 +135,82 @@ export function buildSquadAlerts(args: {
   promises: PlayerPromise[];
   currentDate: CareerDate | null | undefined;
   referenceYear: number;
+  /** Charlas recientes (días desde la charla) para no repetir avisos ya hablados. */
+  recentTalks?: { ea_player_id: number; days_ago: number; talk_type: string }[];
 }): ManagerAlert[] {
-  const { squad, injuries, promises, currentDate, referenceYear } = args;
+  const { squad, injuries, promises, currentDate, referenceYear, recentTalks = [] } = args;
   const alerts: ManagerAlert[] = [];
+  // Si ya hablaste con el jugador hace poco, el aviso se quita de momento:
+  // reaparece cuando pasa el enfriamiento o llega la fecha del acuerdo.
+  const talkedWithin = (playerId: number, days: number) =>
+    recentTalks.some((t) => t.ea_player_id === playerId && t.days_ago >= 0 && t.days_ago <= days);
+  const activeAgreement = (playerId: number, types: string[]) =>
+    promises.find(
+      (pr) => pr.ea_player_id === playerId && pr.status === "active" && types.includes(pr.promise_type)
+    );
+  const agreementDueIn = (deadline: string) => {
+    if (!currentDate) return null;
+    const utc = parseSpanishDate(deadline);
+    return utc === null ? null : daysBetween(currentDate, utc);
+  };
 
   for (const player of squad) {
     const name = player.name ?? `Jugador #${player.playerid}`;
     const yellows = player.yellow_cards ?? 0;
-    if (yellows >= 4) {
+    if (yellows >= 4 && !talkedWithin(player.playerid, 7)) {
       alerts.push({
         id: `cards-${player.playerid}`,
         tone: yellows >= 5 ? "danger" : "warning",
         title: `${name}: apercibido`,
         detail: `${yellows} amarillas acumuladas; revisa el ciclo de sanción de su competición.`,
         playerId: player.playerid,
+        talkTopic: "warn",
       });
     }
     if (player.contract_until && player.contract_until <= referenceYear + 1) {
-      alerts.push({
-        id: `contract-${player.playerid}`,
-        tone: player.contract_until <= referenceYear ? "danger" : "warning",
-        title: `${name}: contrato por expirar`,
-        detail: `Finaliza en ${player.contract_until}. Valora renovar, vender o dejar salir libre.`,
-        playerId: player.playerid,
-      });
+      const agreement = activeAgreement(player.playerid, ["renewal", "contract_review"]);
+      const dueIn = agreement ? agreementDueIn(agreement.deadline_date) : null;
+      if (agreement && dueIn !== null && dueIn > 30) {
+        // Acuerdo registrado (renovar o revisar a final de temporada):
+        // el aviso se quita y reaparece cuando se acerque la fecha.
+      } else if (agreement) {
+        alerts.push({
+          id: `contract-${player.playerid}`,
+          tone: "warning",
+          title: `${name}: toca revisar su contrato`,
+          detail:
+            agreement.promise_type === "renewal"
+              ? `Acordaste renovarle; la fecha límite es ${agreement.deadline_date}.`
+              : `Acordaste revisar su contrato el ${agreement.deadline_date}.`,
+          playerId: player.playerid,
+          talkTopic: "contract_future",
+        });
+      } else if (!talkedWithin(player.playerid, 14)) {
+        alerts.push({
+          id: `contract-${player.playerid}`,
+          tone: player.contract_until <= referenceYear ? "danger" : "warning",
+          title: `${name}: contrato por expirar`,
+          detail: `Finaliza en ${player.contract_until}. Habla con él: acordar renovar o revisar a final de temporada.`,
+          playerId: player.playerid,
+          talkTopic: "contract_future",
+        });
+      }
     }
     const morale = moraleScore(player);
-    if (morale !== null && morale < 40) {
+    if (morale !== null && morale < 40 && !talkedWithin(player.playerid, 14)) {
       alerts.push({
         id: `morale-${player.playerid}`,
         tone: "danger",
         title: `${name}: descontento`,
         detail: `Moral estimada ${Math.round(morale)}%. Hablar con él puede evitar que pida salir.`,
         playerId: player.playerid,
+        talkTopic: "motivate",
       });
     }
   }
 
   for (const injury of injuries.filter((item) => {
+    if (talkedWithin(item.ea_player_id, 14)) return false;
     if (item.status !== "active") return false;
     if (!currentDate) return true;
     const ret = parseSpanishDate(item.expected_return_date);
@@ -185,7 +225,13 @@ export function buildSquadAlerts(args: {
     });
   }
 
-  for (const promise of promises.filter((item) => item.status === "active")) {
+  for (const promise of promises.filter(
+    (item) =>
+      item.status === "active" &&
+      item.promise_type !== "contract_review" &&
+      item.promise_type !== "loan_review" &&
+      item.promise_type !== "renewal"
+  )) {
     const deadline = parseSpanishDate(promise.deadline_date);
     const remaining = currentDate && deadline !== null ? daysBetween(currentDate, deadline) : null;
     if (remaining !== null && remaining <= 10) {
@@ -200,6 +246,7 @@ export function buildSquadAlerts(args: {
               ? "Vence hoy."
               : `Quedan ${remaining} día${remaining === 1 ? "" : "s"} para cumplirla.`,
         playerId: promise.ea_player_id,
+        talkTopic: "promise_minutes",
       });
     }
   }
