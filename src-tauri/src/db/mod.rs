@@ -974,6 +974,21 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             )",
             [],
         );
+        // Una lesión activa y una promesa activa por tipo y jugador: el
+        // dedupe vivía solo en código; ahora también en la BD.
+        let _ = conn.execute(
+            "DELETE FROM player_injuries WHERE status = 'active' AND id NOT IN (
+                SELECT MIN(id) FROM player_injuries WHERE status = 'active' GROUP BY ea_player_id
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM player_promises WHERE status = 'active' AND id NOT IN (
+                SELECT MIN(id) FROM player_promises WHERE status = 'active'
+                GROUP BY ea_player_id, promise_type
+            )",
+            [],
+        );
         let _ = conn.execute("PRAGMA user_version = 3", []);
     }
 
@@ -1005,6 +1020,10 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
                 COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, movement_type);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_pms_match_player
             ON player_match_stats(match_id, player_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_injuries_one_active
+            ON player_injuries(ea_player_id) WHERE status = 'active';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_promises_one_active
+            ON player_promises(ea_player_id, promise_type) WHERE status = 'active';
         ",
     );
 

@@ -1826,7 +1826,7 @@ pub fn create_player_promise(
             let target = target_delta_minutes.unwrap_or(180).max(45);
             let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
             conn.execute(
-                "INSERT INTO player_promises (
+                "INSERT OR IGNORE INTO player_promises (
                     ea_player_id, player_name, promise_type, baseline_minutes,
                     baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', '')",
@@ -2100,7 +2100,7 @@ pub fn evaluate_or_simulate_injuries(
             _ => "Lesión en partido/entrenamiento (EA FC 25)".to_string(),
         };
         conn.execute(
-            "INSERT INTO player_injuries (
+            "INSERT OR IGNORE INTO player_injuries (
                 ea_player_id, player_name, injury_name, severity, cause,
                 start_date, expected_return_date, duration_days, status, resolved_date,
                 injury_zone, fitness_impact, fitness_restored, is_infiltrated, infiltrated_on_date
@@ -2213,7 +2213,7 @@ pub fn evaluate_or_simulate_injuries(
 
         for g in generated {
             conn.execute(
-                "INSERT INTO player_injuries (
+                "INSERT OR IGNORE INTO player_injuries (
                     ea_player_id, player_name, injury_name, severity, cause,
                     start_date, expected_return_date, duration_days, status, resolved_date,
                     injury_zone, fitness_impact, fitness_restored, is_infiltrated, infiltrated_on_date
@@ -4701,11 +4701,15 @@ fn meta_get(conn: &rusqlite::Connection, key: &str) -> Option<String> {
 }
 
 fn meta_set(conn: &rusqlite::Connection, key: &str, value: &str) {
-    let _ = conn.execute(
+    // No propagar (muchos llamadores son best-effort), pero nunca tragar en
+    // silencio: semilla/ticks que no persisten deben verse en el log.
+    if let Err(e) = conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         rusqlite::params![key, value],
-    );
+    ) {
+        eprintln!("[touchline] meta_set({key}) falló: {e}");
+    }
 }
 
 /// Semilla estable por carrera (persistida en meta): los motores ya no
@@ -6804,7 +6808,7 @@ pub fn sync_live_standings_cache(
             .ok()
             .or_else(|| {
                 conn.query_row(
-                    "SELECT season_label FROM played_matches ORDER BY date_int DESC LIMIT 1",
+                    "SELECT season_label FROM played_matches ORDER BY match_date_int DESC LIMIT 1",
                     [],
                     |r| r.get(0),
                 )
@@ -8426,7 +8430,7 @@ pub fn talk_to_player(
             let baseline_matches = live.as_ref().and_then(|p| p.apps).unwrap_or(0);
             let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
             conn.execute(
-                "INSERT INTO player_promises (
+                "INSERT OR IGNORE INTO player_promises (
                     ea_player_id, player_name, promise_type, baseline_minutes,
                     baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                  ) VALUES (?1, ?2, 'minutes', ?3, ?4, ?5, ?6, ?7, 'active', '')",
@@ -8631,7 +8635,7 @@ pub fn convince_player_to_stay(
         if exists == 0 {
             let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
             conn.execute(
-                "INSERT INTO player_promises (
+                "INSERT OR IGNORE INTO player_promises (
                     ea_player_id, player_name, promise_type, baseline_minutes,
                     baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                  ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
@@ -9119,7 +9123,7 @@ pub fn reply_player_conversation(
     if let Some(target) = resolution.promise_target_minutes {
         let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
         conn.execute(
-            "INSERT INTO player_promises (
+            "INSERT OR IGNORE INTO player_promises (
                 ea_player_id, player_name, promise_type, baseline_minutes,
                 baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
              ) VALUES (?1, ?2, 'minutes', ?3, ?4, ?5, ?6, ?7, 'active', '')",
@@ -9148,7 +9152,7 @@ pub fn reply_player_conversation(
             if exists == 0 {
                 let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
                 conn.execute(
-                    "INSERT INTO player_promises (
+                    "INSERT OR IGNORE INTO player_promises (
                         ea_player_id, player_name, promise_type, baseline_minutes,
                         baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                      ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
@@ -9728,7 +9732,12 @@ fn scout_ratings(conn: &Connection, salt: &str) -> (i64, i64) {
 
 fn list_scouts_inner(conn: &Connection) -> Result<Vec<ScoutRow>, AppError> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM scouts", [], |r| r.get(0))?;
-    if count == 0 {
+    // Sembrar solo la primera vez: si Adri borra todos los ojeadores, no
+    // deben resucitar en la siguiente lectura.
+    if count > 0 && meta_get(conn, "scouts_seeded").is_none() {
+        meta_set(conn, "scouts_seeded", "1");
+    }
+    if count == 0 && meta_get(conn, "scouts_seeded").is_none() {
         // Equipo de ojeo inicial de Touchline (editable/borrable).
         for (name, focus_type, focus_value) in [
             ("Ojeador jefe", "prospects", ""),
@@ -9742,6 +9751,7 @@ fn list_scouts_inner(conn: &Connection) -> Result<Vec<ScoutRow>, AppError> {
                 rusqlite::params![name, focus_type, focus_value, ja, jp],
             )?;
         }
+        meta_set(conn, "scouts_seeded", "1");
     }
     let mut stmt = conn.prepare(
         "SELECT s.id, s.name, s.focus_type, s.focus_value, s.judging_ability,
