@@ -477,7 +477,7 @@ pub fn install_lua_bridge(le_install_dir: String) -> Result<String, AppError> {
     ))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AssetsStatus {
     pub assets_dir: String,
     pub renders_dir: String,
@@ -510,7 +510,7 @@ fn copy_pngs_into(src: &PathBuf, dst: &PathBuf) -> Result<usize, AppError> {
     let mut copied = 0usize;
     for entry in std::fs::read_dir(src)?.flatten() {
         let p = entry.path();
-        if p.is_file()
+        if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
             && p.extension()
                 .and_then(|s| s.to_str())
                 .map(|s| s.eq_ignore_ascii_case("png"))
@@ -525,18 +525,58 @@ fn copy_pngs_into(src: &PathBuf, dst: &PathBuf) -> Result<usize, AppError> {
     Ok(copied)
 }
 
-#[tauri::command]
-pub fn get_assets_status() -> AssetsStatus {
+static ASSETS_STATUS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<AssetsStatus>>> =
+    std::sync::OnceLock::new();
+
+fn compute_assets_status_full() -> AssetsStatus {
     let base = user_touchline_dir();
     let assets_dir = base.join("assets");
     let renders_dir = base.join("renders");
-    AssetsStatus {
+    let st = AssetsStatus {
         crests_count: count_pngs(&assets_dir.join("crest")),
         flags_count: count_pngs(&assets_dir.join("flags")),
         renders_count: count_pngs(&renders_dir),
         assets_dir: assets_dir.to_string_lossy().to_string(),
         renders_dir: renders_dir.to_string_lossy().to_string(),
+    };
+    let cache = ASSETS_STATUS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cache.lock() {
+        *g = Some(st.clone());
     }
+    st
+}
+
+fn dir_has_any_entry(dir: &PathBuf) -> usize {
+    std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some() as usize
+}
+
+#[tauri::command]
+pub async fn get_assets_status(include_counts: Option<bool>) -> Result<AssetsStatus, AppError> {
+    let want_counts = include_counts.unwrap_or(false);
+    if !want_counts {
+        let cache = ASSETS_STATUS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(g) = cache.lock() {
+            if let Some(cached) = g.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let base = user_touchline_dir();
+        let assets_dir = base.join("assets");
+        let renders_dir = base.join("renders");
+        return Ok(AssetsStatus {
+            crests_count: dir_has_any_entry(&assets_dir.join("crest")),
+            flags_count: dir_has_any_entry(&assets_dir.join("flags")),
+            renders_count: dir_has_any_entry(&renders_dir),
+            assets_dir: assets_dir.to_string_lossy().to_string(),
+            renders_dir: renders_dir.to_string_lossy().to_string(),
+        });
+    }
+    tauri::async_runtime::spawn_blocking(compute_assets_status_full)
+        .await
+        .map_err(|e| AppError::Message(e.to_string()))
 }
 
 #[tauri::command]
@@ -569,7 +609,7 @@ pub fn import_assets_pack(source_dir: String) -> Result<AssetsStatus, AppError> 
     copy_pngs_into(&crest_src, &assets_dir.join("crest"))?;
     copy_pngs_into(&flags_src, &assets_dir.join("flags"))?;
 
-    Ok(get_assets_status())
+    Ok(compute_assets_status_full())
 }
 
 #[tauri::command]
@@ -7045,23 +7085,31 @@ pub fn sync_live_standings_cache(
         }
     }
 
+    // En arranque de solo lectura sin fecha en vivo aún, devolver la caché existente al instante.
+    let skip_heavy_sim_on_boot =
+        standings.is_empty() && current_date_int.is_none() && !existing_rows.is_empty();
+
     // Simular todas las ligas masculinas extranjeras con >= 8 clubes cuando no tengan datos reales completos de EA
-    let to_simulate: Vec<(i64, bridge::LiveLeagueStanding)> = existing_rows
-        .iter()
-        .filter(|(lid, has_real, lg)| {
-            let has_complete_real = !lg.is_simulated
-                && *has_real == 1
-                && lg.teams.iter().any(|t| t.pts > 0)
-                && (!lg.fixtures.is_empty() || !lg.leaders.scorers.is_empty());
-            !lg.is_women
-                && Some(*lid) != user_league_id
-                && !matches!(*lid, 223 | 224 | 225)
-                && (!has_complete_real || lg.is_simulated)
-                && lg.teams.len() >= 8
-                && effective_date_int > 20000101
-        })
-        .map(|(lid, _, lg)| (*lid, lg.clone()))
-        .collect();
+    let to_simulate: Vec<(i64, bridge::LiveLeagueStanding)> = if skip_heavy_sim_on_boot {
+        Vec::new()
+    } else {
+        existing_rows
+            .iter()
+            .filter(|(lid, has_real, lg)| {
+                let has_complete_real = !lg.is_simulated
+                    && *has_real == 1
+                    && lg.teams.iter().any(|t| t.pts > 0)
+                    && (!lg.fixtures.is_empty() || !lg.leaders.scorers.is_empty());
+                !lg.is_women
+                    && Some(*lid) != user_league_id
+                    && !matches!(*lid, 223 | 224 | 225 | 1003 | 1014)
+                    && (!has_complete_real || lg.is_simulated)
+                    && lg.teams.len() >= 8
+                    && effective_date_int > 20000101
+            })
+            .map(|(lid, _, lg)| (*lid, lg.clone()))
+            .collect()
+    };
 
     if !to_simulate.is_empty() {
         use std::collections::HashMap;
@@ -7211,14 +7259,169 @@ pub fn sync_live_standings_cache(
     // Simular UEFA Europa League (224) y UEFA Conference League (225) si no tienen datos reales de EA
     if effective_date_int > 20000101 {
         use std::collections::{HashMap, HashSet};
-        use crate::engine::league_sim::{simulate_euro_league_phase, SimPlayerInput, SimTeamInput};
+        use crate::engine::league_sim::{
+            advance_league_phase_from_existing, simulate_conmebol_tournament,
+            simulate_euro_league_phase, SimPlayerInput, SimTeamInput,
+        };
         use crate::engine::rng::hash_str;
+
+        // 1) Avanzar partidos pendientes de UEL (224) / UECL (225) si ya existen con calendario (ej. tras los 3 partidos reales)
+        if effective_date_int > 20000101 {
+            let mut to_advance: Vec<bridge::LiveLeagueStanding> = existing_rows
+                .iter()
+                .filter(|(lid, _, lg)| {
+                    (*lid == 224 || *lid == 225)
+                        && lg.fixtures.iter().any(|f| !f.played && f.date_int > 0 && f.date_int <= effective_date_int)
+                })
+                .map(|(_, _, lg)| lg.clone())
+                .collect();
+
+            if !to_advance.is_empty() {
+                let mut team_ovrs_adv: HashMap<i64, i64> = HashMap::new();
+                if let Ok(mut st) = conn.prepare("SELECT ea_team_id, COALESCE(ovr, 72) FROM teams WHERE ea_team_id IS NOT NULL") {
+                    if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                        for (tid, ovr) in rows.flatten() { team_ovrs_adv.insert(tid, ovr); }
+                    }
+                }
+                let mut players_adv: HashMap<i64, Vec<SimPlayerInput>> = HashMap::new();
+                if let Ok(mut ps) = conn.prepare(
+                    "SELECT p.ea_player_id, p.full_name, t.ea_team_id, COALESCE(p.ovr, 68), COALESCE(p.position_id, 14)
+                     FROM players p JOIN teams t ON t.id = p.team_id
+                     WHERE p.ea_player_id IS NOT NULL AND t.ea_team_id IS NOT NULL",
+                ) {
+                    if let Ok(rows) = ps.query_map([], |r| Ok(SimPlayerInput {
+                        ea_player_id: r.get(0)?, name: r.get(1)?, ea_team_id: r.get(2)?, ovr: r.get(3)?, position_id: r.get(4)?,
+                    })) {
+                        for p in rows.flatten() { players_adv.entry(p.ea_team_id).or_default().push(p); }
+                    }
+                }
+                let tx_adv = conn.transaction()?;
+                {
+                    let mut upd_lg = tx_adv.prepare(
+                        "UPDATE live_standings_cache SET payload_json = ?1, updated_at = datetime('now')
+                         WHERE season_label = ?2 AND league_id = ?3",
+                    )?;
+                    let mut ups_c = tx_adv.prepare(
+                        "INSERT INTO player_competition_stats (
+                            season_label, ea_player_id, player_name, ea_team_id, team_name,
+                            ea_league_id, league_name, apps, minutes_played, goals, assists, xg,
+                            avg_rating, yellow_cards, red_cards, clean_sheets, saved_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, datetime('now'))
+                         ON CONFLICT(season_label, ea_player_id, ea_team_id, ea_league_id) DO UPDATE SET
+                            league_name = excluded.league_name,
+                            apps = excluded.apps, minutes_played = excluded.minutes_played,
+                            goals = excluded.goals, assists = excluded.assists, xg = excluded.xg,
+                            avg_rating = excluded.avg_rating, yellow_cards = excluded.yellow_cards,
+                            red_cards = excluded.red_cards, clean_sheets = excluded.clean_sheets,
+                            saved_at = datetime('now')",
+                    )?;
+                    for lg in &mut to_advance {
+                        let sim_teams: Vec<SimTeamInput> = lg.teams.iter().map(|t| SimTeamInput {
+                            ea_team_id: t.team_id,
+                            name: t.name.clone(),
+                            fallback_ovr: *team_ovrs_adv.get(&t.team_id).unwrap_or(&75),
+                            players: players_adv.get(&t.team_id).cloned().unwrap_or_default(),
+                        }).collect();
+                        if let Some(pstats) = advance_league_phase_from_existing(lg, &season_label, effective_date_int, &sim_teams) {
+                            if let Ok(json_str) = serde_json::to_string(&lg) {
+                                let _ = upd_lg.execute(rusqlite::params![json_str, season_label, lg.league_id]);
+                            }
+                            for ps in &pstats {
+                                let _ = ups_c.execute(rusqlite::params![
+                                    season_label, ps.ea_player_id, ps.player_name, ps.ea_team_id, ps.team_name,
+                                    lg.league_id, lg.league_name, ps.apps, ps.minutes_played, ps.goals, ps.assists, ps.xg,
+                                    ps.avg_rating, ps.yellow_cards, ps.red_cards, ps.clean_sheets,
+                                ]);
+                            }
+                        }
+                    }
+                }
+                tx_adv.commit()?;
+            }
+        }
+
+        // 2) Simular CONMEBOL Libertadores (1003) y Sudamericana (1014) con formato 8 grupos de 4 + KO
+        if effective_date_int > 20000101 {
+            let need_conmebol = existing_rows.iter().any(|(lid, has_real, lg)| {
+                (*lid == 1003 || *lid == 1014)
+                    && *has_real == 0
+                    && (lg.teams.len() <= 26
+                        || !lg.is_simulated
+                        || lg.fixtures.iter().any(|f| !f.played && f.date_int > 0 && f.date_int <= effective_date_int))
+            }) || !existing_rows.iter().any(|(lid, _, _)| *lid == 1003)
+                || !existing_rows.iter().any(|(lid, _, _)| *lid == 1014);
+
+            if need_conmebol {
+                let mut lib_teams: Vec<SimTeamInput> = Vec::new();
+                let mut sud_teams: Vec<SimTeamInput> = Vec::new();
+                let mut sa_pool: Vec<SimTeamInput> = Vec::new();
+                let mut used_sa: HashSet<i64> = HashSet::new();
+
+                if let Ok(mut st) = conn.prepare(
+                    "SELECT t.ea_team_id, t.name, COALESCE(t.ovr, 70), l.ea_league_id
+                     FROM teams t JOIN leagues l ON l.id = t.league_id
+                     WHERE t.ea_team_id IS NOT NULL AND t.is_national_team = 0 AND t.gender = 0 AND l.gender = 0
+                       AND l.ea_league_id IN (1003, 1014, 353)
+                     ORDER BY COALESCE(t.ovr, 70) DESC, t.name ASC",
+                ) {
+                    if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))) {
+                        for (tid, tname, ovr, elid) in rows.flatten() {
+                            let item = SimTeamInput { ea_team_id: tid, name: tname, fallback_ovr: ovr, players: Vec::new() };
+                            if elid == 1003 && used_sa.insert(tid) { lib_teams.push(item); }
+                            else if elid == 1014 && used_sa.insert(tid) { sud_teams.push(item); }
+                            else if elid == 353 { sa_pool.push(item); }
+                        }
+                    }
+                }
+                for item in sa_pool {
+                    if lib_teams.len() < 32 && used_sa.insert(item.ea_team_id) {
+                        lib_teams.push(item);
+                    } else if sud_teams.len() < 32 && used_sa.insert(item.ea_team_id) {
+                        sud_teams.push(item);
+                    }
+                }
+
+                let mut lib_3rds: Vec<SimTeamInput> = Vec::new();
+                let mut conmebol_results: Vec<(i64, String, bridge::LiveLeagueStanding)> = Vec::new();
+                if let Some((res_lib, thirds)) = simulate_conmebol_tournament(
+                    1003, "Libertadores", &season_label, effective_date_int, &lib_teams, None,
+                ) {
+                    lib_3rds = thirds;
+                    conmebol_results.push((1003, "Libertadores".to_string(), res_lib.standing));
+                }
+                if let Some((res_sud, _)) = simulate_conmebol_tournament(
+                    1014, "Sudamericana", &season_label, effective_date_int, &sud_teams,
+                    if lib_3rds.is_empty() { None } else { Some(&lib_3rds) },
+                ) {
+                    conmebol_results.push((1014, "Sudamericana".to_string(), res_sud.standing));
+                }
+
+                if !conmebol_results.is_empty() {
+                    let tx_cm = conn.transaction()?;
+                    {
+                        let mut ins_cm = tx_cm.prepare(
+                            "INSERT INTO live_standings_cache (season_label, league_id, league_name, payload_json, has_played_data, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, 0, datetime('now'))
+                             ON CONFLICT(season_label, league_id) DO UPDATE SET
+                                league_name = excluded.league_name,
+                                payload_json = CASE WHEN live_standings_cache.has_played_data = 0 THEN excluded.payload_json ELSE live_standings_cache.payload_json END,
+                                updated_at = datetime('now')",
+                        )?;
+                        for (lid, lname, st_obj) in conmebol_results {
+                            if let Ok(json_str) = serde_json::to_string(&st_obj) {
+                                let _ = ins_cm.execute(rusqlite::params![season_label, lid, lname, json_str]);
+                            }
+                        }
+                    }
+                    tx_cm.commit()?;
+                }
+            }
+        }
 
         let has_real_euro = |target_lid: i64| -> bool {
             existing_rows.iter().any(|(lid, has_real, lg)| {
                 *lid == target_lid
-                    && !lg.is_simulated
-                    && *has_real == 1
+                    && (*has_real == 1 || !lg.fixtures.is_empty())
                     && lg.teams.iter().any(|t| t.pts > 0)
             })
         };
@@ -7231,6 +7434,63 @@ pub fn sync_live_standings_cache(
                 if *lid == 223 {
                     for t in &lg.teams {
                         ucl_tids.insert(t.team_id);
+                    }
+                }
+            }
+
+            // Selección por coeficientes UEFA desde el histórico de la temporada anterior si existe
+            let start_y: i64 = season_label.split('/').next().and_then(|s| s.parse().ok()).unwrap_or(2025);
+            let prev_season = format!("{}/{:02}", start_y - 1, start_y % 100);
+            let mut coeff_uel: Vec<(i64, String, i64, f64)> = Vec::new();
+            let mut coeff_uecl: Vec<(i64, String, i64, f64)> = Vec::new();
+            let mut coeff_seen: HashSet<i64> = ucl_tids.clone();
+
+            // Cupos UEFA por liga según coeficiente: (ea_league_id, ucl_slots, uel_slots, uecl_slots)
+            let uefa_slots: &[(i64, usize, usize, usize)] = &[
+                (13, 4, 2, 1), (53, 4, 2, 1), (19, 4, 2, 1), (31, 4, 2, 1),
+                (16, 3, 2, 1), (308, 2, 1, 1), (10, 2, 1, 1),
+                (4, 1, 1, 1), (68, 1, 1, 1), (50, 1, 1, 1), (80, 1, 1, 1),
+                (189, 1, 1, 1), (1, 1, 1, 1), (41, 1, 1, 1), (56, 1, 1, 1),
+                (66, 1, 1, 1), (330, 1, 1, 1), (65, 1, 1, 1),
+            ];
+            for &(elid, ucl_n, uel_n, uecl_n) in uefa_slots {
+                if let Ok(mut qh) = conn.prepare(
+                    "SELECT h.ea_team_id, h.team_name, COALESCE(t.ovr, 74)
+                     FROM league_standings_history h
+                     LEFT JOIN teams t ON t.ea_team_id = h.ea_team_id
+                     WHERE h.season_label = ?1 AND h.ea_league_id = ?2
+                     ORDER BY h.pos ASC, h.pts DESC",
+                ) {
+                    if let Ok(rows) = qh.query_map(rusqlite::params![prev_season, elid], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                    }) {
+                        let list: Vec<(i64, String, i64)> = rows.flatten().collect();
+                        let mut idx = 0usize;
+                        // Saltar los ya clasificados a UCL (o los primeros ucl_n)
+                        let mut ucl_skip = 0usize;
+                        while idx < list.len() && ucl_skip < ucl_n {
+                            coeff_seen.insert(list[idx].0);
+                            ucl_skip += 1;
+                            idx += 1;
+                        }
+                        let mut uel_added = 0usize;
+                        while idx < list.len() && uel_added < uel_n {
+                            let (tid, tname, ovr) = list[idx].clone();
+                            idx += 1;
+                            if coeff_seen.insert(tid) {
+                                coeff_uel.push((tid, tname, ovr, ovr as f64));
+                                uel_added += 1;
+                            }
+                        }
+                        let mut uecl_added = 0usize;
+                        while idx < list.len() && uecl_added < uecl_n {
+                            let (tid, tname, ovr) = list[idx].clone();
+                            idx += 1;
+                            if coeff_seen.insert(tid) {
+                                coeff_uecl.push((tid, tname, ovr, ovr as f64));
+                                uecl_added += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -7252,7 +7512,7 @@ pub fn sync_live_standings_cache(
                     ))
                 }) {
                     for (tid, tname, ovr, lid_db, country) in rows.flatten() {
-                        if ucl_tids.contains(&tid) {
+                        if ucl_tids.contains(&tid) || coeff_seen.contains(&tid) {
                             continue;
                         }
                         let is_euro_country = matches!(
@@ -7300,10 +7560,18 @@ pub fn sync_live_standings_cache(
                     }
                 }
 
-                let uel_slice = &euro_candidates[..euro_candidates.len().min(36)];
-                let uecl_start = uel_slice.len();
-                let uecl_end = (uecl_start + 36).min(euro_candidates.len());
-                let uecl_slice = if uecl_end > uecl_start { &euro_candidates[uecl_start..uecl_end] } else { &[] };
+                let mut uel_list = coeff_uel;
+                for item in &euro_candidates {
+                    if uel_list.len() >= 36 { break; }
+                    if coeff_seen.insert(item.0) { uel_list.push(item.clone()); }
+                }
+                let mut uecl_list = coeff_uecl;
+                for item in &euro_candidates {
+                    if uecl_list.len() >= 36 { break; }
+                    if coeff_seen.insert(item.0) { uecl_list.push(item.clone()); }
+                }
+                let uel_slice = uel_list.as_slice();
+                let uecl_slice = uecl_list.as_slice();
 
                 let tx = conn.transaction()?;
                 {

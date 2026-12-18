@@ -3,6 +3,19 @@
 Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores de **Touchline FC** se documentan en este archivo siguiendo el formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y versionado semántico.
 
 ## [Unreleased]
+
+## [0.8.0] - 2026-12-18
+### Añadido / Mejorado
+- **Motor de Overall Dinámico (`src-tauri/src/engine/simulation.rs`, `src-tauri/src/commands/mod.rs`, `src/App.tsx`):** evaluación y aplicación directa en SQLite y EA FC 25 (`edit_player`) desde **Plantilla**, reduciendo el peso estático del POT (topes realistas `97 OVR` / `96 POT`, freno en la élite `90+` y bajada de OVR para jugadores sin minutos manteniendo su potencial).
+- **Simulación UEFA por coeficientes, UEL incremental y formato CONMEBOL (`src-tauri/src/engine/league_sim.rs`, `src-tauri/src/commands/mod.rs`):**
+  - Avance incremental de **UEFA Europa League** (`224`) y **UEFA Conference League** (`225`) conservando resultados reales previos.
+  - Clasificación automática a competiciones europeas en próximas temporadas según coeficientes UEFA y posiciones en `league_standings_history`.
+  - **Copa Libertadores** (`1003`) y **Copa Sudamericana** (`1014`) con formato CONMEBOL real (8 grupos de 4, Play-off 3.º Libertadores vs 2.º Sudamericana, Octavos, Cuartos, Semifinales y Final).
+- **Noticias ilustradas e interactivas (`src/components/NewsView.tsx`, `public/news/`):** pack de 6 ilustraciones `16:9` propias, detalle en fila (imagen grande con escudos/caras superpuestos + texto), enlaces directos a clubes/jugadores mencionados y resumen Top 5 + Pichichi de la competición.
+- **Pulido de UI y arranque (`src/App.tsx`, `src/App.css`, `src-tauri/src/commands/mod.rs`):**
+  - Botón único **Hablar** con modal de temas en la ficha del jugador; estadísticas de selección separadas debajo de clubes; layout en 2 columnas en la ficha; corrección de **Agenda inmediata** y **Problemas y decisiones** con cara/escudo y botón compacto; retorno de **Copa del Rey** y **Supercopa de España** a **Mis competiciones**.
+  - Arranque optimizado (`get_assets_status` instantáneo con `dir_has_any_entry` y carga escalonada) + pantalla de carga con pre-decodificación de escudos en WebView2 antes de mostrar el HUB.
+  - Fusión completa de `origin/muse` en `develop`.
 ### Añadido / corregido (2026-12-18, pasada pantalla por pantalla, pendiente de probar en EA FC 25)
 - **HUB más visual:** próximo partido y agenda inmediata con escudo real del proyecto si existe (`crest/l<ea_team_id>.png`) y, si no, fallback digno con iniciales y color estable sin inventar escudos oficiales; mini clasificación con el mismo fallback. Últimas noticias en carrusel con arte grande, flechas y puntos.
 - **Problemas y decisiones con memoria:** hablar con un jugador quita temporalmente su aviso (14 días; tarjetas 7). Acordar renovar, revisar contrato a final de temporada, subir cláusula o revisar cesión queda persistido en `player_promises` (`renewal`/`contract_review`/`loan_review`); el aviso desaparece mientras el acuerdo está lejos y reaparece al acercarse la fecha o al llegar, con mensaje de Buzón para actuar.
