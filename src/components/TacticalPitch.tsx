@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AssetsStatus, LiveSquadPlayer } from "../types/career";
 import { getFaceUrl, getInitials, posIdToLabel } from "../utils/media";
+import { loadCareerPref, saveCareerPref } from "../data/prefs";
 
 interface TacticalPitchProps {
   formation: string;
@@ -72,10 +73,9 @@ const IDEA_OPTIONS: Record<keyof TacticalIdea, string[]> = {
   tempo: ["Lento", "Normal", "Alto", "Muy alto"],
 };
 
-function loadIdea(storageKey: string): TacticalIdea {
+function parseIdea(raw: string | null): TacticalIdea {
+  if (!raw) return DEFAULT_IDEA;
   try {
-    const raw = localStorage.getItem(storageKey);
-    if (!raw) return DEFAULT_IDEA;
     const parsed = JSON.parse(raw) as Partial<TacticalIdea>;
     const out = { ...DEFAULT_IDEA };
     (Object.keys(IDEA_OPTIONS) as (keyof TacticalIdea)[]).forEach((k) => {
@@ -95,25 +95,35 @@ export function TacticalPitch({
   storageKey,
   onPlayerClick,
 }: TacticalPitchProps) {
-  const [idea, setIdea] = useState<TacticalIdea>(() => loadIdea(storageKey));
+  const [idea, setIdea] = useState<TacticalIdea>(DEFAULT_IDEA);
   const coords = useMemo(() => slotCoords(slots), [slots]);
   const starters = players.slice(0, 11);
   const bench = players.slice(11, 20);
+  // La idea vive en la BD de la carrera (meta), no en localStorage.
+  // loadedKeyRef evita guardar el default antes de que llegue el valor de BD.
+  const loadedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    setIdea(loadIdea(storageKey));
+    let cancelled = false;
+    loadedKeyRef.current = null;
+    void loadCareerPref(storageKey).then((raw) => {
+      if (cancelled) return;
+      setIdea(parseIdea(raw));
+      loadedKeyRef.current = storageKey;
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [storageKey]);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(idea));
-    } catch {
-      // La idea sigue visible aunque el almacenamiento local no esté disponible.
-    }
-  }, [idea, storageKey]);
-
   function updateIdea(patch: Partial<TacticalIdea>) {
-    setIdea((current) => ({ ...current, ...patch }));
+    setIdea((current) => {
+      const next = { ...current, ...patch };
+      if (loadedKeyRef.current === storageKey) {
+        void saveCareerPref(storageKey, JSON.stringify(next));
+      }
+      return next;
+    });
   }
 
   const controls: {

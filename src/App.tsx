@@ -61,7 +61,8 @@ import {
   posIdToLabel,
 } from "./utils/media";
 import { TacticalPitch } from "./components/TacticalPitch";
-import { NewsView, NEWS_CATEGORY_LABELS, newsNavTarget } from "./components/NewsView";
+import { HubNewsCarousel, NewsView, newsNavTarget } from "./components/NewsView";
+import { TeamCrest } from "./components/TeamCrest";
 import { PlayerConversation } from "./components/PlayerConversation";
 import { PressConference } from "./components/PressConference";
 import { ScoutingView } from "./components/ScoutingView";
@@ -85,6 +86,7 @@ import {
   FORMATIONS,
   isValidFormation,
 } from "./utils/footballLogic";
+import { loadCareerPref, saveCareerPref } from "./data/prefs";
 import {
   buildClubObjectives,
   buildSquadAlerts,
@@ -271,8 +273,6 @@ type HubTab =
   | "news"
   | "squad"
   | "market"
-  | "scouting"
-  | "academy"
   | "club_info"
   | "career"
   | "calendar"
@@ -760,7 +760,8 @@ export function App() {
     };
   }
   const [transferHistory, setTransferHistory] = useState<ClubTransferHistoryRow[]>([]);
-  const [marketViewMode, setMarketViewMode] = useState<"market" | "history">("market");
+  const [marketViewMode, setMarketViewMode] = useState<"market" | "history" | "scouting">("market");
+  const [squadViewMode, setSquadViewMode] = useState<"squad" | "academy">("squad");
   const [transferHistorySeason, setTransferHistorySeason] = useState<string>("__current__");
   const [transferHistoryScope, setTransferHistoryScope] = useState<"all" | "club">("all");
   const [marketRefreshTick, setMarketRefreshTick] = useState<number>(0);
@@ -2331,21 +2332,32 @@ export function App() {
       setSquadSort(null);
     }
     if (!teamStorageKey) return;
-    try {
-      const savedForm = localStorage.getItem(`${teamStorageKey}_formation`);
+    // Formación y orden viven en la BD de la carrera (meta), no en
+    // localStorage; loadCareerPref migra la copia local antigua si existe.
+    let cancelled = false;
+    const squadIds = new Set((liveState?.squad ?? []).map((pl) => pl.playerid));
+    void (async () => {
+      const [savedForm, savedOrder] = await Promise.all([
+        loadCareerPref(`${teamStorageKey}_formation`),
+        loadCareerPref(`${teamStorageKey}_order`),
+      ]);
+      if (cancelled) return;
       if (savedForm && isValidFormation(savedForm)) setFormation(savedForm);
-      const savedOrder = localStorage.getItem(`${teamStorageKey}_order`);
       if (savedOrder) {
-        const parsed = JSON.parse(savedOrder);
-        if (Array.isArray(parsed)) {
-          const squadIds = new Set((liveState?.squad ?? []).map((pl) => pl.playerid));
-          const clean = [...new Set(parsed.filter((x) => Number.isInteger(x) && squadIds.has(x)))];
-          if (clean.length > 0) setSquadOrder(clean);
+        try {
+          const parsed = JSON.parse(savedOrder);
+          if (Array.isArray(parsed)) {
+            const clean = [...new Set(parsed.filter((x) => Number.isInteger(x) && squadIds.has(x)))];
+            if (clean.length > 0) setSquadOrder(clean);
+          }
+        } catch {
+          // Orden corrupto en BD: se ignora y manda el orden automático.
         }
       }
-    } catch {
-      // ignore storage error
-    }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [teamStorageKey, liveState?.squad]);
 
   const orderedSquad = useMemo(() => {
@@ -2375,12 +2387,8 @@ export function App() {
   function saveSquadOrder(nextOrder: number[], nextFormation = formation) {
     setSquadOrder(nextOrder);
     if (!teamStorageKey) return;
-    try {
-      localStorage.setItem(`${teamStorageKey}_order`, JSON.stringify(nextOrder));
-      localStorage.setItem(`${teamStorageKey}_formation`, nextFormation);
-    } catch {
-      // ignore
-    }
+    void saveCareerPref(`${teamStorageKey}_order`, JSON.stringify(nextOrder));
+    void saveCareerPref(`${teamStorageKey}_formation`, nextFormation);
   }
 
   function handleFormationChange(nextForm: string) {
@@ -3182,18 +3190,6 @@ export function App() {
                 title: "HUB de Fichajes y Mercado",
               },
               {
-                id: "scouting",
-                short: "OJ",
-                label: "Ojeo",
-                title: "Ojeadores e informes",
-              },
-              {
-                id: "academy",
-                short: "AC",
-                label: "Academia",
-                title: "Cantera y promoción al primer equipo",
-              },
-              {
                 id: "club_info",
                 short: "CL",
                 label: "Club",
@@ -3470,6 +3466,10 @@ export function App() {
                           ["praise", "Felicitar"],
                           ["warn", "Advertir"],
                           ["promise_minutes", "Prometer minutos"],
+                          ["contract_future", "Acordar contrato"],
+                          ["request_exit", "Pide salir"],
+                          ["clause_discuss", "Hablar de su cláusula"],
+                          ["loan_discuss", "Hablar de cesión"],
                           ["discuss_exit", "Hablar de su salida"],
                         ] as const).map(([kind, label]) => {
                           const cooldown = talkCooldownReason(liveDetail.playerid, kind);
@@ -3497,10 +3497,22 @@ export function App() {
                                 : "sin nota aún"
                               : kind === "promise_minutes"
                                 ? `${liveDetail.recent_minutes_14d ?? 0}' últimos 14 días`
-                                : kind === "discuss_exit"
-                                  ? liveDetail.transfer_listed
-                                    ? "transferible"
-                                    : "no transferible"
+                                : kind === "contract_future"
+                                ? liveDetail.contract_until
+                                  ? `contrato hasta ${liveDetail.contract_until}`
+                                  : "sin contrato sincronizado"
+                                : kind === "clause_discuss"
+                                  ? liveDetail.release_clause
+                                    ? `cláusula ${formatMoney(liveDetail.release_clause)}`
+                                    : "sin cláusula sincronizada"
+                                  : kind === "loan_discuss"
+                                    ? liveDetail.loan_listed
+                                      ? "cedible"
+                                      : `${liveDetail.recent_minutes_14d ?? 0}' últimos 14 días`
+                                    : kind === "request_exit" || kind === "discuss_exit"
+                                      ? liveDetail.transfer_listed
+                                        ? "transferible"
+                                        : "no transferible"
                                   : eff.score !== null
                                     ? `moral ≈${Math.round(eff.score)}`
                                     : "moral sin dato";
@@ -5625,6 +5637,7 @@ export function App() {
                 promises: playerPromises,
                 currentDate: liveState?.career_date,
                 referenceYear: refYear,
+                recentTalks: talkDeltas,
               });
               const unreadOffers = inboxMessages.filter(
                 (m) =>
@@ -5640,6 +5653,13 @@ export function App() {
                 <div className="fm-command-strip" aria-label="Centro de mando">
                   <div className="fm-command-card is-primary">
                     <span>Próximo partido</span>
+                    {upcomingFixtures[0] && (
+                      <div className="next-match-crests" aria-hidden="true">
+                        <TeamCrest assets={assets} teamId={upcomingFixtures[0].home_team_id} name={upcomingFixtures[0].home_name} size={44} />
+                        <span className="next-match-vs">vs</span>
+                        <TeamCrest assets={assets} teamId={upcomingFixtures[0].away_team_id} name={upcomingFixtures[0].away_name} size={44} />
+                      </div>
+                    )}
                     <strong>{upcomingFixtures[0] ? `${upcomingFixtures[0].home_name} vs ${upcomingFixtures[0].away_name}` : "Sin partido sincronizado"}</strong>
                     <small>{upcomingFixtures[0] ? `${upcomingFixtures[0].comp_name} · ${upcomingFixtures[0].day}/${upcomingFixtures[0].month}/${upcomingFixtures[0].year}${upcomingFixtures[0].match_time ? ` · ${upcomingFixtures[0].match_time}` : ""} · ${upcomingFixtures[0].is_home ? "Casa" : "Fuera"}` : "Sincroniza el calendario en EA FC 25."}</small>
                   </div>
@@ -5761,7 +5781,7 @@ export function App() {
                                   {crest ? (
                                     <img src={crest} alt="" className="hub-standing-crest" />
                                   ) : (
-                                    <span className="hub-standing-crest-fallback">FC</span>
+                                    <TeamCrest assets={assets} teamId={t.team_id} name={t.name} size={26} />
                                   )}
                                   <span className="hub-standing-name ellipsis">{t.name}</span>
                                   <span className="hub-standing-meta">
@@ -5823,7 +5843,11 @@ export function App() {
                         {upcomingFixtures.map((fixture, idx) => (
                           <li key={`${fixture.year}-${fixture.month}-${fixture.day}-${fixture.home_team_id}-${fixture.away_team_id}-${idx}`}>
                             <span className="fm-agenda-date">{fixture.day}/{fixture.month}</span>
-                            <span className="ellipsis"><strong>{fixture.home_name}</strong> vs <strong>{fixture.away_name}</strong></span>
+                            <span className="fm-agenda-teams ellipsis">
+                              <TeamCrest assets={assets} teamId={fixture.home_team_id} name={fixture.home_name} size={24} />
+                              <strong>{fixture.home_name}</strong> vs <strong>{fixture.away_name}</strong>
+                              <TeamCrest assets={assets} teamId={fixture.away_team_id} name={fixture.away_name} size={24} />
+                            </span>
                             <small>{fixture.comp_name} · {fixture.is_home ? "Casa" : "Fuera"}</small>
                           </li>
                         ))}
@@ -5849,7 +5873,7 @@ export function App() {
                                 disabled={talkBusy}
                                 onClick={() => {
                                   const pl = squad.find((p) => p.playerid === alert.playerId);
-                                  if (pl) handleTalkToPlayer(pl.playerid, pl.name ?? alert.title, "motivate");
+                                  if (pl) handleTalkToPlayer(pl.playerid, pl.name ?? alert.title, alert.talkTopic ?? "motivate");
                                 }}
                               >
                                 Hablar con él
@@ -5869,17 +5893,7 @@ export function App() {
                   {newsItems.length === 0 ? (
                     <p className="muted" style={{ margin: 0 }}>Sin noticias todavía: se generan desde resultados, fichajes, lesiones e hitos al sincronizar.</p>
                   ) : (
-                    <ul className="hub-news-list">
-                      {newsItems.slice(0, 3).map((n) => (
-                        <li key={n.id}>
-                          <button type="button" className="hub-news-row" onClick={() => setActiveTab("news")}>
-                            <span className={`inbox-cat-pill cat-news-${n.category}`}>{NEWS_CATEGORY_LABELS[n.category] ?? n.category}</span>
-                            <span className="ellipsis">{n.headline}</span>
-                            <small className="muted">{n.in_game_date}</small>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
+                    <HubNewsCarousel items={newsItems} onOpen={() => setActiveTab("news")} />
                   )}
                 </div>
                 <div className="card form-stack" style={{ marginTop: 14 }}>
@@ -6959,40 +6973,36 @@ export function App() {
 
                         {linkedSquadPlayer &&
                           (activeMsg.category === "unhappy_player" ||
-                            activeMsg.category === "broken_promise") && (
+                            activeMsg.category === "broken_promise" ||
+                            activeMsg.category === "renewal_request") && (
                             <>
-                              <button
-                                type="button"
-                                className="btn-secondary"
-                                disabled={talkBusy || talkCooldownReason(linkedSquadPlayer.playerid, "motivate") !== null}
-                                title={talkCooldownReason(linkedSquadPlayer.playerid, "motivate") ?? "Charla motivadora con contexto real"}
-                                onClick={() =>
-                                  handleTalkToPlayer(
-                                    linkedSquadPlayer.playerid,
-                                    linkedSquadPlayer.name ?? activeMsg.player_name ?? "Jugador",
-                                    "motivate"
-                                  )
-                                }
-                              >
-                                Hablar con él (motivar)
-                              </button>
-                              {activeMsg.category === "unhappy_player" && (
+                              {(
+                                [
+                                  ["motivate", "Motivar"],
+                                  ["promise_minutes", "Prometer minutos"],
+                                  ["contract_future", "Acordar contrato"],
+                                  ["request_exit", "Hablar de su salida"],
+                                  ["clause_discuss", "Hablar de su cláusula"],
+                                  ["loan_discuss", "Hablar de cesión"],
+                                ] as const
+                              ).map(([kind, label]) => (
                                 <button
+                                  key={kind}
                                   type="button"
                                   className="btn-secondary"
-                                  disabled={talkBusy || talkCooldownReason(linkedSquadPlayer.playerid, "promise_minutes") !== null}
-                                  title={talkCooldownReason(linkedSquadPlayer.playerid, "promise_minutes") ?? "Promesa escalada por rol"}
+                                  disabled={talkBusy || talkCooldownReason(linkedSquadPlayer.playerid, kind) !== null}
+                                  title={talkCooldownReason(linkedSquadPlayer.playerid, kind) ?? `${label} · conversación con decisiones`}
                                   onClick={() =>
                                     handleTalkToPlayer(
                                       linkedSquadPlayer.playerid,
                                       linkedSquadPlayer.name ?? activeMsg.player_name ?? "Jugador",
-                                      "promise_minutes"
+                                      kind
                                     )
                                   }
                                 >
-                                  Prometer minutos (charla)
+                                  {label}
                                 </button>
-                              )}
+                              ))}
                             </>
                           )}
 
@@ -7060,7 +7070,7 @@ export function App() {
               }}
               onNavigate={(item) => {
                 const nav = newsNavTarget(item);
-                if (nav === "academy") setActiveTab("academy");
+                if (nav === "academy") { setSquadViewMode("academy"); setActiveTab("squad"); }
                 else if (nav === "club_info") setActiveTab("club_info");
                 else if (nav === "calendar") setActiveTab("calendar");
                 else if (nav === "market") setActiveTab("market");
@@ -7080,16 +7090,21 @@ export function App() {
           </section>
         )}
 
-        {activeTab === "scouting" && (
+        {activeTab === "market" && marketViewMode === "scouting" && (
           <section className="panel-scroll">
             <header className="squad-header">
               <div>
-                <h2>Ojeo e informes</h2>
+                <h2>Fichajes · Ojeo e informes</h2>
                 <p className="muted">
                   Asigna ojeadores por liga, posición, agentes libres, promesas o contratos
                   por expirar. Los informes salen de jugadores reales sincronizados y alimentan
                   tu lista de objetivos.
                 </p>
+                <div className="pill-select" style={{ marginTop: 8 }}>
+                  <button type="button" onClick={() => setMarketViewMode("market")}>Mercado</button>
+                  <button type="button" onClick={() => { refreshTransferHistory(); refreshPendingTransfers(); setMarketViewMode("history"); }}>Historial</button>
+                  <button type="button" className="active">Ojeo</button>
+                </div>
               </div>
             </header>
             <ScoutingView
@@ -7116,20 +7131,25 @@ export function App() {
                   // fallback al buscador de mercado si no está en la BD local
                 }
                 setSearch(playerName);
+                setMarketViewMode("market");
                 setActiveTab("market");
               }}
             />
           </section>
         )}
 
-        {activeTab === "academy" && (
+        {activeTab === "squad" && squadViewMode === "academy" && (
           <section className="panel-scroll">
             <header className="squad-header">
               <div>
-                <h2>Academia</h2>
+                <h2>Plantilla · Academia</h2>
                 <p className="muted">
                   Cantera real en EA FC 25, ojeadores juveniles e informes.
                 </p>
+                <div className="pill-select" style={{ marginTop: 8 }}>
+                  <button type="button" onClick={() => setSquadViewMode("squad")}>Plantilla</button>
+                  <button type="button" className="active">Academia</button>
+                </div>
               </div>
             </header>
             <AcademyView
@@ -7150,7 +7170,7 @@ export function App() {
           </section>
         )}
 
-        {activeTab === "squad" && (
+        {activeTab === "squad" && squadViewMode === "squad" && (
           <>
             <header className="section-head squad-toolbar">
               <div>
@@ -7239,6 +7259,14 @@ export function App() {
                 <button
                   type="button"
                   className="btn-secondary"
+                  onClick={() => setSquadViewMode("academy")}
+                  title="Cantera real de EA FC 25 dentro de Plantilla"
+                >
+                  Academia
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
                   onClick={() => {
                     const list = (liveState?.squad ?? []).map((p) => ({
                       ea_player_id: p.playerid,
@@ -7286,7 +7314,7 @@ export function App() {
                     No hay jugadores lesionados actualmente. Pulsa <strong>Simular parte médico</strong> o avanza días/partidos en EA FC 25.
                   </p>
                 ) : (
-                  <div className="form-stack" style={{ gap: 8 }}>
+                  <div className="cards-grid" style={{ gap: 8 }}>
                     {playerInjuries
                       .filter((i) => i.status === "active" && getRemainingInjuryDays(i) > 0)
                       .map((inj) => {
@@ -7784,6 +7812,9 @@ export function App() {
                       Historial ({transferHistory.length}
                       {pendingTransfers.length > 0 ? ` · ${pendingTransfers.length} acord.` : ""})
                     </button>
+                    <button type="button" onClick={() => setMarketViewMode("scouting")}>
+                      Ojeo
+                    </button>
                   </div>
                   <div className="pill-select">
                     <button
@@ -8122,6 +8153,9 @@ export function App() {
                     >
                       Historial ({transferHistory.length}
                       {pendingTransfers.length > 0 ? ` · ${pendingTransfers.length} acord.` : ""})
+                    </button>
+                    <button type="button" onClick={() => setMarketViewMode("scouting")}>
+                      Ojeo
                     </button>
                   </div>
                   <span className="badge">{players.length >= 150 ? "primeros 150 resultados" : `${players.length} resultados`}</span>
@@ -10459,7 +10493,7 @@ export function App() {
         })()}
 
         {activeTab === "rules" && (
-          <section className="panel-scroll form-stack">
+          <section className="panel-scroll cards-grid">
             <div className="card form-stack">
               <h2>Ajustes Generales</h2>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
@@ -11105,6 +11139,18 @@ export function App() {
                       <button
                         key={y}
                         type="button"
+                        className={transferModal.years === y ? "active" : ""}
+                        onClick={() => setTransferModal({ ...transferModal, years: y })}
+                      >
+                        {y} {y === 1 ? "año" : "años"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="filter-label">Cláusula de rescisión</span>
+                  <div className="pill-select">
                     {[
                       { label: "Sin", val: 0 },
                       {
@@ -11655,7 +11701,7 @@ export function App() {
         );
         return (
           <div className="modal-backdrop" onClick={() => setJerseyModal(null)}>
-            <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 520 }}>
+            <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ width: 520 }}>
               <h3>
                 Cambiar dorsal · {jerseyModal.player.name ?? `#${jerseyModal.player.playerid}`}
               </h3>
@@ -11776,7 +11822,7 @@ export function App() {
 
       {incomingTransferModal && (
         <div className="modal-backdrop" onClick={() => setIncomingTransferModal(null)}>
-          <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 540 }}>
+          <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ width: 540 }}>
             <div className="squad-toolbar" style={{ marginBottom: 10 }}>
               <div className="team-cell">
                 {getCrestUrl(assets, incomingTransferModal.buyerTeamId) && (
@@ -12368,7 +12414,7 @@ export function App() {
 
       {incomingLoanModal && (
         <div className="modal-backdrop" onClick={() => setIncomingLoanModal(null)}>
-          <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 560 }}>
+          <div className="card modal" onClick={(e) => e.stopPropagation()} style={{ width: 560 }}>
             <div className="squad-toolbar" style={{ marginBottom: 10 }}>
               <div className="team-cell">
                 {getCrestUrl(assets, incomingLoanModal.buyerTeamId) && (

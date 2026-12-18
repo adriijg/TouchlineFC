@@ -152,8 +152,8 @@ pub struct PerformanceOvrResult {
 /// blando para jóvenes con minutos; sin minutos no hay crecimiento automático
 /// (evita jóvenes a 88-94 sin jugar) y los veteranos declinan si no rinden.
 pub fn performance_ovr(input: &PerformanceOvrInput) -> PerformanceOvrResult {
-    let ovr = input.ovr.clamp(40, 99);
-    let pot = input.pot.clamp(ovr, 99);
+    let ovr = input.ovr.clamp(40, 97);
+    let pot = input.pot.clamp(ovr.min(96), 96);
     let minutes = input.minutes.max(0);
     let rating_raw = if input.avg_rating > 10.0 {
         input.avg_rating / 10.0
@@ -163,13 +163,17 @@ pub fn performance_ovr(input: &PerformanceOvrInput) -> PerformanceOvrResult {
     let mut reasons: Vec<String> = Vec::new();
 
     if minutes < 450 {
-        let delta = if input.age >= 31 { -1 } else { 0 };
-        reasons.push(if delta < 0 {
-            "veterano sin minutos".to_string()
+        let delta = if minutes == 0 && input.age >= 28 {
+            -2
         } else {
-            "sin minutos suficientes para crecer".to_string()
+            -1
+        };
+        reasons.push(if input.age >= 31 {
+            "veterano sin minutos (mantiene potencial)".to_string()
+        } else {
+            "sin minutos / apartado (mantiene potencial)".to_string()
         });
-        let suggested = (ovr + delta).clamp(40, 99);
+        let suggested = (ovr + delta).clamp(40, 97);
         return PerformanceOvrResult {
             ea_player_id: input.ea_player_id,
             name: input.name.clone(),
@@ -242,18 +246,29 @@ pub fn performance_ovr(input: &PerformanceOvrInput) -> PerformanceOvrResult {
     } else {
         0.0
     };
-    let delta_f = (rating_delta + production_delta + cs_delta + age_delta + flop_penalty).clamp(-3.0, 4.0);
-    let mut suggested = ovr + delta_f.round() as i64;
-    // El POT estático deja de ser un muro rígido si el futbolista rinde a nivel élite.
-    let pot_ceiling = if delta_f >= 1.5 && rating_raw >= 7.4 && minutes >= 1600 {
-        pot + 3
+    // Freno realista en la élite (90+): muy pocos futbolistas deben superar 90,
+    // y el techo absoluto queda en 97 OVR / 96 POT.
+    let elite_drag = if ovr >= 94 {
+        -0.9
+    } else if ovr >= 90 {
+        -0.5
+    } else if ovr >= 87 {
+        -0.25
     } else {
-        pot + 1
+        0.0
+    };
+    let delta_f = (rating_delta + production_delta + cs_delta + age_delta + flop_penalty + elite_drag).clamp(-3.0, 4.0);
+    let mut suggested = ovr + delta_f.round() as i64;
+    // El POT estático (tope 96) puede superarse ligeramente solo en campañas históricas, máximo 97 OVR.
+    let pot_ceiling = if delta_f >= 1.5 && rating_raw >= 7.5 && minutes >= 1800 {
+        (pot + 2).min(97)
+    } else {
+        (pot + 1).min(97)
     };
     if suggested > pot_ceiling {
         suggested = pot_ceiling;
     }
-    suggested = suggested.clamp(40, 99);
+    suggested = suggested.clamp(40, 97);
     PerformanceOvrResult {
         ea_player_id: input.ea_player_id,
         name: input.name.clone(),
@@ -302,13 +317,24 @@ mod tests {
     }
 
     #[test]
-    fn young_without_minutes_does_not_grow() {
+    fn young_without_minutes_drops_ovr_without_losing_pot() {
         let r = performance_ovr(&PerformanceOvrInput {
-            ea_player_id: 1, name: "Joven".into(), ovr: 74, pot: 92, age: 19,
-            apps: 2, minutes: 90, avg_rating: 7.8, goals: 1, assists: 0,
+            ea_player_id: 1, name: "Joven apartado".into(), ovr: 74, pot: 92, age: 19,
+            apps: 0, minutes: 0, avg_rating: 0.0, goals: 0, assists: 0,
             clean_sheets: 0, is_goalkeeper_or_defender: false,
         });
-        assert_eq!(r.delta, 0);
+        assert_eq!(r.delta, -1);
+        assert_eq!(r.suggested_ovr, 73);
+    }
+
+    #[test]
+    fn elite_ovr_caps_at_97_and_pot_at_96() {
+        let r = performance_ovr(&PerformanceOvrInput {
+            ea_player_id: 99, name: "Balon de Oro".into(), ovr: 96, pot: 99, age: 25,
+            apps: 38, minutes: 3300, avg_rating: 8.2, goals: 35, assists: 15,
+            clean_sheets: 0, is_goalkeeper_or_defender: false,
+        });
+        assert!(r.suggested_ovr <= 97);
     }
 
     #[test]

@@ -157,3 +157,19 @@ Sección dedicada al legado completo de tu partida:
 - [x] **Academia/canteranos:** hornada por temporada en BD propia con progresión e informes del entrenador. Límite honesto: EA no permite crear futbolistas desde el bridge; la promoción reutiliza un agente libre/regen existente editando su identidad vía `transfer_player` + `edit_player` (a probar en casa).
 - [~] **Pendientes honestos:** probar en EA FC 25 la promoción de canteranos (transfer+edit sobre agente libre), calibrar deltas de prensa y error de ojeo en partida real, y enlace completo `cargo test` en máquina con librerías GTK/WebKit.
 - [ ] **Eliminatorias europeas simuladas (UCL / UEL / UECL):** generar cuadros de Play-offs (9.º–24.º), Octavos, Cuartos, Semifinales y Final a partir de febrero cuando avance la fecha de la partida, más registro automático del campeón en `league_champions`.
+## Pasada merge develop + grids + integridad (2026-12-18, rama `muse`, pendiente de probar en EA FC 25)
+
+- [x] **Merge `develop` → `muse`** reconciliando la divergencia local/GitHub sin perder el commit extra (perfil de clubes/Champions en vivo/escáner RAM) ni lo nuevo de develop (motor europeo/multicompetición); fast-forward sin conflictos.
+- [x] **UI en grids:** editor de stats 2 por fila y grupos en rejilla, ficha 2 atributos por fila, `.cards-grid`/`.form-grid` en Ajustes/enfermería/ojeo/academia, noticias HUB/partidos/opciones de diálogo en grid; bugs visuales de moral/modales/clases sin CSS corregidos.
+- [x] **BD fuente única:** formación/orden/idea táctica de `localStorage` a `meta` (`ui_pref:`) con migración; migración v3 con dedupe + índices únicos exactos en historial/movimientos/stats por partido.
+- [~] **Fuera de BD por límite del bridge:** posesión/tiros/minuto de gol (sin API Lua conocida), moral no escribible al juego, simulación de días sin vía segura. Sin datos inventados.
+
+
+## Pasada pantalla por pantalla (2026-12-18, rama `muse`, pendiente de probar en EA FC 25)
+
+- [x] **HUB visual:** escudos reales del proyecto o fallback de iniciales/color en próximo partido, agenda inmediata y mini clasificación; últimas noticias en carrusel con arte grande y controles.
+- [x] **Problemas y decisiones con memoria:** tras hablar, el aviso se quita temporalmente; acuerdos de renovar/revisar contrato/subir cláusula/revisar cesión persisten en BD y el aviso reaparece cuando toca revisar.
+- [x] **Más interacciones con jugadores:** acordar contrato, el jugador pide salir, hablar de su cláusula y hablar de una cesión, reutilizando conversaciones con decisiones y Buzón.
+- [x] **Noticias con criterio:** hitos menores solo de tu club, otros equipos solo 25+ goles; liderato solo tu liga/grandes ligas, cambio real y espaciamiento mínimo; derbis de tus partidos destacan. Arte por defecto SVG/CSS por tipo, sin hotlinks; estructura `payload_json.image_url` lista para fotos futuras.
+- [x] **Navegación:** Ojeo dentro de Fichajes y Academia dentro de Plantilla como subpáginas; Academia UI con cantera real de EA, sin reintroducir simulación de canteranos en la interfaz (motor simulado antiguo inerte en backend).
+- [ ] **Misión técnica — captura de datos de partido:** investigar con el escáner RAM de `develop` (u otra fuente real) posesión, tiros, tiros a puerta y minuto de gol/eventos; al capturarlos, guardarlos en BD asociados al partido (`match_detail`/`match_events`) y mostrar histórico de partidos anteriores. Sin datos inventados mientras no exista captura.

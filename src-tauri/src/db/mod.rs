@@ -947,6 +947,51 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         let _ = conn.execute("PRAGMA user_version = 2", []);
     }
 
+    if user_version < 3 {
+        // Dedupe exacto previo a los índices únicos de historial/movimientos
+        // y stats por partido. La fecha forma parte de la clave: un mismo
+        // traspaso repetido en otra fecha (ida y vuelta) sigue siendo legal.
+        let _ = conn.execute(
+            "DELETE FROM club_transfer_history WHERE id NOT IN (
+                SELECT MIN(id) FROM club_transfer_history
+                GROUP BY season_label, in_game_date, ea_player_id,
+                         COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, transfer_type
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM player_movements WHERE id NOT IN (
+                SELECT MIN(id) FROM player_movements
+                GROUP BY season_label, in_game_date, ea_player_id,
+                         COALESCE(from_team_id, -1), COALESCE(to_team_id, -1),
+                         fee, movement_type
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM player_match_stats WHERE id NOT IN (
+                SELECT MIN(id) FROM player_match_stats GROUP BY match_id, player_id
+            )",
+            [],
+        );
+        // Una lesión activa y una promesa activa por tipo y jugador: el
+        // dedupe vivía solo en código; ahora también en la BD.
+        let _ = conn.execute(
+            "DELETE FROM player_injuries WHERE status = 'active' AND id NOT IN (
+                SELECT MIN(id) FROM player_injuries WHERE status = 'active' GROUP BY ea_player_id
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM player_promises WHERE status = 'active' AND id NOT IN (
+                SELECT MIN(id) FROM player_promises WHERE status = 'active'
+                GROUP BY ea_player_id, promise_type
+            )",
+            [],
+        );
+        let _ = conn.execute("PRAGMA user_version = 3", []);
+    }
+
     // Índices (idempotentes) tras la limpieza de duplicados.
     let _ = conn.execute_batch(
         "
@@ -967,6 +1012,18 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             ON player_promises(status, ea_player_id);
         CREATE INDEX IF NOT EXISTS idx_fixtures_season_date
             ON career_fixtures_cache(season_label, date_int);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cth_exact_dedupe
+            ON club_transfer_history(season_label, in_game_date, ea_player_id,
+                COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, transfer_type);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pm_exact_dedupe
+            ON player_movements(season_label, in_game_date, ea_player_id,
+                COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, movement_type);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pms_match_player
+            ON player_match_stats(match_id, player_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_injuries_one_active
+            ON player_injuries(ea_player_id) WHERE status = 'active';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_promises_one_active
+            ON player_promises(ea_player_id, promise_type) WHERE status = 'active';
         ",
     );
 

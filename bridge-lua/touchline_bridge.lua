@@ -2397,7 +2397,6 @@ local function export_career_state(trigger_event, full_sync)
             end
         end
     end
-
     local payload = {
         schema_version = 2,
         in_cm = true,

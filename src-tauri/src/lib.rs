@@ -86,6 +86,8 @@ pub fn run() {
             commands::sync_game_renders,
             commands::get_career_rules,
             commands::update_career_rules,
+            commands::get_career_pref,
+            commands::set_career_pref,
             commands::negotiate_club_offer,
             commands::negotiate_player_contract,
             commands::check_negotiation_cooldown,

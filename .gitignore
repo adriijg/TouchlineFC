@@ -11,3 +11,6 @@ data-seed/*.csv
 .env.*
 
 src-tauri/gen/schemas/linux-schema.json
+__pycache__/
+*.pyc
+screenshots/

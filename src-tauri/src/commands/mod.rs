@@ -621,6 +621,76 @@ pub fn update_career_rules(
     queries::update_career_rules(conn, &rules)
 }
 
+/// Preferencias de UI de la carrera (formación, orden de plantilla, idea
+/// táctica...) persistidas en la BD (`meta`, prefijo `ui_pref:`) en vez de
+/// en localStorage: la BD de la carrera es la fuente única y las
+/// preferencias viajan con el .db. Claves con lista blanca de prefijos y
+/// valor acotado para que esto no se convierta en un cajón genérico.
+fn validate_career_pref(key: &str, value: Option<&str>) -> Result<String, AppError> {
+    let allowed_prefix = key.starts_with("touchline_team_")
+        || key.starts_with("club_tactics_")
+        || key == "touchline_tactical_idea";
+    let valid_chars = key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !allowed_prefix || !valid_chars || key.len() > 120 {
+        return Err(AppError::Message(format!(
+            "Clave de preferencia no válida: {key}"
+        )));
+    }
+    if let Some(v) = value {
+        if v.len() > 20_000 {
+            return Err(AppError::Message(
+                "Valor de preferencia demasiado grande".to_string(),
+            ));
+        }
+    }
+    Ok(format!("ui_pref:{key}"))
+}
+
+fn get_career_pref_inner(
+    conn: &rusqlite::Connection,
+    key: &str,
+) -> Result<Option<String>, AppError> {
+    let meta_key = validate_career_pref(key, None)?;
+    Ok(meta_get(conn, &meta_key))
+}
+
+fn set_career_pref_inner(
+    conn: &rusqlite::Connection,
+    key: &str,
+    value: &str,
+) -> Result<(), AppError> {
+    let meta_key = validate_career_pref(key, Some(value))?;
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![meta_key, value],
+    )?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_career_pref(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<Option<String>, AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    get_career_pref_inner(conn, &key)
+}
+
+#[tauri::command]
+pub fn set_career_pref(
+    state: State<'_, AppState>,
+    key: String,
+    value: String,
+) -> Result<(), AppError> {
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    set_career_pref_inner(conn, &key, &value)
+}
+
 #[tauri::command]
 pub fn negotiate_club_offer(input: ClubOfferInput) -> ClubNegotiationReply {
     transfers::evaluate_club_offer(input)
@@ -1417,6 +1487,53 @@ fn evaluate_promises_inner(
             }
             continue;
         }
+
+        // Acuerdos de revisión (contrato a final de temporada / cesión):
+        // al llegar la fecha toca volver a hablarlo; se marca cumplido el
+        // acuerdo de revisar y el aviso reaparece si el tema sigue abierto.
+        if ptype == "contract_review" || ptype == "loan_review" {
+            let still_here = squad.iter().any(|x| x.playerid == ea_pid);
+            let due = crate::engine::inbox::days_between_dd_mm_yyyy(&deadline, in_game_date)
+                .map(|d| d >= 0)
+                .unwrap_or(false);
+            if !still_here {
+                conn.execute(
+                    "UPDATE player_promises SET status = 'cancelled', resolved_date = ?1 WHERE id = ?2",
+                    rusqlite::params![in_game_date, pid_row],
+                )?;
+            } else if due {
+                conn.execute(
+                    "UPDATE player_promises SET status = 'kept', resolved_date = ?1 WHERE id = ?2",
+                    rusqlite::params![in_game_date, pid_row],
+                )?;
+                let (subject, body) = if ptype == "contract_review" {
+                    (
+                        format!("Toca revisar el contrato de {pname}"),
+                        format!("Míster, acordamos revisar mi contrato en esta fecha ({deadline}). Quiero saber si el club me renovará o si busco una salida."),
+                    )
+                } else {
+                    (
+                        format!("Toca revisar la cesión de {pname}"),
+                        format!("Míster, acordamos revisar mi cesión en esta fecha ({deadline}). Necesito minutos o una solución."),
+                    )
+                };
+                conn.execute(
+                    "INSERT INTO inbox_messages (
+                        in_game_date, category, sender_name, sender_team_id,
+                        ea_player_id, player_name, subject, body, payload_json, status, requires_action
+                     ) VALUES (?1, 'unhappy_player', ?2, NULL, ?3, ?2, ?4, ?5, ?6, 'unread', 1)",
+                    rusqlite::params![
+                        in_game_date,
+                        pname,
+                        ea_pid,
+                        subject,
+                        body,
+                        serde_json::json!({ "promise_id": pid_row, "promise_type": ptype }).to_string(),
+                    ],
+                )?;
+            }
+            continue;
+        }
         let Some(p) = squad.iter().find(|x| x.playerid == ea_pid) else {
             conn.execute(
                 "UPDATE player_promises SET status = 'cancelled', resolved_date = ?1 WHERE id = ?2",
@@ -1756,7 +1873,7 @@ pub fn create_player_promise(
             let target = target_delta_minutes.unwrap_or(180).max(45);
             let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
             conn.execute(
-                "INSERT INTO player_promises (
+                "INSERT OR IGNORE INTO player_promises (
                     ea_player_id, player_name, promise_type, baseline_minutes,
                     baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', '')",
@@ -2030,7 +2147,7 @@ pub fn evaluate_or_simulate_injuries(
             _ => "Lesión en partido/entrenamiento (EA FC 25)".to_string(),
         };
         conn.execute(
-            "INSERT INTO player_injuries (
+            "INSERT OR IGNORE INTO player_injuries (
                 ea_player_id, player_name, injury_name, severity, cause,
                 start_date, expected_return_date, duration_days, status, resolved_date,
                 injury_zone, fitness_impact, fitness_restored, is_infiltrated, infiltrated_on_date
@@ -2143,7 +2260,7 @@ pub fn evaluate_or_simulate_injuries(
 
         for g in generated {
             conn.execute(
-                "INSERT INTO player_injuries (
+                "INSERT OR IGNORE INTO player_injuries (
                     ea_player_id, player_name, injury_name, severity, cause,
                     start_date, expected_return_date, duration_days, status, resolved_date,
                     injury_zone, fitness_impact, fitness_restored, is_infiltrated, infiltrated_on_date
@@ -4631,11 +4748,15 @@ fn meta_get(conn: &rusqlite::Connection, key: &str) -> Option<String> {
 }
 
 fn meta_set(conn: &rusqlite::Connection, key: &str, value: &str) {
-    let _ = conn.execute(
+    // No propagar (muchos llamadores son best-effort), pero nunca tragar en
+    // silencio: semilla/ticks que no persisten deben verse en el log.
+    if let Err(e) = conn.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         rusqlite::params![key, value],
-    );
+    ) {
+        eprintln!("[touchline] meta_set({key}) falló: {e}");
+    }
 }
 
 /// Semilla estable por carrera (persistida en meta): los motores ya no
@@ -4735,6 +4856,22 @@ fn generate_news_backfill_inner(
     use crate::engine::news;
     let mut created = 0usize;
     let today_int = news::date_int_from_es(in_game_date);
+    // Algunas llamadas internas pasan "Mi Club" como genérico: el nombre
+    // real sale del último partido registrado, para no perder el filtro
+    // de hitos propios ni la detección de tu liga.
+    let resolved_team_name: String = if user_team_name.trim().is_empty() || user_team_name == "Mi Club" {
+        conn.query_row(
+            "SELECT user_team_name FROM played_matches
+             WHERE user_team_name IS NOT NULL AND user_team_name != ''
+             ORDER BY match_date_int DESC, id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| user_team_name.to_string())
+    } else {
+        user_team_name.to_string()
+    };
+    let user_team_name: &str = &resolved_team_name;
 
     // Resultados (con goleadores si constan y racha sin perder)
     if let Ok(mut stmt) = conn.prepare(
@@ -4912,9 +5049,11 @@ fn generate_news_backfill_inner(
         }
     }
 
-    // Hitos desde estadísticas de temporada sincronizadas
+    // Hitos: solo jugadores de tu club (cualquier umbral) o cifras
+    // excepcionales (25+ goles) en el resto. Nada de inundar Noticias con
+    // cada jugador de cualquier equipo que llega a 10 goles.
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT ea_player_id, player_name, MAX(apps), SUM(goals)
+        "SELECT ea_player_id, player_name, MAX(apps), SUM(goals), MAX(team_name)
          FROM player_season_history WHERE season_label = ?1
          GROUP BY ea_player_id, player_name",
     ) {
@@ -4924,19 +5063,23 @@ fn generate_news_backfill_inner(
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
             ))
         }) {
-            for (pid, pname, apps, goals) in rows.flatten() {
-                for threshold in [30_i64, 25, 20, 15, 10] {
-                    if goals >= threshold {
-                        created += insert_news_draft(
-                            conn,
-                            &news::milestone_news(season_label, in_game_date, pid, &pname, "goals", threshold),
-                        );
-                        break;
+            for (pid, pname, apps, goals, team_name) in rows.flatten() {
+                let own = team_name == user_team_name;
+                if own || goals >= 25 {
+                    for threshold in [30_i64, 25, 20, 15, 10] {
+                        if goals >= threshold && (own || threshold >= 25) {
+                            created += insert_news_draft(
+                                conn,
+                                &news::milestone_news(season_label, in_game_date, pid, &pname, "goals", threshold),
+                            );
+                            break;
+                        }
                     }
                 }
-                if apps >= 50 {
+                if own && apps >= 50 {
                     created += insert_news_draft(
                         conn,
                         &news::milestone_news(season_label, in_game_date, pid, &pname, "apps", 50),
@@ -5036,18 +5179,55 @@ fn generate_news_backfill_inner(
                         );
                         continue;
                     }
-                    let relevant_league = matches!(
-                        league_id,
-                        53 | 13 | 19 | 31 | 16 | 308 | 10 | 223 | 224 | 225
-                    );
+                    // Solo tu competición o grandes ligas, con la temporada
+                    // avanzada y como mucho una noticia de liderato por liga
+                    // cada 28 días y solo si el líder cambió: nada de un
+                    // "nuevo líder" cada semana.
+                    let user_league = lg.teams.iter().any(|t| t.name == user_team_name);
+                    let relevant_league = user_league
+                        || matches!(
+                            league_id,
+                            53 | 13 | 19 | 31 | 16 | 308 | 10 | 223 | 224 | 225
+                        );
                     if relevant_league {
-                        if let Some(leader) = lg.teams.iter().filter(|t| t.played >= 3).min_by_key(|t| t.pos) {
-                            created += insert_news_draft(
-                                conn,
-                                &news::leader_change_news(
-                                    season_label, in_game_date, &league_name, &leader.name, leader.pts,
-                                ),
-                            );
+                        if let Some(leader) = lg.teams.iter().filter(|t| t.played >= 8).min_by_key(|t| t.pos) {
+                            let prefix = format!("leader:{season_label}:{league_name}:");
+                            let last: Option<(String, i64)> = conn
+                                .query_row(
+                                    "SELECT dedupe_key, date_int FROM news_items
+                                     WHERE substr(dedupe_key, 1, length(?1)) = ?1
+                                     ORDER BY date_int DESC, id DESC LIMIT 1",
+                                    [&prefix],
+                                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                                )
+                                .ok();
+                            let same_leader = last
+                                .as_ref()
+                                .map(|(k, _)| k == &format!("{prefix}{}", leader.name))
+                                .unwrap_or(false);
+                            let recent = last
+                                .as_ref()
+                                .map(|(_, d)| {
+                                    // date_int YYYYMMDD -> días aprox. vía fecha ES
+                                    let y = d / 10000;
+                                    let m = (d / 100) % 100;
+                                    let dd = d % 100;
+                                    crate::engine::inbox::days_between_dd_mm_yyyy(
+                                        &format!("{dd}/{m}/{y}"),
+                                        in_game_date,
+                                    )
+                                    .map(|days| days < 28)
+                                    .unwrap_or(false)
+                                })
+                                .unwrap_or(false);
+                            if !same_leader && !recent {
+                                created += insert_news_draft(
+                                    conn,
+                                    &news::leader_change_news(
+                                        season_label, in_game_date, &league_name, &leader.name, leader.pts,
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -6734,7 +6914,7 @@ pub fn sync_live_standings_cache(
             .ok()
             .or_else(|| {
                 conn.query_row(
-                    "SELECT season_label FROM played_matches ORDER BY date_int DESC LIMIT 1",
+                    "SELECT season_label FROM played_matches ORDER BY match_date_int DESC LIMIT 1",
                     [],
                     |r| r.get(0),
                 )
@@ -8181,7 +8361,7 @@ pub fn talk_to_player(
     }
     if !matches!(
         talk_type.as_str(),
-        "motivate" | "praise" | "warn" | "promise_minutes" | "discuss_exit"
+        "motivate" | "praise" | "warn" | "promise_minutes" | "discuss_exit" | "contract_future" | "request_exit" | "clause_discuss" | "loan_discuss"
     ) {
         return Err(AppError::Message(format!(
             "Tipo de charla no válido: {talk_type}"
@@ -8248,7 +8428,7 @@ pub fn talk_to_player(
         .unwrap_or((false, false));
     let has_active_promise: bool = conn
         .query_row(
-            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = 'minutes' AND status = 'active'",
             [ea_player_id],
             |r| r.get::<_, i64>(0),
         )
@@ -8307,6 +8487,10 @@ pub fn talk_to_player(
         "praise" => format!("Felicitas a {player_name} por su rendimiento"),
         "warn" => format!("Advertencia a {player_name}"),
         "promise_minutes" => format!("Promesa de minutos a {player_name}"),
+        "contract_future" => format!("Acuerdo de contrato con {player_name}"),
+        "request_exit" => format!("{player_name} pide salir"),
+        "clause_discuss" => format!("Hablas de la cláusula con {player_name}"),
+        "loan_discuss" => format!("Hablas de una cesión con {player_name}"),
         _ => format!("Hablas de su futuro con {player_name}"),
     };
     conn.execute(
@@ -8356,7 +8540,7 @@ pub fn talk_to_player(
             let baseline_matches = live.as_ref().and_then(|p| p.apps).unwrap_or(0);
             let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
             conn.execute(
-                "INSERT INTO player_promises (
+                "INSERT OR IGNORE INTO player_promises (
                     ea_player_id, player_name, promise_type, baseline_minutes,
                     baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                  ) VALUES (?1, ?2, 'minutes', ?3, ?4, ?5, ?6, ?7, 'active', '')",
@@ -8449,7 +8633,7 @@ pub fn convince_player_to_stay(
         .unwrap_or((false, false));
     let has_active_promise: bool = conn
         .query_row(
-            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = 'minutes' AND status = 'active'",
             [ea_player_id],
             |r| r.get::<_, i64>(0),
         )
@@ -8561,7 +8745,7 @@ pub fn convince_player_to_stay(
         if exists == 0 {
             let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
             conn.execute(
-                "INSERT INTO player_promises (
+                "INSERT OR IGNORE INTO player_promises (
                     ea_player_id, player_name, promise_type, baseline_minutes,
                     baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                  ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
@@ -8677,7 +8861,7 @@ fn build_talk_context(
         .unwrap_or((false, false));
     let has_active_promise: bool = conn
         .query_row(
-            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND status = 'active'",
+            "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = 'minutes' AND status = 'active'",
             [ea_player_id],
             |r| r.get::<_, i64>(0),
         )
@@ -8728,7 +8912,7 @@ pub fn start_player_conversation(
     }
     if !matches!(
         topic.as_str(),
-        "motivate" | "praise" | "warn" | "promise_minutes" | "discuss_exit" | "clause_stay"
+        "motivate" | "praise" | "warn" | "promise_minutes" | "discuss_exit" | "contract_future" | "request_exit" | "clause_discuss" | "loan_discuss" | "clause_stay"
     ) {
         return Err(AppError::Message(format!("Tema de conversación no válido: {topic}")));
     }
@@ -9009,6 +9193,10 @@ pub fn reply_player_conversation(
             "praise" => format!("Felicitas a {player_name} por su rendimiento"),
             "warn" => format!("Advertencia a {player_name}"),
             "promise_minutes" => format!("Promesa de minutos a {player_name}"),
+            "contract_future" => format!("Acuerdo de contrato con {player_name}"),
+            "request_exit" => format!("{player_name} pide salir"),
+            "clause_discuss" => format!("Hablas de la cláusula con {player_name}"),
+            "loan_discuss" => format!("Hablas de una cesión con {player_name}"),
             _ => format!("Hablas de su futuro con {player_name}"),
         }
     };
@@ -9049,7 +9237,7 @@ pub fn reply_player_conversation(
     if let Some(target) = resolution.promise_target_minutes {
         let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 30);
         conn.execute(
-            "INSERT INTO player_promises (
+            "INSERT OR IGNORE INTO player_promises (
                 ea_player_id, player_name, promise_type, baseline_minutes,
                 baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
              ) VALUES (?1, ?2, 'minutes', ?3, ?4, ?5, ?6, ?7, 'active', '')",
@@ -9063,6 +9251,58 @@ pub fn reply_player_conversation(
                 deadline,
             ],
         )?;
+    }
+
+    // Acuerdos de las charlas nuevas: quedan en player_promises con fecha,
+    // para que el aviso se quite ahora y reaparezca cuando toque revisar.
+    {
+        let agreement: Option<(&str, String)> = match conv.topic.as_str() {
+            "contract_future" if conv.choices.iter().any(|c| c == "acuerdo_renovar") => {
+                Some(("renewal", crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90)))
+            }
+            "contract_future" if conv.choices.iter().any(|c| c == "acuerdo_revisar") => {
+                // Final de temporada: 30/6 del año en curso si aún no pasó,
+                // si no el siguiente; mínimo 45 días para que no reaparezca ya.
+                let parts: Vec<i64> = in_game_date.split('/').filter_map(|x| x.parse().ok()).collect();
+                let (d, m, y) = if parts.len() == 3 { (parts[0], parts[1], parts[2]) } else { (1, 8, 2025) };
+                let end_year = if m > 6 || (m == 6 && d > 30) { y + 1 } else { y };
+                let mut deadline = format!("30/6/{end_year}");
+                if crate::engine::inbox::days_between_dd_mm_yyyy(&in_game_date, &deadline)
+                    .map(|days| days < 45)
+                    .unwrap_or(true)
+                {
+                    deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
+                }
+                Some(("contract_review", deadline))
+            }
+            "clause_discuss" if conv.choices.iter().any(|c| c == "subir_clausula") => {
+                Some(("renewal", crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90)))
+            }
+            "loan_discuss" if conv.choices.iter().any(|c| c == "cesion_con_minutos") => {
+                Some(("loan_review", crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 45)))
+            }
+            _ => None,
+        };
+        if let Some((ptype, deadline)) = agreement {
+            if resolution.outcome != "negative" {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM player_promises WHERE ea_player_id = ?1 AND promise_type = ?2 AND status = 'active'",
+                        rusqlite::params![ea_player_id, ptype],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if exists == 0 {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO player_promises (
+                            ea_player_id, player_name, promise_type, baseline_minutes,
+                            baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
+                         ) VALUES (?1, ?2, ?3, 0, 0, 0, ?4, ?5, 'active', '')",
+                        rusqlite::params![ea_player_id, player_name, ptype, in_game_date, deadline],
+                    )?;
+                }
+            }
+        }
     }
     if is_clause {
         let o = offer.as_ref().expect("oferta de cláusula");
@@ -9078,7 +9318,7 @@ pub fn reply_player_conversation(
             if exists == 0 {
                 let deadline = crate::engine::inbox::add_days_dd_mm_yyyy(&in_game_date, 90);
                 conn.execute(
-                    "INSERT INTO player_promises (
+                    "INSERT OR IGNORE INTO player_promises (
                         ea_player_id, player_name, promise_type, baseline_minutes,
                         baseline_matches, target_delta_minutes, created_date, deadline_date, status, resolved_date
                      ) VALUES (?1, ?2, 'renewal', 0, 0, 0, ?3, ?4, 'active', '')",
@@ -9315,11 +9555,11 @@ pub fn apply_dynamic_ovr_updates(
         let mut stmt = tx.prepare(
             "UPDATE players
              SET ovr = ?1,
-                 pot = MAX(pot, ?1)
+                 pot = MIN(96, MAX(pot, ?1))
              WHERE ea_player_id = ?2",
         )?;
         for u in &updates {
-            let ovr = u.new_ovr.clamp(40, 99);
+            let ovr = u.new_ovr.clamp(40, 97);
             if u.ea_player_id > 0 {
                 updated += stmt.execute(rusqlite::params![ovr, u.ea_player_id])?;
             }
@@ -9691,7 +9931,12 @@ fn scout_ratings(conn: &Connection, salt: &str) -> (i64, i64) {
 
 fn list_scouts_inner(conn: &Connection) -> Result<Vec<ScoutRow>, AppError> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM scouts", [], |r| r.get(0))?;
-    if count == 0 {
+    // Sembrar solo la primera vez: si Adri borra todos los ojeadores, no
+    // deben resucitar en la siguiente lectura.
+    if count > 0 && meta_get(conn, "scouts_seeded").is_none() {
+        meta_set(conn, "scouts_seeded", "1");
+    }
+    if count == 0 && meta_get(conn, "scouts_seeded").is_none() {
         // Equipo de ojeo inicial de Touchline (editable/borrable).
         for (name, focus_type, focus_value) in [
             ("Ojeador jefe", "prospects", ""),
@@ -9705,6 +9950,7 @@ fn list_scouts_inner(conn: &Connection) -> Result<Vec<ScoutRow>, AppError> {
                 rusqlite::params![name, focus_type, focus_value, ja, jp],
             )?;
         }
+        meta_set(conn, "scouts_seeded", "1");
     }
     let mut stmt = conn.prepare(
         "SELECT s.id, s.name, s.focus_type, s.focus_value, s.judging_ability,
@@ -11393,6 +11639,39 @@ mod tests {
         assert!(validate_season_label("2041/42").is_ok());
         assert!(validate_season_label("2041/43").is_err());
         assert!(validate_season_label("temporada").is_err());
+
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn test_career_prefs_roundtrip_and_validation() {
+        let dir = std::env::temp_dir().join("touchline_career_prefs_test.db");
+        let _ = std::fs::remove_file(&dir);
+        let conn = db::open_connection(&dir).expect("open temp db");
+        db::run_migrations(&conn).expect("run migrations");
+
+        assert_eq!(
+            get_career_pref_inner(&conn, "touchline_team_240_formation").unwrap(),
+            None
+        );
+        set_career_pref_inner(&conn, "touchline_team_240_formation", "4-2-3-1").unwrap();
+        set_career_pref_inner(&conn, "touchline_team_240_formation", "3-5-2").unwrap();
+        assert_eq!(
+            get_career_pref_inner(&conn, "touchline_team_240_formation")
+                .unwrap()
+                .as_deref(),
+            Some("3-5-2"),
+            "upsert: una sola fila, último valor"
+        );
+        // Lista blanca: ni claves internas de meta ni inyección de prefijo.
+        assert!(set_career_pref_inner(&conn, "career_seed", "1").is_err());
+        assert!(set_career_pref_inner(&conn, "ui_pref:career_seed", "1").is_err());
+        assert!(get_career_pref_inner(&conn, "active_gender").is_err());
+        assert!(
+            set_career_pref_inner(&conn, "club_tactics_240", &"x".repeat(20_001)).is_err(),
+            "valor acotado"
+        );
 
         drop(conn);
         let _ = std::fs::remove_file(&dir);

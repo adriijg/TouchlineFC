@@ -115,6 +115,7 @@ body {
 
 .input-row input {
   flex: 1;
+  min-width: 0;
 }
 
 label {
@@ -135,6 +136,7 @@ label {
 
 input,
 select {
+  min-width: 0;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -363,6 +365,7 @@ button:disabled {
   justify-content: space-between;
   align-items: center;
   gap: 16px;
+  flex-wrap: wrap;
 }
 
 .club-hero-left {
@@ -410,6 +413,8 @@ button:disabled {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .section-head h2 {
@@ -812,6 +817,7 @@ th {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
 .market-split {
@@ -933,7 +939,7 @@ th {
 
 .detail-meta-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(84px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
   gap: 6px;
 }
 
@@ -1022,7 +1028,7 @@ th {
 
 .attr-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(248px, 1fr));
   gap: 10px;
 }
 
@@ -1053,15 +1059,16 @@ th {
   list-style: none;
   padding: 0;
   margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 14px;
   font-size: 0.8rem;
 }
 
 .attr-col li {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
   gap: 6px;
 }
 
@@ -1499,7 +1506,7 @@ th {
 
 .live-stats-strip {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
   gap: 6px;
   margin-bottom: 12px;
 }
@@ -2013,9 +2020,10 @@ th {
   list-style: none;
   padding: 0;
   margin: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(248px, 1fr));
   gap: 8px;
+  align-items: start;
 }
 
 .fixture-item {
@@ -2370,7 +2378,7 @@ th {
 
 .editor-info-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
   gap: 8px 12px;
 }
 
@@ -2410,16 +2418,14 @@ th {
 
 .editor-attrs-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(304px, 1fr));
   gap: 8px;
+  align-items: start;
 }
 
 @media (max-width: 980px) {
-  .editor-attrs-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .editor-stats-summary-bar {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   }
 }
 
@@ -2458,27 +2464,34 @@ th {
 }
 
 .editor-attr-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 14px;
 }
 
 .editor-attr-row {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 46px;
   align-items: center;
   gap: 6px;
   font-size: 0.75rem;
   line-height: 1.15;
 }
 
+.editor-attr-row > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .editor-attr-row input {
-  width: 48px;
+  width: 46px;
   padding: 2px 5px;
   text-align: right;
   font-size: 0.76rem;
   font-weight: 700;
   border-radius: 5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .editor-attr-row input.attr-elite {
@@ -2964,6 +2977,12 @@ tr.drag-over-row {
   letter-spacing: 0.04em;
 }
 
+.morale-card:has(> .morale-face) {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
 .morale-pill {
   display: inline-flex;
   align-self: flex-start;
@@ -3294,7 +3313,7 @@ tr.drag-over-row {
 .cat-news-hito { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.45); color: #38bdf8; }
 .cat-news-club { background: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.45); color: #a78bfa; }
 .cat-news-competicion { background: rgba(45, 212, 191, 0.14); border-color: rgba(45, 212, 191, 0.45); color: #2dd4bf; }
-.hub-news-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.hub-news-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 6px; align-items: start; }
 .hub-news-row {
   width: 100%;
   display: flex;
@@ -3308,7 +3327,7 @@ tr.drag-over-row {
   color: var(--text);
   cursor: pointer;
 }
-.hub-news-row .ellipsis { flex: 1; min-width: 0; }
+.hub-news-row .ellipsis { flex: 1; min-width: 0; max-width: none; }
 
 /* Conversaciones con decisiones estilo FM */
 .conversation-modal { width: 560px; }
@@ -3367,7 +3386,8 @@ tr.drag-over-row {
   color: var(--accent-bright);
 }
 .chat-bubble.manager .chat-speaker { text-align: right; }
-.chat-options { display: flex; flex-direction: column; gap: 8px; }
+.chat-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; align-items: stretch; }
+.chat-options > small { grid-column: 1 / -1; }
 .chat-option {
   display: flex;
   flex-direction: column;
@@ -3418,3 +3438,96 @@ tr.drag-over-row {
   font-size: 0.82rem;
   font-weight: 800;
 }
+
+/* Grids en vez de columnas sueltas (pasada develop->muse): tarjetas y
+   formularios en rejilla auto-ajustable; en columna estrecha vuelven a 1. */
+.cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.cards-grid > .span-2 { grid-column: span 2; }
+@media (max-width: 760px) {
+  .cards-grid > .span-2 { grid-column: span 1; }
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 12px;
+  align-items: end;
+}
+.form-grid > .span-2 { grid-column: span 2; }
+
+/* Clases usadas en JSX que no tenían CSS (salían como botón primario). */
+.btn-ghost {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: none;
+}
+.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  box-shadow: none;
+}
+.squad-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.squad-header h2 { margin: 0 0 4px; }
+.squad-header p { margin: 0; }
+
+/* Pasada pantalla por pantalla: escudos, carrusel y arte de noticias */
+.team-crest { object-fit: contain; flex: none; filter: drop-shadow(0 3px 6px rgba(0,0,0,.45)); }
+.team-crest-fallback {
+  display: inline-grid; place-items: center; flex: none;
+  border: 2px solid rgba(255,255,255,.75); border-radius: 38% 38% 48% 48% / 30% 30% 55% 55%;
+  color: #fff; font-weight: 950; letter-spacing: .02em;
+  box-shadow: inset 0 0 0 2px rgba(0,0,0,.25), 0 4px 10px rgba(0,0,0,.35);
+}
+.next-match-crests { display: flex; align-items: center; gap: 12px; margin: 2px 0; }
+.next-match-vs { color: #bbf7d0 !important; font-size: .8rem !important; font-weight: 950; text-transform: lowercase !important; letter-spacing: 0 !important; }
+.fm-agenda-teams { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.fm-agenda-teams strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.news-art { position: relative; display: block; width: 72px; height: 46px; flex: none; overflow: hidden; border-radius: 9px; object-fit: cover; }
+.news-art.is-large { width: 100%; height: 190px; border-radius: 14px; }
+.news-art-svg svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.news-art-glyph {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  color: #fff; font-size: 1.35rem; font-weight: 950; text-shadow: 0 3px 10px rgba(0,0,0,.65);
+}
+.news-art.is-large .news-art-glyph { font-size: 3.4rem; }
+.news-art-label {
+  position: absolute; left: 8px; bottom: 7px; padding: 2px 7px; border-radius: 999px;
+  background: rgba(2,6,23,.72); color: #e2e8f0; font-size: .66rem; font-weight: 900;
+  letter-spacing: .08em; text-transform: uppercase;
+}
+.news-row-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.news-detail .news-art.is-large { margin-top: 12px; }
+.hub-news-carousel { display: grid; gap: 8px; }
+.hub-news-slide {
+  display: grid; grid-template-columns: minmax(240px, 42%) minmax(0, 1fr); gap: 16px;
+  align-items: center; width: 100%; padding: 12px; text-align: left;
+  border: 1px solid var(--border); border-radius: 16px; background: var(--surface-2); color: var(--text); cursor: pointer;
+}
+.hub-news-slide:hover { border-color: rgba(74,222,128,.5); }
+.hub-news-slide .news-art.is-large { height: 170px; }
+.hub-news-slide-body { display: grid; gap: 8px; justify-items: start; min-width: 0; }
+.hub-news-slide-body strong { font-size: 1.28rem; line-height: 1.25; }
+.hub-news-slide-body small { line-height: 1.45; }
+.hub-news-controls { display: flex; align-items: center; justify-content: center; gap: 12px; }
+.hub-news-controls .btn-secondary { min-width: 38px; font-size: 1.15rem; line-height: 1; }
+.hub-news-dots { display: flex; gap: 6px; }
+.hub-news-dots button { width: 9px; height: 9px; padding: 0; border: 0; border-radius: 50%; background: rgba(148,163,184,.45); cursor: pointer; }
+.hub-news-dots button.is-active { background: #4ade80; transform: scale(1.25); }
+@media (max-width: 760px) {
+  .hub-news-slide { grid-template-columns: 1fr; }
+  .hub-news-slide .news-art.is-large { height: 150px; }
+}
+.fm-agenda-teams strong { white-space: normal; overflow: visible; text-overflow: clip; }
+.news-art:not(.is-large) .news-art-label { display: none; }
+.news-art:not(.is-large) .news-art-glyph { font-size: 1.1rem; }

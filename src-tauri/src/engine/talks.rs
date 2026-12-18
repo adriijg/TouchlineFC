@@ -342,6 +342,125 @@ pub fn evaluate_talk(ctx: &TalkContext, talk_type: &str, prior_talks_30d: i64, s
                     )
                 }
             }
+
+            "contract_future" => {
+                let expiring = ctx.contract_until.map(|c| c <= ctx.current_year + 1).unwrap_or(false);
+                if expiring {
+                    (
+                        "positive",
+                        5,
+                        pick(&mut rng, &[
+                            "Me tranquiliza que lo hablemos ahora, míster. Quiero saber dónde estoy.",
+                            "Vale: renovar o revisar a final de temporada, pero con un acuerdo claro.",
+                            "Agradezco la sinceridad. No quiero llegar al verano sin saber mi futuro.",
+                        ])
+                        .to_string(),
+                        format!("Contrato hasta {}: acuerdo concreto sobre renovar o revisar.", ctx.contract_until.unwrap_or(ctx.current_year)),
+                        None,
+                    )
+                } else if morale < 45.0 {
+                    (
+                        "neutral",
+                        1,
+                        "Mi contrato no es el problema ahora, míster; necesito sentirme importante.".to_string(),
+                        "Contrato largo pero moral baja: el acuerdo ayuda poco si no hay rol.".to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        "neutral",
+                        2,
+                        "Tengo contrato y estoy a gusto, míster. Hablamos cuando toque.".to_string(),
+                        "Sin urgencia contractual.".to_string(),
+                        None,
+                    )
+                }
+            }
+            "request_exit" => {
+                if ctx.transfer_listed || ctx.loan_listed {
+                    (
+                        "positive",
+                        3,
+                        "Gracias por no cerrarme la puerta, míster. Si llega algo bueno, lo valoramos.".to_string(),
+                        "Ya está en lista de salida: petición alineada con el club.".to_string(),
+                        None,
+                    )
+                } else if !playing || morale < 45.0 {
+                    (
+                        "neutral",
+                        1,
+                        pick(&mut rng, &[
+                            "Necesito jugar, míster. Si aquí no puedo, prefiero salir.",
+                            "No es nada personal: mi carrera no puede esperar en el banquillo.",
+                            "Quiero salir si no voy a contar. Hablemos de opciones reales.",
+                        ])
+                        .to_string(),
+                        format!("Petición de salida con {}' en 14 días y moral {morale:.0}%.", ctx.minutes_14d),
+                        None,
+                    )
+                } else {
+                    (
+                        "negative",
+                        -4,
+                        "Estoy jugando, míster, pero quiero un salto. Entiendo que no te guste oírlo.".to_string(),
+                        "Titular que pide salir: tensión inevitable.".to_string(),
+                        None,
+                    )
+                }
+            }
+            "clause_discuss" => {
+                match ctx.release_clause {
+                    Some(clause) if clause > 0 => (
+                        "neutral",
+                        2,
+                        format!(
+                            "Mi cláusula es de {} €. Si el club quiere subirla, tendrá que mejorar mi contrato.",
+                            clause
+                        ),
+                        "Cláusula conocida: subirla exige renovación con mejora.".to_string(),
+                        None,
+                    ),
+                    _ => (
+                        "neutral",
+                        0,
+                        "No tengo una cláusula clara en mi contrato, míster. Habrá que revisarlo.".to_string(),
+                        "Sin cláusula sincronizada: no se inventa una cifra.".to_string(),
+                        None,
+                    ),
+                }
+            }
+            "loan_discuss" => {
+                if ctx.loan_listed {
+                    (
+                        "positive",
+                        4,
+                        "Una cesión con minutos me vendría bien, míster. Quiero volver más hecho.".to_string(),
+                        "Ya está cedible: la cesión encaja.".to_string(),
+                        None,
+                    )
+                } else if !playing {
+                    (
+                        "positive",
+                        4,
+                        pick(&mut rng, &[
+                            "Salir cedido y jugar cada semana me ayudaría mucho, míster.",
+                            "Prefiero una cesión con minutos a seguir sin jugar aquí.",
+                            "Vale, busquemos un destino donde sea importante.",
+                        ])
+                        .to_string(),
+                        format!("Solo {}' en 14 días: cesión plausible.", ctx.minutes_14d),
+                        None,
+                    )
+                } else {
+                    (
+                        "negative",
+                        -5,
+                        "¿Cedido yo, míster? Estoy contando en el equipo. No lo entiendo.".to_string(),
+                        "Jugador con minutos: proponer cesión daña la confianza.".to_string(),
+                        None,
+                    )
+                }
+            }
             "discuss_exit" => {
                 let expiring = ctx.contract_until.map(|c| c <= ctx.current_year + 1).unwrap_or(false);
                 if ctx.transfer_listed || ctx.loan_listed {
@@ -820,6 +939,48 @@ fn opening_line(ctx: &TalkContext, topic: &str, offer: Option<&ClauseStayOffer>)
                 )
             }
         }
+
+        "contract_future" => {
+            if f.expiring {
+                format!(
+                    "Mi contrato acaba en {}, míster. Necesito saber si el club quiere renovarme o si lo dejamos para final de temporada.",
+                    ctx.contract_until.unwrap_or(ctx.current_year)
+                )
+            } else {
+                "¿Mi contrato, míster? Todavía tengo años firmados, pero te escucho.".to_string()
+            }
+        }
+        "request_exit" => {
+            if ctx.transfer_listed || ctx.loan_listed {
+                "Míster, quiero hablar de mi salida. Sé que estoy en la lista y necesito una solución.".to_string()
+            } else if f.bench {
+                format!(
+                    "Míster, te lo digo claro: quiero salir. Solo he jugado {}' en los últimos 14 días.",
+                    ctx.minutes_14d
+                )
+            } else {
+                "Míster, quiero pedirte salir. Creo que necesito un cambio de aires.".to_string()
+            }
+        }
+        "clause_discuss" => match ctx.release_clause {
+            Some(clause) if clause > 0 => format!(
+                "¿Mi cláusula, míster? Está en {}. Si un club la paga, el club no podrá bloquear mi salida.",
+                fmt_money_short(clause)
+            ),
+            _ => "¿Mi cláusula, míster? No tengo claro que mi contrato tenga una cifra cerrada.".to_string(),
+        },
+        "loan_discuss" => {
+            if ctx.loan_listed {
+                "Sé que estoy cedible, míster. ¿Hay algún destino donde vaya a jugar de verdad?".to_string()
+            } else if f.bench {
+                format!(
+                    "Míster, solo he jugado {}' en 14 días. Una cesión con minutos me ayudaría.",
+                    ctx.minutes_14d
+                )
+            } else {
+                "¿Una cesión, míster? Estoy jugando aquí, no sé si me conviene salir.".to_string()
+            }
+        }
         "discuss_exit" => {
             if ctx.transfer_listed || ctx.loan_listed {
                 "Sé que estoy en la lista de salida, míster. ¿Hay novedades sobre mi futuro?".to_string()
@@ -935,6 +1096,27 @@ pub fn conversation_options(state: &ConversationState) -> Vec<ConversationOption
             opt("oportunidad_pronto", "Tu oportunidad llegará pronto, estate listo.".into(), "Vago", "Sin compromiso medible"),
             opt("ganatelo", "Los minutos se ganan entrenando: demuéstrame que los mereces.".into(), "Exigente", "Sin promesa, solo reto"),
         ],
+
+        ("contract_future", 0) => vec![
+            opt("acuerdo_renovar", "Te renovaremos: queda acordado y registrado, con fecha límite.".into(), "Acordar renovar", "Promesa de renovación en BD"),
+            opt("acuerdo_revisar", "Lo revisamos a final de temporada, con acuerdo registrado para volver a hablarlo.".into(), "Revisar a final de temporada", "Pendiente con fecha, no clavado"),
+            opt("sin_compromiso", "Ya veremos según rindas; hoy no te prometo nada.".into(), "Sin compromiso", "Frío"),
+        ],
+        ("request_exit", 0) => vec![
+            opt("escuchar_salida", "Cuéntame por qué quieres salir y lo resolvemos hablando.".into(), "Escuchar", "Su postura primero"),
+            opt("convencer_quedarse", "Quiero que te quedes: eres importante y te daré continuidad.".into(), "Convencerle", "Proyecto y minutos"),
+            opt("aceptar_salida", "Si llega una oferta justa, no pondré trabas a tu salida.".into(), "Aceptar salida", "Puerta abierta"),
+        ],
+        ("clause_discuss", 0) => vec![
+            opt("subir_clausula", "Renovamos con mejora y subimos tu cláusula para proteger al club.".into(), "Subir cláusula", "Renovación registrada"),
+            opt("mantener_clausula", "La cláusula se queda como está; si la pagan, hablaremos contigo.".into(), "Mantener", "Sin cambios"),
+            opt("presion_clausula", "No aceptaré que uses la cláusula para forzar tu salida.".into(), "Presión", "Tensión"),
+        ],
+        ("loan_discuss", 0) => vec![
+            opt("cesion_con_minutos", "Buscaremos una cesión donde juegues cada semana; queda acordado revisarlo.".into(), "Cesión con minutos", "Acuerdo registrado"),
+            opt("quedarte_competir", "Prefiero que te quedes y compitas por tu sitio aquí.".into(), "Quedarte", "Confianza"),
+            opt("cesion_presion", "Si no sales cedido, aquí lo tendrás muy difícil para jugar.".into(), "Presión", "Empujón"),
+        ],
         ("discuss_exit", 0) => vec![
             opt("sinceridad", "Quiero ser sincero contigo sobre tu futuro aquí.".into(), "Sinceridad", "Cartas sobre la mesa"),
             opt("escuchar_postura", "¿Cómo ves tú tu futuro en el club?".into(), "Escuchar", "Su postura primero"),
@@ -1008,6 +1190,26 @@ pub fn conversation_options(state: &ConversationState) -> Vec<ConversationOption
                     "",
                     "Confío en ti y quiero que lo notes en el día a día.",
                     "Si entrenas bien, jugarás; si no, no habrá promesa que valga.",
+                ),
+                "contract_future" => (
+                    "El acuerdo queda registrado con fecha: si no lo cumplimos, podrás pedirme cuentas.",
+                    "Mientras tanto, cuenta conmigo y con el vestuario.",
+                    "Si bajas el nivel, la renovación se complicará.",
+                ),
+                "request_exit" => (
+                    "Si te quedas, tendrás continuidad; si sales, será a un sitio que te convenga.",
+                    "No quiero que te sientas atrapado aquí.",
+                    "Si fuerzas tu salida, saldrás peor parado.",
+                ),
+                "clause_discuss" => (
+                    "La renovación con cláusula nueva queda prometida y registrada.",
+                    "Quiero que estés tranquilo aquí, sin rumores cada semana.",
+                    "Si un club paga la cláusula, no esperes que te retenga a cualquier precio.",
+                ),
+                "loan_discuss" => (
+                    "Revisaremos el destino juntos antes de cerrar ninguna cesión.",
+                    "Seguirás siendo jugador de este club mientras estés fuera.",
+                    "Sin minutos fuera, tu progresión se estancará.",
                 ),
                 "discuss_exit" => (
                     "Si llega una oferta buena para ti, no pondré trabas a tu salida.",
@@ -1109,6 +1311,37 @@ fn score_choice(state: &ConversationState, option_id: &str) -> i64 {
         }
         "ganatelo" => {
             if f.bench && f.morale < 50.0 { -2 } else if f.young_ambitious { 1 } else { 0 }
+        }
+
+        "acuerdo_renovar" => {
+            if f.expiring { 3 } else { 1 }
+        }
+        "acuerdo_revisar" => {
+            if f.expiring { 2 } else { 1 }
+        }
+        "sin_compromiso" => {
+            if f.expiring { -3 } else { -1 }
+        }
+        "escuchar_salida" => 2,
+        "convencer_quedarse" => {
+            if f.bench { -1 } else if f.morale >= 55.0 { 2 } else { 0 }
+        }
+        "aceptar_salida" => {
+            if ctx.transfer_listed || f.bench { 3 } else { 1 }
+        }
+        "subir_clausula" => {
+            if ctx.release_clause.map(|c| c > 0).unwrap_or(false) { 2 } else { 0 }
+        }
+        "mantener_clausula" => 1,
+        "presion_clausula" => -3,
+        "cesion_con_minutos" => {
+            if ctx.loan_listed || f.bench { 3 } else { -2 }
+        }
+        "quedarte_competir" => {
+            if f.playing { 2 } else { -1 }
+        }
+        "cesion_presion" => {
+            if f.morale < 45.0 { -3 } else { -1 }
         }
         "sinceridad" => {
             if ctx.transfer_listed || ctx.loan_listed {
@@ -1692,6 +1925,26 @@ mod tests {
             }
         }
         assert!(stays <= 5, "transferible sin minutos presionado sale casi siempre: {stays}/50");
+    }
+
+    #[test]
+    fn new_talk_topics_use_context() {
+        let mut expiring = ctx();
+        expiring.contract_until = Some(2026);
+        assert!(evaluate_talk(&expiring, "contract_future", 0, 1).morale_delta > 0);
+        let mut bench = ctx();
+        bench.minutes_14d = 0;
+        bench.apps = 0;
+        bench.morale = Some(38.0);
+        assert!(evaluate_talk(&bench, "loan_discuss", 0, 1).morale_delta > 0);
+        assert_eq!(evaluate_talk(&bench, "request_exit", 0, 1).outcome, "neutral");
+        let mut clause = ctx();
+        clause.release_clause = Some(80_000_000);
+        assert!(evaluate_talk(&clause, "clause_discuss", 0, 1).reply.contains("80000000"));
+        for topic in ["contract_future", "request_exit", "clause_discuss", "loan_discuss"] {
+            let st = new_conversation(topic, bench.clone(), 0, 5, None, None, 0, 0);
+            assert_eq!(conversation_options(&st).len(), 3, "{topic}");
+        }
     }
 
 }

@@ -8,6 +8,10 @@ export const CONVERSATION_TOPIC_LABELS: Record<string, string> = {
   warn: "Advertir / toque de atención",
   promise_minutes: "Prometer minutos",
   discuss_exit: "Hablar de su salida",
+  contract_future: "Acordar su contrato",
+  request_exit: "El jugador pide salir",
+  clause_discuss: "Hablar de su cláusula",
+  loan_discuss: "Hablar de una cesión",
   clause_stay: "Cláusula pagada: convencerle de quedarse",
 };
 

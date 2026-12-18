@@ -94,3 +94,47 @@ test("construye objetivos de club con estados", () => {
   assert.equal(objectives[0].status, "cumplido");
   assert.equal(objectives[3].status, "en riesgo");
 });
+
+test("avisos hablados o con acuerdo se quitan y reaparecen al tocar revisar", () => {
+  const base = {
+    squad: [player({ contract_until: 2027, morale: { morale: 1 } })],
+    injuries: [],
+    currentDate: { day: 5, month: 8, year: 2026 },
+    referenceYear: 2026,
+  };
+  // Sin hablar: contrato + moral.
+  assert.equal(buildSquadAlerts({ ...base, promises: [] }).length, 2);
+  // Hablado hace 3 días: se quitan de momento.
+  assert.equal(
+    buildSquadAlerts({
+      ...base,
+      promises: [],
+      recentTalks: [{ ea_player_id: 10, days_ago: 3, talk_type: "contract_future" }],
+    }).length,
+    0
+  );
+  // Acuerdo de revisar a final de temporada lejos: contrato fuera, moral sigue.
+  const agreement = {
+    id: 2,
+    ea_player_id: 10,
+    player_name: "Jugador",
+    promise_type: "contract_review",
+    baseline_minutes: 0,
+    baseline_matches: 0,
+    target_delta_minutes: 0,
+    created_date: "5/8/2026",
+    deadline_date: "30/6/2027",
+    status: "active",
+    resolved_date: "",
+  };
+  const withAgreement = buildSquadAlerts({ ...base, promises: [agreement] });
+  assert.equal(withAgreement.some((a) => a.id.startsWith("contract-")), false);
+  // Cuando se acerca la fecha del acuerdo, el aviso reaparece.
+  const dueSoon = buildSquadAlerts({
+    ...base,
+    promises: [agreement],
+    currentDate: { day: 10, month: 6, year: 2027 },
+    referenceYear: 2027,
+  });
+  assert.equal(dueSoon.some((a) => a.title.includes("toca revisar")), true);
+});
