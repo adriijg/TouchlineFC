@@ -111,6 +111,8 @@ pub struct LiveLeagueStanding {
     pub league_name: String,
     #[serde(default)]
     pub is_women: bool,
+    #[serde(default)]
+    pub is_simulated: bool,
     pub teams: Vec<LiveStandingTeam>,
     #[serde(default)]
     pub leaders: LiveLeagueLeaders,
@@ -373,6 +375,14 @@ pub struct LivePlayerAward {
     pub count: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveTeamSheet {
+    #[serde(default)]
+    pub formation_id: Option<i64>,
+    #[serde(default)]
+    pub starters: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerStatePayload {
     pub schema_version: Option<i64>,
@@ -413,6 +423,8 @@ pub struct CareerStatePayload {
     pub youth_missions: Vec<LiveYouthMission>,
     #[serde(default)]
     pub player_awards: Vec<LivePlayerAward>,
+    #[serde(default)]
+    pub team_sheets: std::collections::HashMap<String, LiveTeamSheet>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

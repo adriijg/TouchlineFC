@@ -76,6 +76,50 @@ fn money_short(val: i64) -> String {
     }
 }
 
+fn rivalry_label(home_name: &str, away_name: &str, comp_name: &str) -> Option<&'static str> {
+    let h = home_name.to_lowercase();
+    let a = away_name.to_lowercase();
+    let has_pair = |x: &str, y: &str| (h.contains(x) && a.contains(y)) || (h.contains(y) && a.contains(x));
+
+    if has_pair("real madrid", "barcelona") {
+        Some("El Clásico")
+    } else if has_pair("atlético", "real madrid") || has_pair("atletico", "real madrid") {
+        Some("El Derbi Madrileño")
+    } else if has_pair("atlético", "barcelona") || has_pair("atletico", "barcelona") {
+        Some("Duelo de titanes")
+    } else if has_pair("sevilla", "betis") {
+        Some("El Gran Derbi")
+    } else if has_pair("athletic", "real sociedad") {
+        Some("El Derbi Vasco")
+    } else if has_pair("barcelona", "espanyol") {
+        Some("Derbi Catalán")
+    } else if has_pair("valencia", "villarreal") || has_pair("valencia", "levante") {
+        Some("Derbi Valenciano")
+    } else if has_pair("manchester city", "manchester united") {
+        Some("Derbi de Mánchester")
+    } else if has_pair("arsenal", "tottenham") {
+        Some("Derbi del Norte de Londres")
+    } else if has_pair("liverpool", "manchester united") {
+        Some("Clásico inglés")
+    } else if has_pair("bayern", "dortmund") {
+        Some("Der Klassiker")
+    } else if has_pair("milano", "milan") || has_pair("inter", "milan") {
+        Some("Derby della Madonnina")
+    } else if has_pair("juventus", "inter") || has_pair("juventus", "milano") {
+        Some("Derby d'Italia")
+    } else if has_pair("paris saint-germain", "marseille") {
+        Some("Le Classique")
+    } else if comp_name.to_lowercase().contains("champions") {
+        Some("Noche de Champions")
+    } else if comp_name.to_lowercase().contains("europa league") {
+        Some("Noche de Europa League")
+    } else if comp_name.to_lowercase().contains("final") {
+        Some("Gran Final")
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn match_news(
     season_label: &str,
@@ -93,34 +137,142 @@ pub fn match_news(
 ) -> NewsDraft {
     let dedupe_key = format!("match:{season_label}:{match_date_int}:{home_name}:{away_name}");
     let margin = (home_goals - away_goals).abs();
+    let total_goals = home_goals + away_goals;
     let user_won = (home_name == user_team_name && home_goals > away_goals)
         || (away_name == user_team_name && away_goals > home_goals);
     let user_lost = (home_name == user_team_name && home_goals < away_goals)
         || (away_name == user_team_name && away_goals < home_goals);
-    let importance = if margin >= 4 || (user_won && margin >= 3) {
+    let rivalry = rivalry_label(home_name, away_name, comp_name);
+    let hat_trick_scorer = scorers.iter().find(|s| s.contains(" x3") || s.contains(" x4") || s.contains(" x5"));
+    let brace_scorer = scorers.iter().find(|s| s.contains(" x2"));
+
+    let importance = if margin >= 4
+        || (user_won && margin >= 3)
+        || hat_trick_scorer.is_some()
+        || (rivalry.is_some() && (user_won || user_lost || total_goals >= 3))
+    {
         3
-    } else if margin >= 2 || user_won || user_lost {
+    } else if margin >= 2 || user_won || user_lost || rivalry.is_some() {
         2
     } else {
         1
     };
+
     let score = format!("{home_name} {home_goals}-{away_goals} {away_name}");
-    let headline = match variant(&dedupe_key, 3) {
-        0 if margin >= 4 => format!("Goleada: {score}"),
-        0 if user_won => format!("Victoria del {user_team_name}: {score}"),
-        0 if user_lost => format!("Derrota del {user_team_name}: {score}"),
-        0 => format!("{score} en {comp_name}"),
-        1 => format!("{comp_name}: {score}"),
-        _ if home_goals == away_goals => format!("Reparto de puntos: {score}"),
-        _ => format!("Final en {comp_name}: {score}"),
+    let opp_name = if home_name == user_team_name { away_name } else { home_name };
+    let v = variant(&dedupe_key, 5);
+    let headline = if let Some(star) = hat_trick_scorer {
+        let player_only = star.split(" x").next().unwrap_or(star);
+        match v % 3 {
+            0 => format!("Exhibición de {player_only}: {score} en {comp_name}"),
+            1 => format!("Noche inolvidable de {player_only} (hat-trick) en el {score}"),
+            _ => format!("{player_only} firma un triplete en {comp_name}: {score}"),
+        }
+    } else if let Some(riv) = rivalry {
+        if user_won {
+            match v % 3 {
+                0 => format!("{riv} para el {user_team_name}: {score}"),
+                1 => format!("El {user_team_name} se impone en {riv}: {score}"),
+                _ => format!("Golpe de autoridad en {riv}: {score}"),
+            }
+        } else if user_lost {
+            match v % 3 {
+                0 => format!("Golpe en {riv}: {score}"),
+                1 => format!("El {user_team_name} cae en {riv} ({home_goals}-{away_goals})"),
+                _ => format!("{riv} se escapa tras el {score}"),
+            }
+        } else {
+            match v % 2 {
+                0 => format!("Tablas en {riv}: {score}"),
+                _ => format!("Máxima igualdad en {riv}: {score}"),
+            }
+        }
+    } else if margin >= 4 {
+        match v % 3 {
+            0 => format!("Goleada sin paliativos: {score}"),
+            1 => format!("Vendaval ofensivo en {comp_name}: {score}"),
+            _ => format!("Paliza en {comp_name}: {score}"),
+        }
+    } else if total_goals >= 5 && margin <= 1 {
+        match v % 2 {
+            0 => format!("Festival de goles y emoción hasta el final: {score}"),
+            _ => format!("Locura de partido en {comp_name}: {score}"),
+        }
+    } else if home_goals == away_goals {
+        if total_goals == 0 {
+            match v % 3 {
+                0 => format!("Cerrojo en {comp_name}: empate sin goles ({home_name}-{away_name})"),
+                1 => format!("Se imponen las defensas: 0-0 entre {home_name} y {away_name}"),
+                _ => format!("Pólvora mojada en {comp_name}: {score}"),
+            }
+        } else {
+            match v % 4 {
+                0 => format!("Reparto de puntos en {comp_name}: {score}"),
+                1 => format!("Empate en {comp_name} entre {home_name} y {away_name} ({home_goals}-{away_goals})"),
+                2 => format!("Ninguno cede en {comp_name}: {score}"),
+                _ => format!("Un punto para cada lado en {comp_name}: {score}"),
+            }
+        }
+    } else if user_won && margin == 1 && (home_goals == 0 || away_goals == 0) {
+        match v % 3 {
+            0 => format!("Triunfo trabajado con portería a cero: {score}"),
+            1 => format!("Solidez defensiva y tres puntos ante el {opp_name}: {score}"),
+            _ => format!("Victoria por la mínima del {user_team_name} ({home_goals}-{away_goals})"),
+        }
+    } else if let (true, Some(brace)) = (user_won, brace_scorer) {
+        let player_only = brace.split(" x").next().unwrap_or(brace);
+        match v % 2 {
+            0 => format!("Doblete de {player_only} para guiar al {user_team_name}: {score}"),
+            _ => format!("{player_only} lidera al {user_team_name} con dos tantos ({score})"),
+        }
+    } else if user_won {
+        match v {
+            0 => format!("Victoria del {user_team_name}: {score}"),
+            1 => format!("El {user_team_name} suma de tres ante el {opp_name}: {score}"),
+            2 => format!("Paso firme del {user_team_name} en {comp_name}: {score}"),
+            3 => format!("El {user_team_name} supera al {opp_name} ({home_goals}-{away_goals})"),
+            _ => format!("Sonríe el {user_team_name} en {comp_name}: {score}"),
+        }
+    } else if user_lost {
+        match v {
+            0 => format!("Tropiezo del {user_team_name}: {score}"),
+            1 => format!("El {opp_name} frena al {user_team_name} ({score})"),
+            2 => format!("Derrota del {user_team_name} en {comp_name}: {score}"),
+            3 => format!("Día gris del {user_team_name} ante el {opp_name}: {score}"),
+            _ => format!("Se escapan los puntos frente al {opp_name}: {score}"),
+        }
+    } else {
+        match v % 3 {
+            0 => format!("{comp_name}: {score}"),
+            1 => format!("Final en {comp_name}: {score}"),
+            _ => format!("Marcador en {comp_name}: {score}"),
+        }
     };
-    let mut body = format!("Resultado registrado en {comp_name} el {match_date}: {score}.");
+
+    let mut body = if let Some(riv) = rivalry {
+        match v % 3 {
+            0 => format!("{riv} en {comp_name} ({match_date}): {score}."),
+            1 => format!("Intenso duelo de {riv} disputado el {match_date} en {comp_name} con marcador final {score}."),
+            _ => format!("Cita señalada de {comp_name} ({match_date}): {score} en {riv}."),
+        }
+    } else {
+        match v % 4 {
+            0 => format!("Crónica de {comp_name} ({match_date}): {score}."),
+            1 => format!("Partido disputado el {match_date} en {comp_name} que terminó {score}."),
+            2 => format!("Balance de la jornada en {comp_name} ({match_date}): {score}."),
+            _ => format!("Compromiso de {comp_name} jugado el {match_date} con resultado final {score}."),
+        }
+    };
     if !scorers.is_empty() {
         body.push_str(&format!(" Goleadores: {}.", scorers.join(", ")));
     }
     if unbeaten_streak >= 5 && !user_lost {
         body.push_str(&format!(
-            " El {user_team_name} encadena {unbeaten_streak} partidos sin perder."
+            " El {user_team_name} encadena ya {unbeaten_streak} partidos sin perder."
+        ));
+    } else if user_lost && margin >= 2 {
+        body.push_str(&format!(
+            " El {user_team_name} deberá reaccionar tras una derrota exigente."
         ));
     }
     NewsDraft {
@@ -415,21 +567,25 @@ pub fn leader_change_news(
     leader_name: &str,
     pts: i64,
 ) -> NewsDraft {
-    let dedupe_key = format!(
-        "leader:{season_label}:{league_name}:{leader_name}:{}",
-        date_int_from_es(in_game_date)
-    );
+    let dedupe_key = format!("leader:{season_label}:{league_name}:{leader_name}");
     NewsDraft {
-        headline: format!("El {leader_name} lidera {league_name} con {pts} puntos"),
-        body: format!(
-            "Tras la última sincronización de clasificaciones, el {leader_name} encabeza {league_name} con {pts} puntos."
-        ),
+        headline: match variant(&dedupe_key, 4) {
+            0 => format!("El {leader_name} manda en {league_name} ({pts} pts)"),
+            1 => format!("Pulso por el título: el {leader_name} lidera {league_name}"),
+            2 => format!("Liderato para el {leader_name} en {league_name} con {pts} puntos"),
+            _ => format!("El {leader_name} marca el ritmo en {league_name}"),
+        },
+        body: match variant(&dedupe_key, 3) {
+            0 => format!("El {leader_name} se sitúa en lo más alto de {league_name} con {pts} puntos en la temporada {season_label}."),
+            1 => format!("Con {pts} puntos en su casillero, el {leader_name} encabeza la clasificación de {league_name} ({season_label})."),
+            _ => format!("Cambio de referencia en la zona alta de {league_name}: el {leader_name} suma {pts} puntos."),
+        },
         dedupe_key,
         season_label: season_label.to_string(),
         in_game_date: in_game_date.to_string(),
         date_int: date_int_from_es(in_game_date),
         category: "competicion".to_string(),
-        importance: 1,
+        importance: 2,
         source_type: "standings".to_string(),
         source_id: None,
         payload_json: serde_json::json!({ "nav": "leagues" }).to_string(),
@@ -621,5 +777,24 @@ mod tests {
         assert!(n.headline.contains("Valentino Fuchs"));
         assert!(n.headline.contains("Balón de Oro"));
         assert_eq!(n.importance, 3);
+    }
+
+    #[test]
+    fn derby_and_hat_trick_news_formats() {
+        let derby = match_news(
+            "2041/42", "20/11/2041", 20411120, "LALIGA EA SPORTS",
+            "Atlético de Madrid", "Real Madrid", 2, 1,
+            &["Julián Álvarez".to_string()], "Atlético de Madrid", 4, Some(10),
+        );
+        assert!(derby.headline.contains("Derbi Madrileño"));
+        assert_eq!(derby.importance, 3);
+
+        let hat = match_news(
+            "2041/42", "25/11/2041", 20411125, "LALIGA EA SPORTS",
+            "Atlético de Madrid", "Getafe CF", 4, 0,
+            &["Valentino Fuchs x3".to_string()], "Atlético de Madrid", 5, Some(11),
+        );
+        assert!(hat.headline.contains("Valentino Fuchs"));
+        assert_eq!(hat.importance, 3);
     }
 }

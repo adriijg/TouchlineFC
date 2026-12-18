@@ -274,6 +274,30 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
 
         CREATE INDEX IF NOT EXISTS idx_psh_player ON player_season_history(ea_player_id, season_label DESC);
 
+        CREATE TABLE IF NOT EXISTS player_competition_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            ea_team_id INTEGER NOT NULL DEFAULT 0,
+            team_name TEXT NOT NULL DEFAULT '',
+            ea_league_id INTEGER NOT NULL,
+            league_name TEXT NOT NULL DEFAULT '',
+            apps INTEGER NOT NULL DEFAULT 0,
+            minutes_played INTEGER NOT NULL DEFAULT 0,
+            goals INTEGER NOT NULL DEFAULT 0,
+            assists INTEGER NOT NULL DEFAULT 0,
+            xg REAL NOT NULL DEFAULT 0.0,
+            avg_rating REAL NOT NULL DEFAULT 0.0,
+            yellow_cards INTEGER NOT NULL DEFAULT 0,
+            red_cards INTEGER NOT NULL DEFAULT 0,
+            clean_sheets INTEGER NOT NULL DEFAULT 0,
+            saved_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(season_label, ea_player_id, ea_team_id, ea_league_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pcs_player ON player_competition_stats(ea_player_id, season_label DESC);
+
         CREATE TABLE IF NOT EXISTS club_transfer_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             season_label TEXT NOT NULL,
@@ -677,6 +701,12 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             award_count INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (season_label, ea_player_id, award_type_id)
         );
+        CREATE TABLE IF NOT EXISTS team_sheets_cache (
+            ea_team_id INTEGER PRIMARY KEY,
+            formation_id INTEGER,
+            starters_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
         ",
     )?;
 
@@ -917,6 +947,36 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         let _ = conn.execute("PRAGMA user_version = 2", []);
     }
 
+    if user_version < 3 {
+        // Dedupe exacto previo a los índices únicos de historial/movimientos
+        // y stats por partido. La fecha forma parte de la clave: un mismo
+        // traspaso repetido en otra fecha (ida y vuelta) sigue siendo legal.
+        let _ = conn.execute(
+            "DELETE FROM club_transfer_history WHERE id NOT IN (
+                SELECT MIN(id) FROM club_transfer_history
+                GROUP BY season_label, in_game_date, ea_player_id,
+                         COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, transfer_type
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM player_movements WHERE id NOT IN (
+                SELECT MIN(id) FROM player_movements
+                GROUP BY season_label, in_game_date, ea_player_id,
+                         COALESCE(from_team_id, -1), COALESCE(to_team_id, -1),
+                         fee, movement_type
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "DELETE FROM player_match_stats WHERE id NOT IN (
+                SELECT MIN(id) FROM player_match_stats GROUP BY match_id, player_id
+            )",
+            [],
+        );
+        let _ = conn.execute("PRAGMA user_version = 3", []);
+    }
+
     // Índices (idempotentes) tras la limpieza de duplicados.
     let _ = conn.execute_batch(
         "
@@ -937,6 +997,14 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             ON player_promises(status, ea_player_id);
         CREATE INDEX IF NOT EXISTS idx_fixtures_season_date
             ON career_fixtures_cache(season_label, date_int);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_cth_exact_dedupe
+            ON club_transfer_history(season_label, in_game_date, ea_player_id,
+                COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, transfer_type);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pm_exact_dedupe
+            ON player_movements(season_label, in_game_date, ea_player_id,
+                COALESCE(from_team_id, -1), COALESCE(to_team_id, -1), fee, movement_type);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pms_match_player
+            ON player_match_stats(match_id, player_id);
         ",
     );
 

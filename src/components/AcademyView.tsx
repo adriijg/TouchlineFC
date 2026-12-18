@@ -225,15 +225,7 @@ export function AcademyView({
             ))}
           </div>
         )}
-        <div
-          style={{
-            display: "flex",
-            gap: 10,
-            flexWrap: "wrap",
-            alignItems: "flex-end",
-            marginTop: 12,
-          }}
-        >
+        <div className="form-grid" style={{ marginTop: 12 }}>
           <label className="form-stack" style={{ gap: 4 }}>
             <small className="muted">Ojeador</small>
             <select

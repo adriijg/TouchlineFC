@@ -125,8 +125,8 @@ await page.addInitScript((m)=>{
         evaluate_or_simulate_injuries:{injuries:m.injuries,newly_injured_ids:[],newly_recovered_ids:[]},
         is_team_national:false,get_squad_medical_profiles:[],
         list_standings_seasons:["2025/26"],get_standings_history:m.standings,list_league_champions:[],
-        get_player_by_ea_id:null,
-        list_news:m.news,generate_news_backfill:m.news,mark_news_read:null,
+        get_player_by_ea_id:{ea_player_id:1009,full_name:"Delantero",first_name:"Delantero",last_name:"Ejemplo",common_name:"",jersey_name:"DELANTERO",birth_date:"2000-05-10",age:25,ovr:79,pot:85,position:"DC",height:185,weight:80,preferred_foot:1,skill_moves:4,weak_foot:3,jersey_number:10,wage_est:42000,contract_until:2028,ea_team_id:240,team_name:"Real Ejemplo",nationality:"España",attributes_json:JSON.stringify({crossing:55,finishing:62,headingaccuracy:58,shortpassing:66,volleys:52,defensiveawareness:48,standingtackle:45,slidingtackle:42,dribbling:70,curve:60,freekickaccuracy:55,longpassing:63,ballcontrol:71,shotpower:64,jumping:60,stamina:68,strength:57,longshots:58,acceleration:82,sprintspeed:84,agility:80,reactions:66,balance:76,aggression:52,composure:62,interceptions:44,positioning:65,vision:68,penalties:55,gkdiving:10,gkhandling:10,gkkicking:12,gkpositioning:10,gkreflexes:11})},
+        get_career_pref:null,set_career_pref:null,list_news:m.news,generate_news_backfill:m.news,mark_news_read:null,
         list_talk_deltas:m.talkDeltas,
         list_press_deltas:m.pressDeltas,
         list_scouts:m.scouts,list_scout_reports:m.scoutReports,
@@ -237,4 +237,27 @@ const academyBtn=page.locator('button[title="Cantera y promoción al primer equi
 if(await academyBtn.count()){await academyBtn.click();await page.waitForTimeout(900);}
 await page.screenshot({path:`${outDir}14-academia.png`});
 console.log("14-academia");
+// Pasada grids: editor de stats en rejilla, Ajustes en cards-grid y HUB
+const squadBtn2=page.locator('button[title="Plantilla y Enfermería"]').first();
+if(await squadBtn2.count()){await squadBtn2.click();await page.waitForTimeout(700);}
+const pitchPlayer2=page.locator(".fm-pitch-player",{hasText:"Delantero"}).first();
+if(await pitchPlayer2.count()){await pitchPlayer2.click();await page.waitForTimeout(700);}
+const editBtn=page.getByRole("button",{name:"Editar jugador",exact:true}).first();
+if(await editBtn.count()){await editBtn.click();await page.waitForTimeout(900);}
+const statsTab=page.getByRole("button",{name:/Estadísticas/}).first();
+if(await statsTab.count()){await statsTab.click();await page.waitForTimeout(600);}
+await page.waitForTimeout(400);
+await page.screenshot({path:`${outDir}15-editor-stats-grid.png`});
+console.log("15-editor-stats-grid");
+await page.keyboard.press("Escape");await page.mouse.click(20,20);await page.waitForTimeout(500);
+const rulesBtn=page.getByRole("button",{name:/Ajustes/}).first();
+if(await rulesBtn.count()){await rulesBtn.click();await page.waitForTimeout(800);}
+await page.screenshot({path:`${outDir}16-ajustes-grid.png`});
+console.log("16-ajustes-grid");
+const hubBtn2=page.locator('button[title="Inicio · HUB del Mánager"]').first();
+if(await hubBtn2.count()){await hubBtn2.click();await page.waitForTimeout(800);}
+await page.evaluate(()=>{const el=document.querySelector(".hub-news-card");if(el)el.scrollIntoView();});
+await page.waitForTimeout(400);
+await page.screenshot({path:`${outDir}17-hub-noticias-grid.png`});
+console.log("17-hub-noticias-grid");
 await browser.close();

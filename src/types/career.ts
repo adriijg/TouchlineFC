@@ -192,6 +192,7 @@ export interface LiveLeagueStanding {
   league_id: number;
   league_name: string;
   is_women: boolean;
+  is_simulated?: boolean;
   teams: LiveStandingTeam[];
   leaders?: LiveLeagueLeaders;
   fixtures?: LiveLeagueFixture[];
@@ -308,6 +309,26 @@ export interface PlayerSeasonHistoryRow {
   ea_team_id: number;
   team_name: string;
   ovr: number;
+  apps: number;
+  minutes_played: number;
+  goals: number;
+  assists: number;
+  xg: number;
+  avg_rating: number;
+  yellow_cards: number;
+  red_cards: number;
+  clean_sheets: number;
+}
+
+export interface PlayerCompetitionStatRow {
+  id: number;
+  season_label: string;
+  ea_player_id: number;
+  player_name: string;
+  ea_team_id: number;
+  team_name: string;
+  ea_league_id: number;
+  league_name: string;
   apps: number;
   minutes_played: number;
   goals: number;
@@ -554,6 +575,7 @@ export interface CareerStatePayload {
   youth_scouts?: LiveYouthScout[];
   youth_missions?: LiveYouthMission[];
   player_awards?: LivePlayerAward[];
+  team_sheets?: Record<string, { formation_id?: number | null; starters: number[] }>;
 }
 
 export interface LivePlayerLink {

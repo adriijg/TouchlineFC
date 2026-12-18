@@ -714,7 +714,7 @@ export function ScoutingView({
       ) : visibleReports.length === 0 ? (
         <div className="news-empty">Ningún informe en este filtro todavía.</div>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="cards-grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(430px, 1fr))" }}>
           {visibleReports.map((report) => (
             <ReportCard
               key={report.id}
