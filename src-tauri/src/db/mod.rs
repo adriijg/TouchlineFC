@@ -274,6 +274,30 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
 
         CREATE INDEX IF NOT EXISTS idx_psh_player ON player_season_history(ea_player_id, season_label DESC);
 
+        CREATE TABLE IF NOT EXISTS player_competition_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            season_label TEXT NOT NULL,
+            ea_player_id INTEGER NOT NULL,
+            player_name TEXT NOT NULL,
+            ea_team_id INTEGER NOT NULL DEFAULT 0,
+            team_name TEXT NOT NULL DEFAULT '',
+            ea_league_id INTEGER NOT NULL,
+            league_name TEXT NOT NULL DEFAULT '',
+            apps INTEGER NOT NULL DEFAULT 0,
+            minutes_played INTEGER NOT NULL DEFAULT 0,
+            goals INTEGER NOT NULL DEFAULT 0,
+            assists INTEGER NOT NULL DEFAULT 0,
+            xg REAL NOT NULL DEFAULT 0.0,
+            avg_rating REAL NOT NULL DEFAULT 0.0,
+            yellow_cards INTEGER NOT NULL DEFAULT 0,
+            red_cards INTEGER NOT NULL DEFAULT 0,
+            clean_sheets INTEGER NOT NULL DEFAULT 0,
+            saved_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(season_label, ea_player_id, ea_team_id, ea_league_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pcs_player ON player_competition_stats(ea_player_id, season_label DESC);
+
         CREATE TABLE IF NOT EXISTS club_transfer_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             season_label TEXT NOT NULL,
@@ -676,6 +700,12 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             award_type_id INTEGER NOT NULL DEFAULT 0,
             award_count INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (season_label, ea_player_id, award_type_id)
+        );
+        CREATE TABLE IF NOT EXISTS team_sheets_cache (
+            ea_team_id INTEGER PRIMARY KEY,
+            formation_id INTEGER,
+            starters_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         ",
     )?;

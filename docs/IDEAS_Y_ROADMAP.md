@@ -63,7 +63,7 @@ Apartado propio para consultar la realidad institucional del club que diriges:
 
 ### 🧑‍💼 Módulo D — Ficha Detallada del Jugador *(P1 · Ampliación de la ficha actual)*
 Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil completo:
-- [x] **Datos, atributos y rendimiento actual:** estadísticas de la temporada actual desglosadas por club.
+- [x] **Datos, atributos y rendimiento actual:** estadísticas de la temporada actual desglosadas por club y por competición (`player_competition_stats`: Liga, **UEFA Champions League**, **UEFA Europa League**, **UEFA Conference League**, etc.).
 - [x] **Histórico por Temporada e Histórico de Clubes:** temporadas anteriores (`player_season_history`) e historial completo de movimientos con clubes de origen/destino, tipo de operación y precio (`player_movements`).
 - [x] **Estado físico y anímico visible:** indicador claro de **estado de forma** y **ánimo/motivación**, y si está lesionado mostrar **tipo de lesión y fecha exacta hasta cuándo estará de baja**.
 - [x] **Acciones rápidas existentes:** declarar transferible, declarar cedible, renovar contrato, cambiar dorsal, fichar o pedir cesión.
@@ -94,10 +94,10 @@ Al hacer clic en cualquier futbolista (propio o de otro club) se abre su perfil 
 ---
 
 ### 🏆 Módulo G — Competiciones (Clasificación y Partidos) *(P2 · Ampliación de `Ligas y Equipos`)*
-- [x] **Clasificaciones de ligas en vivo**, jornadas (`‹ Jornada N ›`) y líderes estadísticos (`Goleadores`, `Asistentes`, `P. a Cero`, `Amarillas`, `Rojas`, `Mejor Nota`) con caché persistente en SQLite (`live_standings_cache`).
-- [x] **Filtro "Mis competiciones" vs "Otras competiciones" y botones clicables:** separación por defecto de las competiciones que disputa tu club (**LaLiga**, **UEFA Champions League**, etc.) frente a **Otras competiciones**, con selector horizontal por botones.
-- [~] **Visor completo de Copas y Competiciones Europeas:** eliminatorias desde fixtures sincronizados sin inventar cruces. Pendiente de probar en el juego. cuadros de eliminatorias, fase liga/grupos de **UEFA Champions League** / Europa League, Copa del Rey y Supercopas.
-- [~] **Archivado automático al cierre de temporada:** backend `season_archive` + botón/tabla en Carrera; autodetección de cambio de temporada pendiente de probar en el juego. (sin depender solo del botón manual actual).
+- [x] **Clasificaciones de ligas en vivo**, jornadas (`‹ Jornada N ›`), selector de temporada `◀ Temporada ▶` en cabecera con campeón y líderes estadísticos (`Goleadores`, `Asistentes`, `P. a Cero`, `Amarillas`, `Rojas`, `Mejor Nota`) con caché persistente en SQLite (`live_standings_cache` y `league_standings_history` incremental).
+- [x] **Filtro "Mis competiciones" vs "Otras competiciones" y botones clicables:** separación por defecto de las competiciones que disputa tu club (**LaLiga**, **UEFA Champions League**, **Copa del Rey**, **Supercopa**, **UEFA Super Cup**) frente a **Otras competiciones** organizadas en 5 categorías (`Ligas`, `Copas`, `Supercopas País`, `Competiciones Intercontinentales`, `UEFA SuperCup`) con banderas reales.
+- [~] **Visor de Copas y Competiciones Europeas:** tarjetas de **Torneo del KO** agrupadas por ronda con escudos grandes y auto-registro de campeones al finalizar (`UEFA Super Cup`, `Copa del Rey`, `Supercopa de España` y ligas). Pendiente: cuadros eliminatorios a partir de febrero en UCL / UEL / UECL.
+- [x] **Archivado automático en histórico y campeones:** persistencia incremental en `league_standings_history` y auto-registro de campeones en `league_champions` al completarse la competición.
 
 ---
 
@@ -111,7 +111,7 @@ Sección dedicada al legado completo de tu partida:
 ## 3. Motor de Simulación Realista y Bugs Conocidos
 
 ### ⚙️ Motores de Simulación Pendientes *(P2)*
-- [~] **Simulación de estadísticas de otras ligas:** lógica pura Rust testeable + UI experimental apagable (sin rayon ni aplicación automática). Pendiente de probar en el juego. generar `PJ`, `MIN`, `G`, `A`, `xG` y `Nota` coherentes para jugadores de ligas que EA FC 25 no detalla en vivo, archivándolas también por temporada.
+- [x] **Simulación de estadísticas de otras ligas y competiciones europeas:** motor realista en Rust (`engine/league_sim.rs`) para todas las ligas extranjeras, **UEFA Europa League** (`224`) y **UEFA Conference League** (`225`), generando `PJ`, `MIN`, `G`, `A`, `xG`, `Nota`, `TA/TR` y `P.0` persistidos en `player_competition_stats` y `player_season_history`.
 - [~] **Sistema realista de Overall (OVR) basado en rendimiento:** vista previa experimental apagable, no se aplica al juego/BD. Pendiente de probar en el juego. reducir el peso del **POT estático** para que los jóvenes no alcancen medias 88–94 automáticamente; hacer que el crecimiento y el declive dependan de minutos jugados, titularidad, nota media, goles/asistencias/porterías a cero y edad.
 
 ### 🐛 Bugs y Ajustes de Jugabilidad Pendientes *(P1)*
@@ -156,3 +156,4 @@ Sección dedicada al legado completo de tu partida:
 - [x] **Ojeo con informes:** ojeadores asignables por liga/posición/agentes libres/promesas/contratos por expirar; informes sobre jugadores reales sincronizados con OVR/POT estimados según capacidad del ojeador, nota A–E, recomendación y lista de objetivos enlazada al mercado.
 - [x] **Academia/canteranos:** hornada por temporada en BD propia con progresión e informes del entrenador. Límite honesto: EA no permite crear futbolistas desde el bridge; la promoción reutiliza un agente libre/regen existente editando su identidad vía `transfer_player` + `edit_player` (a probar en casa).
 - [~] **Pendientes honestos:** probar en EA FC 25 la promoción de canteranos (transfer+edit sobre agente libre), calibrar deltas de prensa y error de ojeo en partida real, y enlace completo `cargo test` en máquina con librerías GTK/WebKit.
+- [ ] **Eliminatorias europeas simuladas (UCL / UEL / UECL):** generar cuadros de Play-offs (9.º–24.º), Octavos, Cuartos, Semifinales y Final a partir de febrero cuando avance la fecha de la partida, más registro automático del campeón en `league_champions`.

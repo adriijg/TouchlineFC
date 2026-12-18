@@ -535,6 +535,53 @@ local function collect_user_squad(user_team_id, cdate)
         end
     end
 
+    -- Lesiones reales en Modo Carrera: teamplayerlinks.injury + career_playerlastgrowth (injurydate/injuryduration)
+    local tpl_injury_by_pid = {}
+    local lg_inj_by_pid = {}
+    if LE and LE.db then
+        local tpl_inj_tbl = LE.db:GetTable("teamplayerlinks")
+        if tpl_inj_tbl and tpl_inj_tbl.fields and tpl_inj_tbl.fields.playerid and tpl_inj_tbl.fields.injury then
+            local get_t = tpl_inj_tbl.GetRecordFieldValue
+            local r = safe_first_record(tpl_inj_tbl)
+            while r > 0 do
+                local ok_p, pid_raw = pcall(get_t, tpl_inj_tbl, r, "playerid")
+                local pid = ok_p and tonumber(pid_raw) or nil
+                if pid and team_pids[pid] then
+                    local ok_iv, iv_raw = pcall(get_t, tpl_inj_tbl, r, "injury")
+                    local iv = ok_iv and tonumber(iv_raw) or 0
+                    if iv and iv > 0 then
+                        tpl_injury_by_pid[pid] = iv
+                    end
+                end
+                r = tpl_inj_tbl:GetNextValidRecord()
+            end
+        end
+
+        local cplg_tbl = LE.db:GetTable("career_playerlastgrowth")
+        if cplg_tbl and cplg_tbl.fields and cplg_tbl.fields.playerid and cplg_tbl.fields.injuryduration then
+            local get_g = cplg_tbl.GetRecordFieldValue
+            local has_idate = cplg_tbl.fields.injurydate ~= nil
+            local r = safe_first_record(cplg_tbl)
+            while r > 0 do
+                local ok_p, pid_raw = pcall(get_g, cplg_tbl, r, "playerid")
+                local pid = ok_p and tonumber(pid_raw) or nil
+                if pid and team_pids[pid] then
+                    local ok_dur, dur_raw = pcall(get_g, cplg_tbl, r, "injuryduration")
+                    local dur = ok_dur and tonumber(dur_raw) or 0
+                    local idate = 0
+                    if has_idate then
+                        local ok_d, d_raw = pcall(get_g, cplg_tbl, r, "injurydate")
+                        idate = (ok_d and tonumber(d_raw)) or 0
+                    end
+                    if dur and dur > 0 then
+                        lg_inj_by_pid[pid] = { date = idate, dur = dur }
+                    end
+                end
+                r = cplg_tbl:GetNextValidRecord()
+            end
+        end
+    end
+
     local players_tbl = LE and LE.db and LE.db:GetTable("players")
     if players_tbl then
         local r = safe_first_record(players_tbl)
@@ -580,6 +627,32 @@ local function collect_user_squad(user_team_id, cdate)
                         elseif rtv <= 400 then
                             game_rec_days = rtv
                         end
+                    end
+                end
+                local tpl_inj = tpl_injury_by_pid[pid]
+                if tpl_inj and tpl_inj > 0 then
+                    game_inj = true
+                    game_inj_type = game_inj_type or tpl_inj
+                end
+                local lg_inj = lg_inj_by_pid[pid]
+                if lg_inj and lg_inj.dur and lg_inj.dur > 0 then
+                    local rem = lg_inj.dur
+                    if lg_inj.date >= 20000101 and cdate and cdate.year and cdate.month and cdate.day then
+                        local iy = math.floor(lg_inj.date / 10000)
+                        local im = math.floor((lg_inj.date % 10000) / 100)
+                        local id = lg_inj.date % 100
+                        local t_inj = os.time({ year = iy, month = im, day = id, hour = 12 })
+                        local t_cur = os.time({ year = cdate.year, month = cdate.month, day = cdate.day, hour = 12 })
+                        if t_inj and t_cur then
+                            local elapsed = math.floor((t_cur - t_inj) / 86400 + 0.5)
+                            rem = lg_inj.dur - elapsed
+                        end
+                    end
+                    if rem > 0 and (game_inj or lg_inj.date >= 20000101) then
+                        game_inj = true
+                        game_rec_days = game_rec_days or rem
+                    elseif game_inj and not game_rec_days then
+                        game_rec_days = lg_inj.dur
                     end
                 end
                 local tl, ll = false, false
@@ -1394,7 +1467,9 @@ local function export_career_state(trigger_event, full_sync)
                         and string.format("%02d:%02d", math.floor(time_raw / 100), time_raw % 100)
                         or nil
 
-                    if lid > 0 and lid < 10000 then
+                    local is_euro_league_phase = not (lid == 223 or lid == 224 or lid == 225)
+                        or (fm >= 9 or fm == 1)
+                    if lid > 0 and lid < 10000 and is_euro_league_phase then
                         mem_league_fixtures[lid] = mem_league_fixtures[lid] or {}
                         seen_league_fx[lid] = seen_league_fx[lid] or {}
                         local lk = string.format("%d_%d_%d", date_int, hid, aid)
@@ -1415,10 +1490,7 @@ local function export_career_state(trigger_event, full_sync)
                                 away_goals = is_played and ag or nil,
                                 played = is_played,
                             })
-                            local is_euro_league_phase = not (lid == 223 or lid == 224 or lid == 225)
-                                or (fm >= 9 or fm == 1)
-                            if is_euro_league_phase then
-                                mem_league_table[lid] = mem_league_table[lid] or {}
+                            mem_league_table[lid] = mem_league_table[lid] or {}
                                 local tbl = mem_league_table[lid]
                                 if not tbl[hid] then tbl[hid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
                                 if not tbl[aid] then tbl[aid] = { played = 0, won = 0, drawn = 0, lost = 0, gf = 0, ga = 0, pts = 0 } end
@@ -1445,7 +1517,6 @@ local function export_career_state(trigger_event, full_sync)
                                         at.pts = at.pts + 1
                                     end
                                 end
-                            end
                         end
                     end
 
@@ -2238,6 +2309,61 @@ local function export_career_state(trigger_event, full_sync)
         end
     end
 
+    local function collect_team_sheets()
+        local sheets = {}
+        if not LE or not LE.db then return sheets end
+        local function read_sheet_table(tbl_name)
+            local tbl = LE.db:GetTable(tbl_name)
+            if not tbl or not tbl.fields or not tbl.fields.teamid then return end
+            local f = tbl.fields
+            local form_col = f.formationid and "formationid" or (f.formation and "formation" or nil)
+            local pid_cols = {}
+            if f.playerid0 then
+                for i = 0, 10 do
+                    local cname = "playerid" .. tostring(i)
+                    if f[cname] then table.insert(pid_cols, cname) end
+                end
+            elseif f.playerid1 then
+                for i = 1, 11 do
+                    local cname = "playerid" .. tostring(i)
+                    if f[cname] then table.insert(pid_cols, cname) end
+                end
+            end
+            if #pid_cols < 11 then return end
+            local get_v = tbl.GetRecordFieldValue
+            local r = safe_first_record(tbl)
+            while r > 0 do
+                local ok_t, tid_raw = pcall(get_v, tbl, r, "teamid")
+                local tid = ok_t and tonumber(tid_raw) or 0
+                if tid and tid > 0 and tid < 500000 then
+                    local fid = nil
+                    if form_col then
+                        local ok_f, f_raw = pcall(get_v, tbl, r, form_col)
+                        if ok_f then fid = tonumber(f_raw) end
+                    end
+                    local starters = {}
+                    for _, cname in ipairs(pid_cols) do
+                        local ok_p, p_raw = pcall(get_v, tbl, r, cname)
+                        local pid = ok_p and tonumber(p_raw) or 0
+                        if pid and pid > 0 then
+                            table.insert(starters, pid)
+                        end
+                    end
+                    if #starters >= 11 then
+                        sheets[tostring(tid)] = {
+                            formation_id = fid,
+                            starters = starters,
+                        }
+                    end
+                end
+                r = tbl:GetNextValidRecord()
+            end
+        end
+        pcall(read_sheet_table, "default_teamsheets")
+        pcall(read_sheet_table, "cm_teamsheets")
+        return sheets
+    end
+
     local payload = {
         schema_version = 2,
         in_cm = true,
@@ -2264,6 +2390,7 @@ local function export_career_state(trigger_event, full_sync)
         payload.youth_scouts = collect_youth_scouts()
         payload.youth_missions = collect_youth_missions()
         payload.player_awards = collect_player_awards()
+        payload.team_sheets = collect_team_sheets()
     end
     local ok_w, err_w = write_json_atomic(STATE_FILE, payload)
 

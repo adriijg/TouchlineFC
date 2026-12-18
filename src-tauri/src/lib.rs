@@ -5,6 +5,53 @@ mod engine;
 mod error;
 
 use commands::AppState;
+use tauri::Manager;
+
+#[cfg(target_os = "windows")]
+fn start_f7_hotkey_listener(handle: tauri::AppHandle) {
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterHotKey(hwnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn GetMessageW(lp_msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+    }
+
+    std::thread::spawn(move || {
+        const MOD_NOREPEAT: u32 = 0x4000;
+        const VK_F7: u32 = 0x76;
+        const WM_HOTKEY: u32 = 0x0312;
+        unsafe {
+            if RegisterHotKey(0, 1, MOD_NOREPEAT, VK_F7) == 0 {
+                return;
+            }
+            let mut msg = std::mem::zeroed::<Msg>();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                if msg.message == WM_HOTKEY && msg.wparam == 1 {
+                    if let Some(win) = handle.get_webview_window("main") {
+                        let is_min = win.is_minimized().unwrap_or(false);
+                        let is_focused = win.is_focused().unwrap_or(false);
+                        if is_min || !is_focused {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        } else {
+                            let _ = win.minimize();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -14,6 +61,8 @@ pub fn run() {
         .setup(|app| {
             let bridge_dir = commands::default_bridge_dir();
             bridge::start_watcher(app.handle().clone(), bridge_dir);
+            #[cfg(target_os = "windows")]
+            start_f7_hotkey_listener(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -75,6 +124,7 @@ pub fn run() {
             commands::update_player_jerseys_in_db,
             commands::list_player_movements,
             commands::get_player_season_history,
+            commands::get_player_competition_stats,
             commands::add_transfer_history_entry,
             commands::list_transfer_history,
             commands::sync_live_transfer_history,
@@ -125,6 +175,7 @@ pub fn run() {
             commands::tick_academy_missions,
             commands::recruit_academy_prospect,
             commands::set_academy_training_focus,
+            commands::sync_team_sheets_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

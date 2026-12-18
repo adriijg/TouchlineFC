@@ -9,3 +9,4 @@ pub mod valuation;
 pub mod academy;
 pub mod press;
 pub mod scouting;
+pub mod league_sim;

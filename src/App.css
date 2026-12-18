@@ -2538,6 +2538,16 @@ tr.user-club-row td:first-child {
   align-items: stretch;
 }
 
+.league-hub-grid > .table-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.league-hub-grid > .table-wrap > table {
+  flex: 1 1 auto;
+  height: 100%;
+}
+
 .league-right-col {
   display: grid;
   grid-template-rows: minmax(0, 1fr) minmax(0, 1.15fr);
