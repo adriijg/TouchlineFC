@@ -3369,7 +3369,9 @@ local function execute_single_command(cmd)
                                     end
                                 elseif k == "nationality" then
                                     num_v = clamp_num(num_v, 1, 300)
-                                elseif k == "skillmoves" or k == "weakfootabilitytypecode" then
+                                elseif k == "skillmoves" then
+                                    num_v = clamp_num(num_v, 0, 4)
+                                elseif k == "weakfootabilitytypecode" then
                                     num_v = clamp_num(num_v, 1, 5)
                                 elseif k == "preferredfoot" then
                                     num_v = clamp_num(num_v, 1, 2)

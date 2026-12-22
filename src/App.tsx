@@ -1692,6 +1692,24 @@ export function App() {
           if (res.newly_recovered_ids.length > 0) refreshInbox();
         })
         .catch(() => {});
+      // Reintento único a los 5.5 s para recoger las lesiones cacheadas tras terminar el escaneo inicial de RAM (~4 s)
+      window.setTimeout(() => {
+        if (!careerOpenRef.current) return;
+        invoke<InjurySyncResponse>("evaluate_or_simulate_injuries", {
+          squad: liveState.squad ?? [],
+          inGameDate: dateKey,
+          rollNew: false,
+          guaranteeOne: false,
+        })
+          .then((res) => {
+            setPlayerInjuries(res.injuries);
+            if (res.medical_profiles?.length) applyMedicalProfiles(res.medical_profiles);
+            if (res.newly_injured_ids.length > 0 || res.newly_recovered_ids.length > 0) {
+              refreshInbox();
+            }
+          })
+          .catch(() => {});
+      }, 5500);
       return;
     }
     if (lastInboxCareerDateRef.current !== dateKey) {
@@ -2109,6 +2127,16 @@ export function App() {
     const unlistenState = listen<CareerStatePayload>("bridge:career_state", (ev) => {
       const next = ev.payload;
       setLiveState((prev) => {
+        // Ignorar duplicados exactos emitidos por ráfagas del watcher de archivos
+        if (
+          prev &&
+          next.updated_at &&
+          prev.updated_at === next.updated_at &&
+          Boolean(prev.partial) === Boolean(next.partial) &&
+          (prev.standings?.length ?? 0) === (next.standings?.length ?? 0)
+        ) {
+          return prev;
+        }
         if (next.partial && prev && prev.in_cm && next.in_cm) {
           return {
             ...prev,
@@ -2140,6 +2168,7 @@ export function App() {
     const unlistenMatch = listen<Record<string, unknown>>("bridge:match_result", (ev) => {
       if (!careerOpenRef.current) return;
       const upd = Number(ev.payload.updated_at ?? 0);
+      if (upd > 0 && upd === lastMatchResultUpdatedRef.current) return;
       if (upd > 0) lastMatchResultUpdatedRef.current = upd;
       const payloadDate = ev.payload.career_date as
         | { day: number; month: number; year: number }
@@ -7507,16 +7536,25 @@ export function App() {
                 else if (nav === "club_info") setActiveTab("club_info");
                 else if (nav === "calendar") setActiveTab("calendar");
                 else if (nav === "market") setActiveTab("market");
-                else if (nav === "leagues") setActiveTab("leagues");
-                else if (item.ea_player_id) {
-                  const pl = (liveState?.squad ?? []).find((p) => p.playerid === item.ea_player_id);
-                  if (pl) {
-                    setDetailPlayer(
-                      livePlayerToFallbackRow(pl, liveState?.user_team_id, liveState?.user_team_name)
-                    );
-                  } else {
-                    setActiveTab("squad");
+                else if (nav === "leagues") {
+                  const allSt = selectStandings(cachedStandings, liveState?.standings);
+                  const txt = `${item.headline} ${item.body}`.toLowerCase();
+                  const matched = [...allSt]
+                    .filter((lg) => lg.league_name && txt.includes(lg.league_name.toLowerCase()))
+                    .sort((a, b) => b.league_name.length - a.league_name.length)[0];
+                  setLeaguesViewMode("standings");
+                  if (matched) {
+                    const isMine =
+                      matched.league_id === liveState?.user_league_id ||
+                      (liveState?.user_team_id != null &&
+                        matched.teams.some((t) => t.team_id === liveState.user_team_id));
+                    setLeaguesScope(isMine ? "mine" : "others");
+                    setStandingsLeagueId(matched.league_id);
                   }
+                  setActiveTab("leagues");
+                }
+                else if (item.ea_player_id) {
+                  void openPlayerProfileByEaId(item.ea_player_id);
                 }
               }}
             />
@@ -14395,7 +14433,8 @@ export function App() {
               height: Math.max(140, Math.min(225, Math.round(em.height))),
               weight: Math.max(45, Math.min(130, Math.round(em.weight))),
               preferredfoot: em.preferredFoot,
-              skillmoves: Math.max(1, Math.min(5, Math.round(em.skillMoves))),
+              // En EA FC 25, skillmoves es 0..4 (0 = 1★, 4 = 5★); weakfootabilitytypecode es 1..5
+              skillmoves: Math.max(0, Math.min(4, Math.round(em.skillMoves) - 1)),
               weakfootabilitytypecode: Math.max(1, Math.min(5, Math.round(em.weakFoot))),
               contractvaliduntil: Math.round(em.contractUntil),
               ...clampedAttrs,

@@ -74,15 +74,19 @@ mod win {
     const STAGE_TEAM_STRIDE: usize = 0xA0;
     const INJURY_SLOT_STRIDE: usize = 20;
     const INJURY_ARRAY_SLOTS: usize = 256;
+    // Array permanente de estado de jugadores (fitness/lesión) en FC25.exe: stride 24 bytes
+    const STATUS_SLOT_STRIDE: usize = 24;
+    const STATUS_ARRAY_SCAN_SLOTS: usize = 64;
     const SCAN_COOLDOWN: Duration = Duration::from_secs(45);
     const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
     // Centinela de slot vacío de lesión en FC25.exe: (-1, -1, 20080101, 20080101, 0)
+    // 20080101 = 0x013265E5 en little-endian -> [0xE5, 0x65, 0x32, 0x01]
     const EMPTY_INJURY_SLOT: [u8; 20] = [
         0xFF, 0xFF, 0xFF, 0xFF, // pid = -1
         0xFF, 0xFF, 0xFF, 0xFF, // unk = -1
-        0x65, 0x65, 0x32, 0x01, // return_date = 20080101
-        0x65, 0x65, 0x32, 0x01, // fit_date = 20080101
+        0xE5, 0x65, 0x32, 0x01, // return_date = 20080101
+        0xE5, 0x65, 0x32, 0x01, // fit_date = 20080101
         0x00, 0x00, 0x00, 0x00, // flags = 0
     ];
 
@@ -157,6 +161,7 @@ mod win {
         game_base: u64,
         stage_addrs: Vec<u64>,
         injury_arr_addr: Option<u64>,
+        status_arr_addr: Option<u64>,
         last_scan_finished: Option<Instant>,
     }
 
@@ -446,6 +451,95 @@ mod win {
         }
     }
 
+    fn is_valid_status_slot(buf: &[u8], off: usize) -> Option<Option<BgPlayerInjury>> {
+        if off + STATUS_SLOT_STRIDE > buf.len() {
+            return None;
+        }
+        let pid = read_i32_at(buf, off);
+        let unk = read_i32_at(buf, off + 4);
+        let d1 = read_i32_at(buf, off + 8);
+        let d2 = read_i32_at(buf, off + 12);
+        let f1 = read_i32_at(buf, off + 16);
+        let f2 = read_i32_at(buf, off + 20);
+        if unk != -1 {
+            return None;
+        }
+        if d1 == 20_080_101 && d2 == 20_080_101 && (pid == -1 || (pid > 0 && pid < 1_000_000)) {
+            return Some(None);
+        }
+        if pid > 0
+            && pid < 1_000_000
+            && (20_200_101..=20_600_101).contains(&d1)
+            && (20_200_101..=20_600_101).contains(&d2)
+            && (f1 != 0 || f2 != 0)
+        {
+            let b1 = f1.to_le_bytes();
+            return Some(Some(BgPlayerInjury {
+                player_id: pid as i64,
+                return_date_int: d1 as i64,
+                training_date_int: d2 as i64,
+                severity_raw: b1[2],
+                injury_type: b1[3],
+                active_flag: 1,
+            }));
+        }
+        None
+    }
+
+    fn verify_and_locate_status_array(h: Handle, hit_addr: u64) -> Option<u64> {
+        // hit_addr apunta al campo `pid` de una entrada válida
+        let back_bytes = 256 * STATUS_SLOT_STRIDE;
+        let read_start = hit_addr.saturating_sub(back_bytes as u64);
+        let back_len = (hit_addr - read_start) as usize;
+        let mut back_buf = vec![0u8; back_len + STATUS_SLOT_STRIDE];
+        if !read_bytes(h, read_start, &mut back_buf) {
+            return None;
+        }
+        let mut arr_start = hit_addr;
+        let mut off = back_len;
+        while off >= STATUS_SLOT_STRIDE {
+            off -= STATUS_SLOT_STRIDE;
+            if is_valid_status_slot(&back_buf, off).is_some() {
+                arr_start = read_start + off as u64;
+            } else {
+                break;
+            }
+        }
+        let mut fwd_buf = vec![0u8; STATUS_ARRAY_SCAN_SLOTS * STATUS_SLOT_STRIDE];
+        if !read_bytes(h, arr_start, &mut fwd_buf) {
+            return None;
+        }
+        let mut valid = 0usize;
+        for i in 0..STATUS_ARRAY_SCAN_SLOTS {
+            if is_valid_status_slot(&fwd_buf, i * STATUS_SLOT_STRIDE).is_some() {
+                valid += 1;
+            } else {
+                break;
+            }
+        }
+        if valid >= 12 {
+            Some(arr_start)
+        } else {
+            None
+        }
+    }
+
+    fn read_status_injuries_at(h: Handle, arr_addr: u64) -> Vec<BgPlayerInjury> {
+        let mut buf = vec![0u8; 1024 * STATUS_SLOT_STRIDE];
+        if !read_bytes(h, arr_addr, &mut buf) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for i in 0..1024 {
+            match is_valid_status_slot(&buf, i * STATUS_SLOT_STRIDE) {
+                Some(Some(inj)) => out.push(inj),
+                Some(None) => {}
+                None => break,
+            }
+        }
+        out
+    }
+
     fn read_injuries_at(h: Handle, arr_addr: u64) -> Vec<BgPlayerInjury> {
         let mut buf = vec![0u8; INJURY_ARRAY_SLOTS * INJURY_SLOT_STRIDE];
         if !read_bytes(h, arr_addr, &mut buf) {
@@ -462,19 +556,29 @@ mod win {
         out
     }
 
-    fn scan_stage_addresses_fast(h: Handle, game_base: u64) -> (Vec<u64>, Option<u64>, usize) {
+    fn scan_stage_addresses_fast(
+        h: Handle,
+        game_base: u64,
+    ) -> (Vec<u64>, Option<u64>, Option<u64>, usize) {
         let target_vt = game_base.wrapping_add(RVA_STAGE_VTABLE);
         let pat = target_vt.to_le_bytes();
         // Patrón de 40 bytes (2 slots vacíos consecutivos) para localizar el array de lesiones
         let mut inj_pat = [0u8; 40];
         inj_pat[..20].copy_from_slice(&EMPTY_INJURY_SLOT);
         inj_pat[20..].copy_from_slice(&EMPTY_INJURY_SLOT);
+        // Centinela de 12 bytes del array permanente de 24 bytes: (-1, 20080101, 20080101)
+        let status_pat: [u8; 12] = [
+            0xFF, 0xFF, 0xFF, 0xFF,
+            0xE5, 0x65, 0x32, 0x01,
+            0xE5, 0x65, 0x32, 0x01,
+        ];
 
         let mut addr: usize = 0x1000_0000;
         // Los heaps de objetos C++ de Frostbite viven por debajo de 0x80_0000_0000 (512 GB)
         let max_addr: usize = 0x80_0000_0000;
         let mut found = Vec::new();
         let mut found_inj_arr: Option<u64> = None;
+        let mut found_status_arr: Option<u64> = None;
         let mut total_mb_read = 0usize;
         let mut chunk_buf: Vec<u8> = vec![0u8; CHUNK_BYTES];
 
@@ -542,16 +646,16 @@ mod win {
                             }
                             pos += 16;
                         }
-                        if found_inj_arr.is_none() && slice.len() >= 40 {
+                        if (found_inj_arr.is_none() || found_status_arr.is_none()) && slice.len() >= 40 {
                             let mut ipos = 0usize;
                             let iend = slice.len() - 40;
                             while ipos <= iend {
                                 if let Some(rel) = slice[ipos..=iend + 3]
                                     .windows(4)
-                                    .position(|w| w == [0x65, 0x65, 0x32, 0x01])
+                                    .position(|w| w == [0xE5, 0x65, 0x32, 0x01])
                                 {
                                     let idx = ipos + rel;
-                                    if idx >= 8 && idx + 32 <= slice.len() {
+                                    if found_inj_arr.is_none() && idx >= 8 && idx + 32 <= slice.len() {
                                         let slot_start = idx - 8;
                                         if slot_start + 40 <= slice.len()
                                             && slice[slot_start..slot_start + 40] == inj_pat
@@ -561,9 +665,24 @@ mod win {
                                                 (sub_base + slot_start) as u64,
                                             ) {
                                                 found_inj_arr = Some(arr);
-                                                break;
                                             }
                                         }
+                                    }
+                                    if found_status_arr.is_none() && idx >= 8 && idx + 8 + STATUS_SLOT_STRIDE <= slice.len() {
+                                        let slot_start = idx - 8;
+                                        if slice[idx - 4..idx + 8] == status_pat
+                                            && slice[slot_start + STATUS_SLOT_STRIDE + 4..slot_start + STATUS_SLOT_STRIDE + 16] == status_pat
+                                        {
+                                            if let Some(sarr) = verify_and_locate_status_array(
+                                                h,
+                                                (sub_base + slot_start) as u64,
+                                            ) {
+                                                found_status_arr = Some(sarr);
+                                            }
+                                        }
+                                    }
+                                    if found_inj_arr.is_some() && found_status_arr.is_some() {
+                                        break;
                                     }
                                     ipos = idx + 4;
                                 } else {
@@ -580,7 +699,7 @@ mod win {
             }
             addr = next_addr;
         }
-        (found, found_inj_arr, total_mb_read / (1024 * 1024))
+        (found, found_inj_arr, found_status_arr, total_mb_read / (1024 * 1024))
     }
 
     fn spawn_background_scan_if_needed(pid: u32, game_base: u64) {
@@ -595,14 +714,15 @@ mod win {
             let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
             if !h.is_null() {
                 let _guard = HandleGuard(h);
-                let (addrs, inj_arr, mb) = scan_stage_addresses_fast(h, game_base);
+                let (addrs, inj_arr, status_arr, mb) = scan_stage_addresses_fast(h, game_base);
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 crate::logger::info(
                     "fc25_mem",
                     format!(
-                        "background scan PID={pid} base=0x{game_base:x}: {} candidate stages, injury_arr={} across {mb} MB RW heap in {ms:.1} ms",
+                        "background scan PID={pid} base=0x{game_base:x}: {} candidate stages, injury_arr={}, status_arr={} across {mb} MB RW heap in {ms:.1} ms",
                         addrs.len(),
-                        inj_arr.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_string())
+                        inj_arr.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_string()),
+                        status_arr.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_string()),
                     ),
                 );
                 if let Ok(mut guard) = cache().lock() {
@@ -611,6 +731,9 @@ mod win {
                     guard.stage_addrs = addrs;
                     if inj_arr.is_some() {
                         guard.injury_arr_addr = inj_arr;
+                    }
+                    if status_arr.is_some() {
+                        guard.status_arr_addr = status_arr;
                     }
                     guard.last_scan_finished = Some(Instant::now());
                 }
@@ -691,29 +814,37 @@ mod win {
         let Some(game_base) = get_main_module_base(h) else {
             return Vec::new();
         };
-        let (arr_opt, needs_scan) = {
+        let (arr_opt, status_opt, needs_scan) = {
             let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
             if guard.pid != pid || guard.game_base != game_base {
-                (None, true)
+                (None, None, true)
             } else {
                 let expired = guard
                     .last_scan_finished
                     .map(|t| t.elapsed() >= SCAN_COOLDOWN)
                     .unwrap_or(true);
-                (guard.injury_arr_addr, guard.injury_arr_addr.is_none() && expired)
+                (
+                    guard.injury_arr_addr,
+                    guard.status_arr_addr,
+                    (guard.injury_arr_addr.is_none() && guard.status_arr_addr.is_none()) && expired,
+                )
             }
         };
         if needs_scan {
             spawn_background_scan_if_needed(pid, game_base);
         }
-        let Some(arr_addr) = arr_opt else {
-            return Vec::new();
-        };
-        let injuries = read_injuries_at(h, arr_addr);
-        if injuries.is_empty() {
+        let mut injuries = Vec::new();
+        if let Some(arr_addr) = arr_opt {
+            injuries.extend(read_injuries_at(h, arr_addr));
+        }
+        if let Some(s_addr) = status_opt {
+            injuries.extend(read_status_injuries_at(h, s_addr));
+        }
+        if injuries.is_empty() && (arr_opt.is_some() || status_opt.is_some()) {
             // La dirección pudo invalidarse tras recargar partida: re-escanear en segundo plano
             if let Ok(mut guard) = cache().lock() {
                 guard.injury_arr_addr = None;
+                guard.status_arr_addr = None;
             }
             spawn_background_scan_if_needed(pid, game_base);
         }

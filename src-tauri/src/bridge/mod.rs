@@ -660,20 +660,30 @@ pub fn start_watcher(app_handle: AppHandle, bridge_dir: PathBuf) {
             return;
         }
 
+        // Deduplicar ráfagas de eventos Create/Modify/Rename que Windows emite al guardar de forma atómica
+        let mut last_career_sig: Option<(i64, u64)> = None;
+        let mut last_match_sig: Option<(i64, u64)> = None;
+
         for res in rx {
             let Ok(event) = res else { continue };
             match event.kind {
                 EventKind::Create(_) | EventKind::Modify(_) => {
                     // Pequeña pausa para asegurar que Lua terminó de cerrar el archivo
-                    std::thread::sleep(Duration::from_millis(40));
+                    std::thread::sleep(Duration::from_millis(60));
                     for path in event.paths {
                         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                             continue;
                         };
                         match fname {
                             "career_state.json" => {
+                                let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                                 match read_career_state(&bridge_dir) {
                                     Some(state) => {
+                                        let sig = (state.updated_at.unwrap_or(0), file_len);
+                                        if sig.0 > 0 && last_career_sig == Some(sig) {
+                                            continue;
+                                        }
+                                        last_career_sig = Some(sig);
                                         crate::logger::info("bridge", "career_state.json actualizado");
                                         let _ = app_handle.emit("bridge:career_state", state);
                                     }
@@ -689,7 +699,14 @@ pub fn start_watcher(app_handle: AppHandle, bridge_dir: PathBuf) {
                             }
                             "match_result.json" => {
                                 if let Ok(raw) = std::fs::read_to_string(&path) {
+                                    let raw_len = raw.len() as u64;
                                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                        let upd = val.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(0);
+                                        let sig = (upd, raw_len);
+                                        if upd > 0 && last_match_sig == Some(sig) {
+                                            continue;
+                                        }
+                                        last_match_sig = Some(sig);
                                         crate::logger::info("bridge", "match_result.json recibido");
                                         let _ = app_handle.emit("bridge:match_result", val);
                                     }
