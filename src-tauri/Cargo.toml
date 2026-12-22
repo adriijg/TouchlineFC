@@ -21,3 +21,11 @@ csv = "1"
 thiserror = "2"
 notify = "7"
 tauri-plugin-dialog = "2"
+
+# Optimizar en modo desarrollo (tauri dev) para que simulación de ligas, SQLite y
+# lectura de memoria corran ~25x más rápido sin bloquear y manteniendo debugabilidad.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

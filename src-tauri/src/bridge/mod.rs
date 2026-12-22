@@ -9,6 +9,8 @@ use tauri::{AppHandle, Emitter};
 
 use crate::error::AppError;
 
+pub mod fc25_mem;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerDate {
     pub day: i64,
@@ -456,6 +458,8 @@ pub struct BridgeStatus {
     pub watching: bool,
     pub last_state: Option<CareerStatePayload>,
     pub pending_command: Option<BridgeCommand>,
+    #[serde(default)]
+    pub last_match_result: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -554,6 +558,12 @@ pub fn now_unix_secs() -> u64 {
 
 pub fn read_career_state(bridge_dir: &Path) -> Option<CareerStatePayload> {
     let path = bridge_dir.join("career_state.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn read_match_result(bridge_dir: &Path) -> Option<serde_json::Value> {
+    let path = bridge_dir.join("match_result.json");
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -662,8 +672,12 @@ pub fn start_watcher(app_handle: AppHandle, bridge_dir: PathBuf) {
                         };
                         match fname {
                             "career_state.json" => {
-                                if let Some(state) = read_career_state(&bridge_dir) {
-                                    let _ = app_handle.emit("bridge:career_state", state);
+                                match read_career_state(&bridge_dir) {
+                                    Some(state) => {
+                                        crate::logger::info("bridge", "career_state.json actualizado");
+                                        let _ = app_handle.emit("bridge:career_state", state);
+                                    }
+                                    None => crate::logger::warn("bridge", "career_state.json no se pudo leer/parsear"),
                                 }
                             }
                             "command_ack.json" => {
@@ -676,6 +690,7 @@ pub fn start_watcher(app_handle: AppHandle, bridge_dir: PathBuf) {
                             "match_result.json" => {
                                 if let Ok(raw) = std::fs::read_to_string(&path) {
                                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                        crate::logger::info("bridge", "match_result.json recibido");
                                         let _ = app_handle.emit("bridge:match_result", val);
                                     }
                                 }

@@ -3,6 +3,7 @@ mod commands;
 mod db;
 mod engine;
 mod error;
+pub mod logger;
 
 use commands::AppState;
 use tauri::Manager;
@@ -59,6 +60,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .setup(|app| {
+            logger::info("app", format!("Touchline FC iniciado — log: {}", logger::log_file_path().display()));
             let bridge_dir = commands::default_bridge_dir();
             bridge::start_watcher(app.handle().clone(), bridge_dir);
             #[cfg(target_os = "windows")]
@@ -180,6 +182,7 @@ pub fn run() {
             commands::recruit_academy_prospect,
             commands::set_academy_training_focus,
             commands::sync_team_sheets_cache,
+            commands::get_app_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

@@ -293,6 +293,7 @@ export interface InjurySyncResponse {
   injuries: PlayerInjury[];
   newly_injured_ids: number[];
   newly_recovered_ids: number[];
+  medical_profiles: PlayerMedicalProfile[];
 }
 
 export interface RushRecoveryResponse {

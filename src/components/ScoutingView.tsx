@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { invalidateInvokeCache, invokeCached } from "../data/invokeCache";
 import type { LeagueSummary, Scout, ScoutReport } from "../types/career";
 
 // Vista de ojeadores estilo FM: asignaciones (liga/posición/agentes libres/
@@ -414,8 +415,8 @@ export function ScoutingView({
     setError(null);
     try {
       const [scoutList, reportList] = await Promise.all([
-        invoke<Scout[]>("list_scouts"),
-        invoke<ScoutReport[]>("list_scout_reports", { status: null }),
+        invokeCached<Scout[]>("list_scouts", undefined, { ttlMs: 30_000 }),
+        invokeCached<ScoutReport[]>("list_scout_reports", { status: null }, { ttlMs: 30_000 }),
       ]);
       setScouts(scoutList);
       setReports(reportList);
@@ -452,6 +453,7 @@ export function ScoutingView({
         inGameDate,
       });
       setScouts(updated);
+      invalidateInvokeCache("list_scouts");
       setNewName("");
       setNotice("Ojeador incorporado. Envíalo a ojear cuando quieras.");
     });
@@ -465,6 +467,7 @@ export function ScoutingView({
         focusValue,
       });
       setScouts(updated);
+      invalidateInvokeCache("list_scouts");
       setNotice(`Asignación de ${name} guardada.`);
     });
 
@@ -473,6 +476,7 @@ export function ScoutingView({
     void runAction(`delete-${scout.id}`, async () => {
       const updated = await invoke<Scout[]>("delete_scout", { scoutId: scout.id });
       setScouts(updated);
+      invalidateInvokeCache("list_scouts");
       setNotice(`Ojeador ${scout.name} borrado.`);
     });
   };
@@ -480,21 +484,27 @@ export function ScoutingView({
   const runScout = (scout: Scout) =>
     runAction(`run-${scout.id}`, async () => {
       const knownIds = new Set(reports.map((r) => r.id));
-      await invoke<ScoutReport[]>("run_scout_assignment", {
+      const reportList = await invoke<ScoutReport[]>("run_scout_assignment", {
         scoutId: scout.id,
         inGameDate,
         seasonLabel,
         userTeamId,
         referenceYear,
       });
-      // Recarga completa: así el contador de informes nuevos y la ficha del
-      // ojeador quedan correctos devuelva lo que devuelva el comando.
-      const [scoutList, reportList] = await Promise.all([
-        invoke<Scout[]>("list_scouts"),
-        invoke<ScoutReport[]>("list_scout_reports", { status: null }),
-      ]);
-      setScouts(scoutList);
       setReports(reportList);
+      setScouts((prev) =>
+        prev.map((s) =>
+          s.id === scout.id
+            ? {
+                ...s,
+                last_report_date: inGameDate,
+                reports_count: reportList.filter((r) => r.scout_id === scout.id).length,
+              }
+            : s
+        )
+      );
+      invalidateInvokeCache("list_scout_reports");
+      invalidateInvokeCache("list_scouts");
       const fresh = reportList.filter((r) => !knownIds.has(r.id)).length;
       setFilter("new");
       setNotice(
@@ -521,6 +531,7 @@ export function ScoutingView({
         }
         return [...byId.values()];
       });
+      invalidateInvokeCache("list_scout_reports");
       setNotice(
         status === "shortlisted"
           ? `${report.player_name} añadido a objetivos.`

@@ -3293,29 +3293,26 @@ local function execute_single_command(cmd)
         local wage = cmd.payload and tonumber(cmd.payload.wage)
         if wage and wage < 0 then wage = nil end
         local function safe_set_string_field(tbl, record_addr, field_name, new_value)
-            if not (tbl and tbl.fields and MEMORY and MEMORY.WriteString and MEMORY.WriteBytes) then return false end
+            if not (tbl and tbl.fields and MEMORY and MEMORY.WriteBytes) then return false, "sin WriteBytes" end
             local fld = tbl.fields[field_name]
-            if not fld or not fld.fld_desc or not fld.fld_desc.depth then return false end
+            if not fld or not fld.fld_desc or not fld.fld_desc.depth then return false, "campo no existe" end
             local addr = record_addr + (fld.offset or 0)
-            if addr <= 0x10000 then return false end
+            if addr <= 0x10000 then return false, "addr invalida" end
             local max_len = math.floor(fld.fld_desc.depth / 8)
-            if max_len <= 1 then return false end
+            if max_len <= 1 then return false, "max_len<=1" end
             local s = tostring(new_value or "")
             if #s >= max_len then
                 s = s:sub(1, max_len - 1)
             end
-            local ok_w = pcall(function()
-                if #s > 0 then
-                    MEMORY:WriteString(addr, s)
-                end
-                local pad_len = max_len - #s
-                if pad_len > 0 then
-                    local zeros = {}
-                    for zi = 1, pad_len do zeros[zi] = 0 end
-                    MEMORY:WriteBytes(addr + #s, zeros)
-                end
+            -- Escribir bytes UTF-8 + terminadores null en una sola llamada (formato tabla verificado en LE v25.4.1)
+            local buf = {}
+            for i = 1, #s do buf[i] = string.byte(s, i) end
+            for i = #s + 1, max_len do buf[i] = 0 end
+            local ok_w, err_w = pcall(function()
+                MEMORY:WriteBytes(addr, buf)
             end)
-            return ok_w
+            if not ok_w then return false, tostring(err_w) end
+            return true, nil
         end
         local ALLOWED_PLAYER_NUM_FIELDS = {
             overallrating = true, potential = true, birthdate = true, modifier = true, nationality = true,
@@ -3392,6 +3389,7 @@ local function execute_single_command(cmd)
                 end
             end
             -- Escribir nombre, apellido, apodo y nombre en camiseta en editedplayernames sin usar FIELD:SetString (bugueado en LE)
+            local name_diag = ""
             if type(names) == "table" then
                 local has_any_name = (type(names.firstname) == "string" and names.firstname ~= "")
                     or (type(names.surname) == "string" and names.surname ~= "")
@@ -3409,6 +3407,24 @@ local function execute_single_command(cmd)
                                 break
                             end
                             r = epn_tbl:GetNextValidRecord()
+                        end
+                        if target_r == 0 and epn_tbl.first_record > 0x10000 and epn_tbl.record_size >= 32 and epn_tbl.written_records > 0 then
+                            -- Reutilizar primero cualquier slot marcado como borrado (bit 0x80 en último byte)
+                            for idx = 0, epn_tbl.written_records - 1 do
+                                local cand = epn_tbl.first_record + (epn_tbl.record_size * idx)
+                                local ok_lb, lb = pcall(function() return MEMORY:ReadBytes(cand + epn_tbl.record_size - 1, 1) end)
+                                if ok_lb and lb and lb[1] and (lb[1] & 0x80) ~= 0 then
+                                    local zeros = {}
+                                    for bi = 1, epn_tbl.record_size do zeros[bi] = 0 end
+                                    local ok_z = pcall(function() MEMORY:WriteBytes(cand, zeros) end)
+                                    if ok_z then
+                                        target_r = cand
+                                        pcall(function() epn_tbl:SetRecordFieldValue(target_r, "playerid", pid) end)
+                                        name_diag = "slot_reutilizado"
+                                        break
+                                    end
+                                end
+                            end
                         end
                         if target_r == 0 and LE and LE.db and MEMORY and MEMORY.WriteShort and MEMORY.WriteBytes then
                             -- Replicar AddRecord en T3DB: localizar cabecera de editedplayernames y usar el siguiente slot libre
@@ -3445,25 +3461,43 @@ local function execute_single_command(cmd)
                                     if ok_init then
                                         target_r = new_r
                                         pcall(function() epn_tbl:SetRecordFieldValue(target_r, "playerid", pid) end)
+                                        name_diag = string.format("slot_nuevo(%d/%d)", written + 1, cap)
+                                    else
+                                        name_diag = string.format("err_init_slot(%d/%d)", written, cap)
                                     end
+                                else
+                                    name_diag = string.format("sin_capacidad(written=%d,cap=%d,rs=%d)", written, cap, rec_size)
                                 end
+                            else
+                                name_diag = "sin_hdr_epn"
                             end
                         end
                         if target_r > 0x10000 then
-                            if type(names.firstname) == "string" and safe_set_string_field(epn_tbl, target_r, "firstname", names.firstname) then
-                                applied_fields = applied_fields + 1
+                            local nw = 0
+                            local nerr = nil
+                            for _, fn_key in ipairs({ "firstname", "surname", "commonname", "playerjerseyname" }) do
+                                if type(names[fn_key]) == "string" then
+                                    local ok_f, err_f = safe_set_string_field(epn_tbl, target_r, fn_key, names[fn_key])
+                                    if ok_f then
+                                        nw = nw + 1
+                                        applied_fields = applied_fields + 1
+                                    else
+                                        nerr = fn_key .. ":" .. tostring(err_f)
+                                    end
+                                end
                             end
-                            if type(names.surname) == "string" and safe_set_string_field(epn_tbl, target_r, "surname", names.surname) then
-                                applied_fields = applied_fields + 1
-                            end
-                            if type(names.commonname) == "string" and safe_set_string_field(epn_tbl, target_r, "commonname", names.commonname) then
-                                applied_fields = applied_fields + 1
-                            end
-                            if type(names.playerjerseyname) == "string" and safe_set_string_field(epn_tbl, target_r, "playerjerseyname", names.playerjerseyname) then
-                                applied_fields = applied_fields + 1
-                            end
+                            local read_back = ""
+                            pcall(function()
+                                local fn_r = epn_tbl:GetRecordFieldValue(target_r, "firstname") or ""
+                                local sn_r = epn_tbl:GetRecordFieldValue(target_r, "surname") or ""
+                                read_back = tostring(fn_r) .. " " .. tostring(sn_r)
+                            end)
+                            name_diag = string.format("nombres=%d/4 %s [%s]%s", nw, name_diag ~= "" and name_diag or "existente", read_back, nerr and (" err=" .. nerr) or "")
                         end
+                    else
+                        name_diag = "sin_tabla_epn"
                     end
+                    log("edit_player names pid=" .. tostring(pid) .. ": " .. name_diag)
                 end
             end
             if jersey and jersey >= 1 and jersey <= 99 then
@@ -3503,7 +3537,7 @@ local function execute_single_command(cmd)
             end
             ok_exec = applied_fields > 0
             msg = ok_exec
-                and string.format("Jugador #%d editado (%d campos aplicados en EA FC 25)", pid, applied_fields)
+                and string.format("Jugador #%d editado (%d campos aplicados en EA FC 25)%s", pid, applied_fields, name_diag ~= "" and (" · " .. name_diag) or "")
                 or "No se pudo localizar el jugador o ningún campo modificable"
             if ok_exec then
                 pcall(export_career_state, "edit_player", false)

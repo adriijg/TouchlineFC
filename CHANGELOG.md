@@ -4,6 +4,27 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 
+### Añadido / Mejorado (2026-12-22, rama `develop`)
+- **Lectura real de lesiones del motor de EA FC 25 (`src-tauri/src/bridge/fc25_mem.rs`, `src-tauri/src/commands/mod.rs`, `src/App.tsx`):**
+  - El escáner externo no bloqueante de RAM (`FC25.exe`) localiza dinámicamente la tabla interna de 256 slots de lesiones del Modo Carrera (stride de 20 bytes) mediante el centinela de slots vacíos (`(-1, -1, 20080101, 20080101, 0)`), sin riesgo de crash.
+  - `evaluate_or_simulate_injuries` sincroniza las lesiones reales activas (`ea_injury_type_name`, p. ej. tipo `5` -> **«Golpe en el codo»**) con fecha real de alta y archiva las ya recuperadas de la temporada en `player_injuries` con deduplicación.
+  - Sincronización inmediata de lesiones de EA aunque no haya avanzado el día (`rollNew: false`).
+- **Arquitectura DB-first, lector de torneos en segundo plano y sistema de logs (`src-tauri/src/logger.rs`, `src-tauri/src/bridge/fc25_mem.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`, `src-tauri/Cargo.toml`):**
+  - Logging persistente con rotación a 5 MB en `%USERPROFILE%\Documents\TouchlineFC\logs\touchline.log`, `PerfGuard` por comando y comando `get_app_logs`.
+  - 18 comandos pesados migrados a `async fn` para no bloquear el hilo de la ventana; `sync_live_world_to_db` optimizado (precarga de selecciones/dorsales y solo escribe cambios reales); `opt-level = 1` en dev (`2` en dependencias).
+  - Lector externo no bloqueante de clasificaciones `TournamentStage` en segundo plano con caché y cooldown de 45 s; persistencia acumulativa en SQLite (`live_standings_cache`, `career_fixtures_cache`, `played_matches`) sin borrar partidos de otras competiciones.
+- **Acta de partido visual y estadísticas automáticas (`src/App.tsx`, `src/App.css`, `src-tauri/src/commands/mod.rs`):**
+  - Marcador grande con escudos de los clubes en el modal del acta del partido.
+  - Reconstrucción automática e idempotente de estadísticas por competición y por club desde partidos guardados (`refresh_player_stats_from_matches`), fusionada en el perfil del jugador.
+- **Edición de nombres en `touchline_bridge.lua` (`bridge-lua/touchline_bridge.lua`, `src/App.tsx`):**
+  - Escritura atómica en una sola llamada `MEMORY:WriteBytes` (UTF-8 + terminadores `\0`), reutilización de slots borrados en `editedplayernames` y diagnóstico `name_diag` en `command_ack.json`.
+  - Aviso claro en la UI cuando se cambia un nombre indicando que se debe guardar y recargar la partida para que EA FC 25 reconstruya su caché de nombres.
+
+### Corregido (2026-12-22, rama `develop`)
+- **Partidos europeos mal asignados y marcador visitante en el Buzón:** `sync_played_matches_from_state_inner` consulta ahora `career_fixtures_cache` antes de retroceder fechas; `repair_misattributed_euro_matches` mueve partidos europeos (`comp_id` 91/92/93) pegados a fechas de liga a su fecha real (recuperando minutos/notas del `pmrh_backfill`). El resumen post-partido del buzón usa `is_home` para no invertir el marcador como visitante (p. ej. `Chelsea 3-2 Atlético de Madrid`).
+- **Temporada errónea `2025/26` → `2041/42`:** la temporada se deriva siempre de la fecha real del partido del juego y `repair_wrong_season_labels` reetiqueta o limpia registros duplicados antiguos.
+- **Posiciones `28`/`29` en actas e historial de minutos:** resueltas a la posición habitual del jugador (`players.position_id`) tanto en `query_played_matches_inner` como en `get_player_match_minutes_history`.
+
 ## [0.8.0] - 2026-12-18
 ### Añadido / Mejorado
 - **Motor de Overall Dinámico (`src-tauri/src/engine/simulation.rs`, `src-tauri/src/commands/mod.rs`, `src/App.tsx`):** evaluación y aplicación directa en SQLite y EA FC 25 (`edit_player`) desde **Plantilla**, reduciendo el peso estático del POT (topes realistas `97 OVR` / `96 POT`, freno en la élite `90+` y bajada de OVR para jugadores sin minutos manteniendo su potencial).

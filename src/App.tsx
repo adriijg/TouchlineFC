@@ -86,7 +86,8 @@ import {
   FORMATIONS,
   isValidFormation,
 } from "./utils/footballLogic";
-import { loadCareerPref, saveCareerPref } from "./data/prefs";
+import { clearCareerPrefCache, loadCareerPref, saveCareerPref } from "./data/prefs";
+import { invalidateInvokeCache, invokeCached } from "./data/invokeCache";
 import {
   buildClubObjectives,
   buildSquadAlerts,
@@ -706,6 +707,15 @@ export function App() {
   } | null>(null);
   const careerOpenRef = useRef<boolean>(false);
   const matchSyncSeasonRef = useRef<string>("");
+  const lastMatchResultUpdatedRef = useRef<number>(0);
+  const lastSyncedHeavyRef = useRef<{
+    transferHistory?: unknown;
+    playerLinks?: unknown;
+    allPlayerStats?: unknown;
+    teamSheets?: unknown;
+    standings?: unknown;
+    playerAwards?: unknown;
+  }>({});
   const [pendingTransfers, setPendingTransfers] = useState<PendingTransferRow[]>([]);
   const pendingTransferByPid = useMemo(() => {
     const map = new Map<number, PendingTransferRow>();
@@ -772,6 +782,8 @@ export function App() {
   const [transferHistorySeason, setTransferHistorySeason] = useState<string>("__current__");
   const [transferHistoryScope, setTransferHistoryScope] = useState<"all" | "club">("all");
   const [marketRefreshTick, setMarketRefreshTick] = useState<number>(0);
+  const playersLoadedRef = useRef(false);
+  const playersQueryRef = useRef("");
 
   function getRemainingInjuryDays(inj: PlayerInjury): number {
     const cd = liveState?.career_date;
@@ -863,7 +875,9 @@ export function App() {
   async function refreshStandingsHistory(preferredSeason?: string) {
     if (!overview) return;
     try {
-      const seasons = await invoke<string[]>("list_standings_seasons");
+      const seasons = await invokeCached<string[]>("list_standings_seasons", undefined, {
+        ttlMs: 60_000,
+      });
       setHistorySeasons(seasons);
       const currentSeason = getCurrentSeasonLabel();
       const defaultSeason = seasons.includes(currentSeason)
@@ -872,9 +886,11 @@ export function App() {
       const target = preferredSeason ?? (selectedHistorySeason || defaultSeason);
       if (target) {
         setSelectedHistorySeason(target);
-        const rows = await invoke<LiveLeagueStanding[]>("get_standings_history", {
-          seasonLabel: target,
-        });
+        const rows = await invokeCached<LiveLeagueStanding[]>(
+          "get_standings_history",
+          { seasonLabel: target },
+          { ttlMs: 60_000 }
+        );
         setHistoryStandings(rows);
       } else {
         setHistoryStandings([]);
@@ -887,7 +903,9 @@ export function App() {
   async function refreshPromises() {
     if (!overview) return;
     try {
-      const list = await invoke<PlayerPromise[]>("list_player_promises");
+      const list = await invokeCached<PlayerPromise[]>("list_player_promises", undefined, {
+        ttlMs: 0,
+      });
       setPlayerPromises(list);
     } catch {
       // ignore
@@ -908,7 +926,9 @@ export function App() {
   async function refreshPendingTransfers() {
     if (!overview) return;
     try {
-      const list = await invoke<PendingTransferRow[]>("list_pending_transfers");
+      const list = await invokeCached<PendingTransferRow[]>("list_pending_transfers", undefined, {
+        ttlMs: 0,
+      });
       setPendingTransfers(list);
     } catch {
       // ignore
@@ -918,9 +938,11 @@ export function App() {
   async function refreshTransferHistory() {
     if (!overview) return;
     try {
-      const list = await invoke<ClubTransferHistoryRow[]>("list_transfer_history", {
-        seasonLabel: null,
-      });
+      const list = await invokeCached<ClubTransferHistoryRow[]>(
+        "list_transfer_history",
+        { seasonLabel: null },
+        { ttlMs: 0 }
+      );
       setTransferHistory(list);
     } catch {
       // ignore
@@ -1001,11 +1023,19 @@ export function App() {
   async function refreshInjuries() {
     if (!overview) return;
     try {
-      const list = await invoke<PlayerInjury[]>("list_player_injuries");
+      const list = await invokeCached<PlayerInjury[]>("list_player_injuries", undefined, {
+        ttlMs: 0,
+      });
       setPlayerInjuries(list);
     } catch {
       // ignore
     }
+  }
+
+  function applyMedicalProfiles(profs: PlayerMedicalProfile[]) {
+    const map = new Map<number, PlayerMedicalProfile>();
+    for (const pr of profs) map.set(pr.ea_player_id, pr);
+    setMedicalProfilesMap(map);
   }
 
   async function refreshMedicalProfiles(squadList?: LiveSquadPlayer[]) {
@@ -1013,12 +1043,12 @@ export function App() {
     const targetSquad = squadList ?? liveState?.squad ?? [];
     if (targetSquad.length === 0) return;
     try {
-      const profs = await invoke<PlayerMedicalProfile[]>("get_squad_medical_profiles", {
-        squad: targetSquad,
-      });
-      const map = new Map<number, PlayerMedicalProfile>();
-      for (const pr of profs) map.set(pr.ea_player_id, pr);
-      setMedicalProfilesMap(map);
+      const profs = await invokeCached<PlayerMedicalProfile[]>(
+        "get_squad_medical_profiles",
+        { squad: targetSquad },
+        { ttlMs: 5_000 }
+      );
+      applyMedicalProfiles(profs);
     } catch {
       // ignore
     }
@@ -1065,9 +1095,11 @@ export function App() {
   async function refreshInbox() {
     if (!overview) return;
     try {
-      const msgs = await invoke<InboxMessage[]>("list_inbox_messages", {
-        includeArchived: false,
-      });
+      const msgs = await invokeCached<InboxMessage[]>(
+        "list_inbox_messages",
+        { includeArchived: false },
+        { ttlMs: 0 }
+      );
       setInboxMessages(msgs);
       if (msgs.length > 0 && !msgs.some((m) => m.id === selectedInboxId)) {
         setSelectedInboxId(msgs[0].id);
@@ -1081,16 +1113,25 @@ export function App() {
     if (!overview) return;
     try {
       const cd = liveState?.career_date;
-      const items = await invoke<NewsItem[]>("generate_news_backfill", {
-        seasonLabel: getCurrentSeasonLabel(),
-        inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
-        userTeamName: liveState?.user_team_name ?? overview.career_name ?? "Mi Club",
-        gender,
-      });
+      const items = await invokeCached<NewsItem[]>(
+        "generate_news_backfill",
+        {
+          seasonLabel: getCurrentSeasonLabel(),
+          inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
+          userTeamName: liveState?.user_team_name ?? overview.career_name ?? "Mi Club",
+          gender,
+        },
+        { ttlMs: 0 }
+      );
       setNewsItems(items);
     } catch {
       try {
-        setNewsItems(await invoke<NewsItem[]>("list_news", { seasonLabel: null, limit: 120, gender }));
+        const items = await invokeCached<NewsItem[]>(
+          "list_news",
+          { seasonLabel: null, limit: 120, gender },
+          { ttlMs: 0 }
+        );
+        setNewsItems(items);
       } catch {
         // ignore
       }
@@ -1101,9 +1142,11 @@ export function App() {
     if (!overview) return;
     try {
       const cd = liveState?.career_date;
-      const rows = await invoke<TalkDeltaRow[]>("list_talk_deltas", {
-        inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
-      });
+      const rows = await invokeCached<TalkDeltaRow[]>(
+        "list_talk_deltas",
+        { inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}` },
+        { ttlMs: 0 }
+      );
       setTalkDeltas(rows);
     } catch {
       // ignore
@@ -1114,9 +1157,11 @@ export function App() {
     if (!overview) return;
     try {
       const cd = liveState?.career_date;
-      const rows = await invoke<PressDeltaRow[]>("list_press_deltas", {
-        inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}`,
-      });
+      const rows = await invokeCached<PressDeltaRow[]>(
+        "list_press_deltas",
+        { inGameDate: cd ? `${cd.day}/${cd.month}/${cd.year}` : `1/8/${refYear}` },
+        { ttlMs: 0 }
+      );
       setPressDeltas(rows);
     } catch {
       // ignore
@@ -1233,47 +1278,61 @@ export function App() {
     careerOpenRef.current = Boolean(overview);
     matchSyncSeasonRef.current = getCurrentSeasonLabel();
     if (overview) {
-      refreshInbox();
-      refreshNews();
-      refreshPromises();
-      refreshInjuries();
-      invoke<LiveFixture[]>("sync_career_fixtures_cache", {
-        seasonLabel: getCurrentSeasonLabel(),
-        fixtures: [],
-      })
-        .then(setCachedFixtures)
-        .catch(() => {});
-      const liveCd = liveState?.career_date;
-      const liveCdInt = liveCd ? liveCd.year * 10000 + liveCd.month * 100 + liveCd.day : undefined;
-      invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
-        seasonLabel: liveState?.career_date ? getCurrentSeasonLabel() : "",
-        standings: [],
-        currentDateInt: liveCdInt,
-        userLeagueId: liveState?.user_league_id ?? undefined,
-      })
-        .then((rows) => {
-          setCachedStandings(rows);
+      const hasLiveDate = Boolean(liveState?.in_cm && liveState?.career_date);
+      if (!hasLiveDate) {
+        refreshInbox();
+        refreshNews();
+        refreshPromises();
+        refreshInjuries();
+        refreshMedicalProfiles(liveState?.squad ?? []);
+      }
+      if (!liveState?.standings?.length) {
+        const liveCd = liveState?.career_date;
+        const liveCdInt = liveCd ? liveCd.year * 10000 + liveCd.month * 100 + liveCd.day : undefined;
+        invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
+          seasonLabel: liveState?.career_date ? getCurrentSeasonLabel() : "",
+          standings: [],
+          currentDateInt: liveCdInt,
+          userLeagueId: liveState?.user_league_id ?? undefined,
         })
-        .catch(() => {});
+          .then((rows) => {
+            setCachedStandings(rows);
+            return invoke<LiveFixture[]>("sync_career_fixtures_cache", {
+              seasonLabel: getCurrentSeasonLabel(),
+              fixtures: [],
+            });
+          })
+          .then(setCachedFixtures)
+          .catch(() => {
+            invoke<LiveFixture[]>("sync_career_fixtures_cache", {
+              seasonLabel: getCurrentSeasonLabel(),
+              fixtures: [],
+            })
+              .then(setCachedFixtures)
+              .catch(() => {});
+          });
+      }
 
       const deferTimer = window.setTimeout(() => {
         refreshTalkDeltas();
         refreshPressDeltas();
         refreshTransferHistory();
         refreshPendingTransfers();
-        invoke<PlayedMatchRow[]>("list_played_matches", { seasonLabel: null })
-          .then(setPlayedMatches)
-          .catch(() => setPlayedMatches([]));
+        if (!(liveState?.in_cm && (liveState?.squad?.length ?? 0) > 0)) {
+          invoke<PlayedMatchRow[]>("list_played_matches", { seasonLabel: null })
+            .then(setPlayedMatches)
+            .catch(() => setPlayedMatches([]));
+        }
         invoke<Record<string, { formation_id?: number | null; starters: number[] }>>(
           "sync_team_sheets_cache",
           { teamSheets: {} }
         )
           .then(setCachedTeamSheets)
           .catch(() => {});
-        invoke<SeasonArchiveRow[]>("list_season_archive")
+        invokeCached<SeasonArchiveRow[]>("list_season_archive", undefined, { ttlMs: 30_000 })
           .then(setSeasonArchive)
           .catch(() => setSeasonArchive([]));
-        invoke<string[]>("list_standings_seasons")
+        invokeCached<string[]>("list_standings_seasons", undefined, { ttlMs: 60_000 })
           .then(setHistorySeasons)
           .catch(() => {});
       }, 120);
@@ -1323,25 +1382,32 @@ export function App() {
       setDetailMatchMinutes([]);
       return;
     }
-    invoke<PlayerSeasonHistoryRow[]>("get_player_season_history", {
-      eaPlayerId: detailPlayer.ea_player_id,
-    })
+    invokeCached<PlayerSeasonHistoryRow[]>(
+      "get_player_season_history",
+      { eaPlayerId: detailPlayer.ea_player_id },
+      { ttlMs: 2_000 }
+    )
       .then(setDetailSeasonHistory)
       .catch(() => setDetailSeasonHistory([]));
-    invoke<PlayerCompetitionStatRow[]>("get_player_competition_stats", {
-      eaPlayerId: detailPlayer.ea_player_id,
-    })
+    invokeCached<PlayerCompetitionStatRow[]>(
+      "get_player_competition_stats",
+      { eaPlayerId: detailPlayer.ea_player_id },
+      { ttlMs: 2_000 }
+    )
       .then(setDetailCompStats)
       .catch(() => setDetailCompStats([]));
-    invoke<PlayerMovementRow[]>("list_player_movements", {
-      eaPlayerId: detailPlayer.ea_player_id,
-    })
+    invokeCached<PlayerMovementRow[]>(
+      "list_player_movements",
+      { eaPlayerId: detailPlayer.ea_player_id },
+      { ttlMs: 2_000 }
+    )
       .then(setDetailMovements)
       .catch(() => setDetailMovements([]));
-    invoke<PlayerMatchMinuteRecord[]>("get_player_match_minutes_history", {
-      eaPlayerId: detailPlayer.ea_player_id,
-      seasonLabel: null,
-    })
+    invokeCached<PlayerMatchMinuteRecord[]>(
+      "get_player_match_minutes_history",
+      { eaPlayerId: detailPlayer.ea_player_id, seasonLabel: null },
+      { ttlMs: 2_000 }
+    )
       .then(setDetailMatchMinutes)
       .catch(() => setDetailMatchMinutes([]));
   }, [overview, detailPlayer?.ea_player_id, transferHistory.length, marketRefreshTick, playedMatches.length]);
@@ -1354,7 +1420,9 @@ export function App() {
     const inGameDate = cd ? `${cd.day}/${cd.month}/${cd.year}` : `${refYear}`;
 
     const runSync = async () => {
-      if (liveState.transfer_history?.length) {
+      const heavy = lastSyncedHeavyRef.current;
+      if (liveState.transfer_history?.length && liveState.transfer_history !== heavy.transferHistory) {
+        heavy.transferHistory = liveState.transfer_history;
         try {
           const list = await invoke<ClubTransferHistoryRow[]>("sync_live_transfer_history", {
             items: liveState.transfer_history,
@@ -1368,11 +1436,14 @@ export function App() {
           // ignore
         }
       }
-      if (liveState.squad.length > 0 || (liveState.player_links?.length ?? 0) > 0) {
+      const linksChanged =
+        (liveState.player_links?.length ?? 0) > 0 && liveState.player_links !== heavy.playerLinks;
+      if (liveState.squad.length > 0 || linksChanged) {
+        if (linksChanged) heavy.playerLinks = liveState.player_links;
         try {
           await invoke("sync_live_world_to_db", {
             squad: liveState.squad ?? [],
-            playerLinks: liveState.player_links ?? [],
+            playerLinks: linksChanged ? (liveState.player_links ?? []) : [],
             userTeamId: liveState.user_team_id ?? null,
             seasonLabel,
             inGameDate,
@@ -1381,7 +1452,8 @@ export function App() {
           // ignore
         }
       }
-      if (liveState.all_player_stats?.length) {
+      if (liveState.all_player_stats?.length && liveState.all_player_stats !== heavy.allPlayerStats) {
+        heavy.allPlayerStats = liveState.all_player_stats;
         try {
           await invoke("save_all_players_season_snapshot", {
             entries: liveState.all_player_stats,
@@ -1418,7 +1490,12 @@ export function App() {
         } catch {
           // ignore
         }
-        if (liveState.team_sheets && Object.keys(liveState.team_sheets).length > 0) {
+        if (
+          liveState.team_sheets &&
+          Object.keys(liveState.team_sheets).length > 0 &&
+          liveState.team_sheets !== heavy.teamSheets
+        ) {
+          heavy.teamSheets = liveState.team_sheets;
           try {
             const persistedSheets = await invoke<
               Record<string, { formation_id?: number | null; starters: number[] }>
@@ -1430,7 +1507,8 @@ export function App() {
             // ignore
           }
         }
-        if ((liveState.standings ?? []).length > 0) {
+        if ((liveState.standings ?? []).length > 0 && liveState.standings !== heavy.standings) {
+          heavy.standings = liveState.standings;
           try {
             const cachedSt = await invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
               seasonLabel,
@@ -1444,7 +1522,15 @@ export function App() {
             });
             if (!cancelled && cachedSt.length > 0) {
               setCachedStandings(cachedSt);
-              invoke<string[]>("list_standings_seasons")
+              invoke<LiveFixture[]>("sync_career_fixtures_cache", {
+                seasonLabel,
+                fixtures: [],
+              })
+                .then((fxRows) => {
+                  if (!cancelled && fxRows.length > 0) setCachedFixtures(fxRows);
+                })
+                .catch(() => {});
+              invokeCached<string[]>("list_standings_seasons", undefined, { ttlMs: 60_000 })
                 .then((seasons) => {
                   if (!cancelled) setHistorySeasons(seasons);
                 })
@@ -1598,7 +1684,7 @@ export function App() {
       })
         .then((res) => {
           setPlayerInjuries(res.injuries);
-          refreshMedicalProfiles(liveState.squad ?? []);
+          if (res.medical_profiles?.length) applyMedicalProfiles(res.medical_profiles);
           const activeInjs = res.injuries.filter((i) => i.status === "active");
           if (activeInjs.length > 0 || res.newly_recovered_ids.length > 0) {
             applyInjuryBridgeFitness(activeInjs, res.newly_recovered_ids);
@@ -1633,7 +1719,7 @@ export function App() {
       })
         .then((res) => {
           setPlayerInjuries(res.injuries);
-          refreshMedicalProfiles(liveState.squad ?? []);
+          if (res.medical_profiles?.length) applyMedicalProfiles(res.medical_profiles);
           const activeInjs = res.injuries.filter((i) => i.status === "active");
           if (res.newly_injured_ids.length > 0 || res.newly_recovered_ids.length > 0) {
             const changedSet = new Set(res.newly_injured_ids);
@@ -1648,7 +1734,23 @@ export function App() {
           }
         })
         .catch(() => {});
+      return;
     }
+    // Aunque no haya cambiado el día, sincronizar posibles lesiones nuevas del motor de EA FC 25
+    invoke<InjurySyncResponse>("evaluate_or_simulate_injuries", {
+      squad: liveState.squad ?? [],
+      inGameDate: dateKey,
+      rollNew: false,
+      guaranteeOne: false,
+    })
+      .then((res) => {
+        setPlayerInjuries(res.injuries);
+        if (res.medical_profiles?.length) applyMedicalProfiles(res.medical_profiles);
+        if (res.newly_injured_ids.length > 0 || res.newly_recovered_ids.length > 0) {
+          refreshInbox();
+        }
+      })
+      .catch(() => {});
   }, [overview, liveState?.in_cm, liveState?.career_date?.day, liveState?.career_date?.month, liveState?.career_date?.year, isManagingNationalTeam]);
 
   useEffect(() => {
@@ -1660,12 +1762,6 @@ export function App() {
       .then(setIsDbTeamNational)
       .catch(() => setIsDbTeamNational(false));
   }, [overview, liveState?.user_team_id]);
-
-  useEffect(() => {
-    if (overview && liveState?.squad?.length) {
-      refreshMedicalProfiles(liveState.squad);
-    }
-  }, [overview, liveState?.squad?.length, playerInjuries.length]);
 
   async function handleSimulateInbox() {
     if (isManagingNationalTeam) {
@@ -1857,9 +1953,11 @@ export function App() {
   async function refreshLeagueChampions(lid: number) {
     if (!overview) return;
     try {
-      const rows = await invoke<LeagueChampionRow[]>("list_league_champions", {
-        eaLeagueId: lid,
-      });
+      const rows = await invokeCached<LeagueChampionRow[]>(
+        "list_league_champions",
+        { eaLeagueId: lid },
+        { ttlMs: 60_000 }
+      );
       setLeagueChampions(rows);
     } catch {
       setLeagueChampions([]);
@@ -1884,6 +1982,8 @@ export function App() {
         seasonLabel,
         standings: st,
       });
+      invalidateInvokeCache("list_standings_seasons");
+      invalidateInvokeCache("get_standings_history");
       await refreshStandingsHistory(seasonLabel);
       setNoticeModal({
         tone: "success",
@@ -1933,7 +2033,7 @@ export function App() {
       const u = getCrestUrl(assets, uid);
       if (u) urls.add(u);
     }
-    for (const fx of (liveState?.fixtures ?? cachedFixtures).slice(0, 8)) {
+    for (const fx of selectFixtures(cachedFixtures, liveState?.fixtures).slice(0, 8)) {
       const hu = getCrestUrl(assets, fx.home_team_id);
       const au = getCrestUrl(assets, fx.away_team_id);
       if (hu) urls.add(hu);
@@ -1981,6 +2081,21 @@ export function App() {
       .then((st) => {
         setBridgeStatus(st);
         if (st.last_state) setLiveState(st.last_state);
+        const mr = (st as BridgeStatus & { last_match_result?: Record<string, unknown> | null }).last_match_result;
+        const mrUpd = Number(mr?.updated_at ?? 0);
+        if (mr && mrUpd > 0 && mrUpd !== lastMatchResultUpdatedRef.current && careerOpenRef.current) {
+          lastMatchResultUpdatedRef.current = mrUpd;
+          const payloadDate = mr.career_date as { day: number; month: number; year: number } | undefined;
+          const seasonLabel =
+            matchSyncSeasonRef.current ||
+            seasonLabelFromDate(payloadDate, new Date().getFullYear());
+          invoke<PlayedMatchRow[]>("record_match_result_payload", {
+            seasonLabel,
+            payload: mr,
+          })
+            .then((rows) => setPlayedMatches(rows))
+            .catch(() => {});
+        }
       })
       .catch(() => {});
 
@@ -2024,6 +2139,8 @@ export function App() {
 
     const unlistenMatch = listen<Record<string, unknown>>("bridge:match_result", (ev) => {
       if (!careerOpenRef.current) return;
+      const upd = Number(ev.payload.updated_at ?? 0);
+      if (upd > 0) lastMatchResultUpdatedRef.current = upd;
       const payloadDate = ev.payload.career_date as
         | { day: number; month: number; year: number }
         | undefined;
@@ -2036,6 +2153,25 @@ export function App() {
       })
         .then((rows) => {
           setPlayedMatches(rows);
+          const curDateInt = payloadDate
+            ? payloadDate.year * 10000 + payloadDate.month * 100 + payloadDate.day
+            : undefined;
+          return invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
+            seasonLabel,
+            standings: [],
+            currentDateInt: curDateInt,
+            userLeagueId: undefined,
+          });
+        })
+        .then((stRows) => {
+          if (stRows.length > 0) setCachedStandings(stRows);
+          return invoke<LiveFixture[]>("sync_career_fixtures_cache", {
+            seasonLabel,
+            fixtures: [],
+          });
+        })
+        .then((fxRows) => {
+          if (fxRows.length > 0) setCachedFixtures(fxRows);
         })
         .catch(() => {});
     });
@@ -2094,6 +2230,8 @@ export function App() {
   // Reset de todo el estado ligado a la BD abierta: sin esto, el liveState y
   // las cachés de la carrera anterior contaminan la nueva al abrir otra BD.
   function resetCareerScopedState() {
+    invalidateInvokeCache();
+    clearCareerPrefCache();
     setLiveState(null);
     setCachedFixtures([]);
     setCachedStandings([]);
@@ -2126,33 +2264,57 @@ export function App() {
     lastTeamIdRef.current = null;
     lastInboxCareerDateRef.current = null;
     matchSyncSeasonRef.current = "";
+    playersLoadedRef.current = false;
+    playersQueryRef.current = "";
   }
 
-  async function loadCareerData(gender: 0 | 1 = genderMode) {
-    const [ov, lg, tm, nats, pl, rl] = await Promise.all([
+  async function loadCareerData() {
+    const [ov, nats, rl, st] = await Promise.all([
       invoke<CareerOverview>("get_career_overview"),
-      invoke<LeagueSummary[]>("list_leagues", { gender }),
-      invoke<TeamSummary[]>("list_teams", { leagueId: null, gender }),
-      invoke<string[]>("list_nationalities"),
-      invoke<PlayerRow[]>("list_players", { filter: { gender, limit: 150 } }),
-      invoke<CareerRules>("get_career_rules"),
+      invokeCached<string[]>("list_nationalities", undefined, {
+        ttlMs: 5 * 60_000,
+        persist: true,
+      }),
+      invokeCached<CareerRules>("get_career_rules", undefined, {
+        ttlMs: 5 * 60_000,
+        persist: true,
+      }),
+      // Se pide a la vez que la carga inicial para que overview + liveState
+      // entren en el mismo lote de render y los efectos no hagan una primera
+      // pasada offline seguida de la pasada online (lecturas duplicadas).
+      invoke<BridgeStatus>("get_bridge_status").catch(() => null),
     ]);
     setOverview(ov);
-    // Tras el reset al abrir/crear, recuperar el estado vivo actual del
-    // bridge (si el juego ya había sincronizado) para no quedar sin plantilla.
-    invoke<BridgeStatus>("get_bridge_status")
-      .then((st) => {
-        setBridgeStatus(st);
-        if (st.last_state) setLiveState(st.last_state);
-      })
-      .catch(() => {});
-    setLeagues(lg);
-    setTeams(tm);
+    careerOpenRef.current = true;
+    if (st) {
+      setBridgeStatus(st);
+      if (st.last_state) setLiveState(st.last_state);
+      const mr = (st as BridgeStatus & { last_match_result?: Record<string, unknown> | null }).last_match_result;
+      const mrUpd = Number(mr?.updated_at ?? 0);
+      if (mr && mrUpd > 0 && mrUpd !== lastMatchResultUpdatedRef.current) {
+        lastMatchResultUpdatedRef.current = mrUpd;
+        const payloadDate = mr.career_date as { day: number; month: number; year: number } | undefined;
+        const seasonLabel =
+          matchSyncSeasonRef.current ||
+          seasonLabelFromDate(payloadDate, new Date().getFullYear());
+        invoke<PlayedMatchRow[]>("record_match_result_payload", {
+          seasonLabel,
+          payload: mr,
+        })
+          .then((rows) => setPlayedMatches(rows))
+          .catch(() => {});
+      }
+    }
+    // Las ligas, equipos y jugadores los cargan sus efectos reactivos con
+    // clave de filtros (y caché), evitando lecturas duplicadas al abrir.
     setNationalities(nats);
-    invoke<Array<{ id: number; name: string }>>("list_nationality_options")
+    invokeCached<Array<{ id: number; name: string }>>(
+      "list_nationality_options",
+      undefined,
+      { ttlMs: 5 * 60_000, persist: true }
+    )
       .then(setNationalityOptions)
       .catch(() => {});
-    setPlayers(pl);
     setRules(rl);
   }
 
@@ -2199,6 +2361,28 @@ export function App() {
         action,
         payload,
       });
+      if (action === "sync_state" && careerOpenRef.current) {
+        const sLabel = getCurrentSeasonLabel();
+        const cdNow = liveState?.career_date;
+        const cdInt = cdNow ? cdNow.year * 10000 + cdNow.month * 100 + cdNow.day : undefined;
+        invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
+          seasonLabel: sLabel,
+          standings: [],
+          currentDateInt: cdInt,
+          userLeagueId: liveState?.user_league_id ?? undefined,
+        })
+          .then((stRows) => {
+            if (stRows.length > 0) setCachedStandings(stRows);
+            return invoke<LiveFixture[]>("sync_career_fixtures_cache", {
+              seasonLabel: sLabel,
+              fixtures: [],
+            });
+          })
+          .then((fxRows) => {
+            if (fxRows.length > 0) setCachedFixtures(fxRows);
+          })
+          .catch(() => {});
+      }
       setBridgeFeedback(
         `Orden '${cmd.action}' enviada. Haz clic o navega en EA FC 25 para aplicarla.`
       );
@@ -2334,6 +2518,7 @@ export function App() {
     setRules(nextRules);
     try {
       await invoke("update_career_rules", { rules: nextRules });
+      invalidateInvokeCache("get_career_rules");
       setBridgeFeedback("Reglas de realismo guardadas en SQLite.");
       setNoticeModal({
         tone: "success",
@@ -2943,7 +3128,11 @@ export function App() {
   useEffect(() => {
     if (!overview) return;
     let active = true;
-    invoke<LeagueSummary[]>("list_leagues", { gender: genderMode })
+    invokeCached<LeagueSummary[]>(
+      "list_leagues",
+      { gender: genderMode },
+      { ttlMs: 5 * 60_000, persist: true }
+    )
       .then((res) => {
         if (active) setLeagues(res);
       })
@@ -2956,7 +3145,11 @@ export function App() {
   useEffect(() => {
     if (!overview) return;
     let active = true;
-    invoke<TeamSummary[]>("list_teams", { leagueId: selectedLeague, gender: genderMode })
+    invokeCached<TeamSummary[]>(
+      "list_teams",
+      { leagueId: selectedLeague, gender: genderMode },
+      { ttlMs: 20_000 }
+    )
       .then((res) => {
         if (active) setTeams(res);
       })
@@ -2978,6 +3171,43 @@ export function App() {
         max: toNum(r.max),
       }))
       .filter((f) => f.min !== null || f.max !== null);
+    const queryKey = JSON.stringify([
+      genderMode,
+      search,
+      selectedLeague,
+      selectedTeam,
+      onlyFreeAgents,
+      selectedPositions,
+      selectedNat,
+      minOvr,
+      maxOvr,
+      minPot,
+      maxPot,
+      minAge,
+      maxAge,
+      minSkillMoves,
+      minWeakFoot,
+      preferredFoot,
+      minHeight,
+      maxHeight,
+      minWeight,
+      maxWeight,
+      maxContract,
+      attrRanges,
+      sortBy,
+      refYear,
+    ]);
+    // Fuera de Mercado no se relanza la consulta por cada tick de refresco
+    // (sincronizaciones de partido, fichajes, etc.): los datos ya cargados
+    // siguen siendo válidos para Noticias/Club. Al entrar en Mercado o
+    // cambiar los filtros sí se vuelve a consultar.
+    if (
+      playersLoadedRef.current &&
+      playersQueryRef.current === queryKey &&
+      activeTab !== "market"
+    ) {
+      return;
+    }
 
     const timer = setTimeout(() => {
       invoke<PlayerRow[]>("list_players", {
@@ -3009,12 +3239,17 @@ export function App() {
           limit: 150,
         },
       })
-        .then(setPlayers)
+        .then((res) => {
+          playersLoadedRef.current = true;
+          playersQueryRef.current = queryKey;
+          setPlayers(res);
+        })
         .catch((err) => setError(String(err)));
     }, 150);
     return () => clearTimeout(timer);
   }, [
     overview,
+    activeTab,
     genderMode,
     search,
     selectedLeague,
@@ -3894,7 +4129,26 @@ export function App() {
                     perfFallback
                   );
 
-                  const scoped = getClubScopedStats(liveDetail);
+                  const scopedLive = getClubScopedStats(liveDetail);
+                  // Datos persistidos en la BD (se reconstruyen desde los partidos guardados):
+                  // nunca mostramos menos que lo ya almacenado aunque el bridge vaya por detrás.
+                  const dbCurRows = detailCompStats.filter(
+                    (r) =>
+                      r.season_label === getCurrentSeasonLabel() &&
+                      r.ea_team_id === (liveState?.user_team_id ?? r.ea_team_id) &&
+                      r.apps > 0
+                  );
+                  const dbSum = (f: (r: PlayerCompetitionStatRow) => number) =>
+                    dbCurRows.reduce((s, r) => s + f(r), 0);
+                  const scoped = {
+                    ...scopedLive,
+                    apps: Math.max(scopedLive.apps, dbSum((r) => r.apps)),
+                    minutes: Math.max(scopedLive.minutes ?? 0, dbSum((r) => r.minutes_played)),
+                    goals: Math.max(scopedLive.goals, dbSum((r) => r.goals)),
+                    assists: Math.max(scopedLive.assists, dbSum((r) => r.assists)),
+                    yellowCards: Math.max(scopedLive.yellowCards, dbSum((r) => r.yellow_cards)),
+                    redCards: Math.max(scopedLive.redCards, dbSum((r) => r.red_cards)),
+                  };
                   const rawComps = liveDetail.comp_stats ?? [];
                   const hasNonZeroComp = rawComps.some((c) => c.apps > 0);
                   const nonZeroComps = rawComps.filter((c) => !hasNonZeroComp || c.apps > 0);
@@ -3945,7 +4199,7 @@ export function App() {
                     }
                   }
 
-                  const compRows = (() => {
+                  const compRowsLive = (() => {
                     if (scoped.apps <= 0) return [];
                     if (nonZeroComps.length === 0) {
                       return [
@@ -4015,6 +4269,37 @@ export function App() {
                             : c.goals * 0.85 + c.assists * 0.22 + c.apps * 0.1,
                       };
                     });
+                  })();
+
+                  // Fusionar con lo persistido por competición (BD) para no perder partidos recientes
+                  const compRows = (() => {
+                    const out = compRowsLive.map((c) => ({ ...c }));
+                    for (const d of dbCurRows) {
+                      const row = out.find((c) => c.comp_name === d.league_name);
+                      if (row) {
+                        row.apps = Math.max(row.apps, d.apps);
+                        row.goals = Math.max(row.goals, d.goals);
+                        row.assists = Math.max(row.assists, d.assists);
+                        row.yellow_cards = Math.max(row.yellow_cards, d.yellow_cards);
+                        row.red_cards = Math.max(row.red_cards, d.red_cards);
+                        if (d.minutes_played > (row.minutes_played ?? 0)) row.minutes_played = d.minutes_played;
+                        if (d.avg_rating > 0 && d.apps >= row.apps) row.avg_rating = d.avg_rating;
+                        row.xg = Math.max(row.xg, d.xg);
+                      } else {
+                        out.push({
+                          comp_name: d.league_name,
+                          apps: d.apps,
+                          minutes_played: d.minutes_played,
+                          goals: d.goals,
+                          assists: d.assists,
+                          avg_rating: d.avg_rating > 0 ? d.avg_rating : null,
+                          yellow_cards: d.yellow_cards,
+                          red_cards: d.red_cards,
+                          xg: d.xg,
+                        });
+                      }
+                    }
+                    return out;
                   })();
 
                   return (
@@ -6498,6 +6783,7 @@ export function App() {
                         trophies: (liveState?.comp_progress ?? []).filter((c) => c.won_trophy).map((c) => c.comp_name).join(", "),
                       }});
                       setSeasonArchive(rows);
+                      invalidateInvokeCache("list_season_archive");
                       setNoticeModal({ tone: "success", title: "Temporada archivada", message: `Archivo actualizado para ${getCurrentSeasonLabel()}.` });
                     } catch (err) { setNoticeModal({ tone: "error", title: "No se pudo archivar", message: String(err) }); }
                   }}>Archivar temporada actual</button>
@@ -13715,16 +14001,62 @@ export function App() {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="match-detail-header">
-                <div>
+                <div style={{ flex: 1 }}>
                   <span className="notice-badge">{pm.comp_name}</span>
-                  <h3 style={{ margin: "6px 0 2px" }}>
-                    {hasValidTeams
-                      ? hasScore
-                        ? `${pm.home_team_name} ${homeScore} - ${awayScore} ${pm.away_team_name}`
-                        : `${pm.home_team_name} vs ${pm.away_team_name}`
-                      : `${pm.user_team_name || "Mi Club"} ${hasScore ? `${pm.user_goals} - ${pm.opp_goals}` : "· Partido disputado"}`}
-                  </h3>
-                  <small className="muted">
+                  {(() => {
+                    // Resolver escudos por nombre de club desde clasificaciones y calendario en caché
+                    const norm = (s: string) => s.trim().toLowerCase();
+                    const idByName = new Map<string, number>();
+                    for (const lg of cachedStandings) {
+                      for (const t of lg.teams) idByName.set(norm(t.name), t.team_id);
+                    }
+                    for (const fx of cachedFixtures) {
+                      idByName.set(norm(fx.home_name), fx.home_team_id);
+                      idByName.set(norm(fx.away_name), fx.away_team_id);
+                    }
+                    const homeName = (hasValidTeams ? pm.home_team_name : pm.user_team_name) || "Mi Club";
+                    const awayName = hasValidTeams ? pm.away_team_name : "";
+                    const homeCrest = getCrestUrl(assets, idByName.get(norm(homeName)));
+                    const awayCrest = awayName ? getCrestUrl(assets, idByName.get(norm(awayName))) : null;
+                    const crestBox = (url: string | null | undefined, name: string) =>
+                      url ? (
+                        <img className="scoreboard-crest" src={url} alt={name} />
+                      ) : (
+                        <span className="scoreboard-crest scoreboard-crest-fallback">
+                          {name.slice(0, 2).toUpperCase()}
+                        </span>
+                      );
+                    return (
+                      <div className="match-scoreboard">
+                        <div className="scoreboard-team">
+                          {crestBox(homeCrest, homeName)}
+                          <strong>{homeName}</strong>
+                        </div>
+                        <div className="scoreboard-score">
+                          {hasScore ? (
+                            <>
+                              <span>{hasValidTeams ? homeScore : pm.user_goals}</span>
+                              <em>-</em>
+                              <span>{hasValidTeams ? awayScore : pm.opp_goals}</span>
+                            </>
+                          ) : (
+                            <span style={{ fontSize: "1rem" }}>vs</span>
+                          )}
+                        </div>
+                        <div className="scoreboard-team">
+                          {awayName ? (
+                            <>
+                              {crestBox(awayCrest, awayName)}
+                              <strong>{awayName}</strong>
+                            </>
+                          ) : (
+                            <strong className="muted">Rival</strong>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  <small className="muted" style={{ display: "block", textAlign: "center" }}>
                     Fecha: {pm.match_date} · Temporada {pm.season_label}
                   </small>
                 </div>
@@ -14080,8 +14412,21 @@ export function App() {
               jersey: em.isOwnSquad && em.jersey >= 1 && em.jersey <= 99 ? Math.round(em.jersey) : null,
               wage: em.isOwnSquad && em.wage > 0 ? Math.round(em.wage) : null,
             });
+            const nameChanged =
+              em.firstName.trim() !== (em.player.first_name ?? "").trim() ||
+              em.lastName.trim() !== (em.player.last_name ?? "").trim() ||
+              em.commonName.trim() !== (em.player.common_name ?? "").trim() ||
+              em.jerseyName.trim() !== (em.player.jersey_name ?? "").trim();
             setMarketRefreshTick((t) => t + 1);
             setEditPlayerModal(null);
+            if (nameChanged) {
+              setNoticeModal({
+                tone: "success",
+                title: "Nombre guardado en EA FC 25",
+                message:
+                  "Nombre aplicado en EA FC 25 (tabla editedplayernames). Guarda y recarga la partida para que aparezca en el juego.",
+              });
+            }
           } catch (err) {
             setEditPlayerModal((prev) => (prev ? { ...prev, saving: false } : null));
             setNoticeModal({
