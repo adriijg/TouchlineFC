@@ -7875,7 +7875,30 @@ fn sync_bg_mem_and_reconcile_db(
             });
 
             let prev_sum_pld: i64 = entry.1.teams.iter().map(|t| t.played).sum();
-            if entry.1.is_simulated || entry.0 == 0 || st_sum_pld >= prev_sum_pld {
+            let prev_len = entry.1.teams.len();
+            // Si un bloque VT_B devuelve 19 de 20 filas (p. ej. 1 slot centinela), fusionar por team_id
+            // para no perder nunca al club que faltaba en la lectura.
+            let is_partial_update = !entry.1.teams.is_empty()
+                && st.teams.len() < prev_len
+                && prev_len.abs_diff(st.teams.len()) <= 2;
+            let should_apply = entry.1.is_simulated
+                || entry.0 == 0
+                || st_sum_pld >= prev_sum_pld
+                || (is_partial_update
+                    && st
+                        .teams
+                        .iter()
+                        .map(|r| r.played)
+                        .max()
+                        .unwrap_or(0)
+                        >= entry
+                            .1
+                            .teams
+                            .iter()
+                            .map(|t| t.played)
+                            .max()
+                            .unwrap_or(0));
+            if should_apply {
                 let prev_names: HashMap<i64, String> = entry
                     .1
                     .teams
@@ -7907,6 +7930,14 @@ fn sync_bg_mem_and_reconcile_db(
                         }
                     })
                     .collect();
+                if is_partial_update {
+                    let seen: HashSet<i64> = new_teams.iter().map(|t| t.team_id).collect();
+                    for prev_t in &entry.1.teams {
+                        if !seen.contains(&prev_t.team_id) {
+                            new_teams.push(prev_t.clone());
+                        }
+                    }
+                }
                 new_teams.sort_by(|a, b| {
                     b.pts
                         .cmp(&a.pts)
@@ -8377,10 +8408,11 @@ pub async fn sync_live_standings_cache(
         existing_rows
             .iter()
             .filter(|(lid, has_real, lg)| {
+                // Basta con tener puntos reales de EA (sin exigir fixtures/goleadores) para no pisar
+                // nunca una clasificación capturada en memoria con una simulación.
                 let has_complete_real = !lg.is_simulated
                     && *has_real == 1
-                    && lg.teams.iter().any(|t| t.pts > 0)
-                    && (!lg.fixtures.is_empty() || !lg.leaders.scorers.is_empty());
+                    && lg.teams.iter().any(|t| t.pts > 0);
                 !lg.is_women
                     && Some(*lid) != user_league_id
                     && !matches!(*lid, 223 | 224 | 225 | 1003 | 1014)
@@ -8474,7 +8506,7 @@ pub async fn sync_live_standings_cache(
                     saved_at = datetime('now')",
             )?;
             for (lid, lg) in &to_simulate {
-                let sim_teams: Vec<SimTeamInput> = lg
+                let mut sim_teams: Vec<SimTeamInput> = lg
                     .teams
                     .iter()
                     .map(|t| SimTeamInput {
@@ -8484,6 +8516,9 @@ pub async fn sync_live_standings_cache(
                         players: players_by_team.get(&t.team_id).cloned().unwrap_or_default(),
                     })
                     .collect();
+                // Ordenar por ea_team_id para que el calendario simulado sea 100 % determinista
+                // y la clasificación no cambie de líder en cada sincronización.
+                sim_teams.sort_by_key(|t| t.ea_team_id);
                 if let Some(sim_res) = simulate_league_with_stats(
                     *lid,
                     &lg.league_name,
@@ -13216,6 +13251,9 @@ mod tests {
             game_injured: false,
             game_injury_type: None,
             game_recovery_days: None,
+            game_suspended: false,
+            game_suspension_games: None,
+            game_suspension_comp: None,
             age: None,
         }];
         let seeded = sync_played_matches_from_state_inner(

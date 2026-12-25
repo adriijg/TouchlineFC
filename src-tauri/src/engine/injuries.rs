@@ -632,6 +632,9 @@ mod tests {
             game_injured: false,
             game_injury_type: None,
             game_recovery_days: None,
+            game_suspended: false,
+            game_suspension_games: None,
+            game_suspension_comp: None,
             age: None,
         }
     }

@@ -71,13 +71,16 @@ mod win {
     // RVAs verificadas sobre FC25.exe (LE v25.4.1)
     const RVA_TOURNAMENT_VTABLE: u64 = 0x0B55_79B0;
     const RVA_STAGE_VTABLE: u64 = 0x0B55_79C0;
+    // Vtable de fila de clasificación (VT_B): aparece también en bloques en caché sin TournamentStage
+    // cuando EA carga bajo demanda otras ligas en «Otras ligas».
+    const RVA_ROW_VTABLE_B: u64 = 0x0A11_F630;
     const STAGE_TEAM_STRIDE: usize = 0xA0;
     const INJURY_SLOT_STRIDE: usize = 20;
     const INJURY_ARRAY_SLOTS: usize = 256;
     // Array permanente de estado de jugadores (fitness/lesión) en FC25.exe: stride 24 bytes
     const STATUS_SLOT_STRIDE: usize = 24;
     const STATUS_ARRAY_SCAN_SLOTS: usize = 64;
-    const SCAN_COOLDOWN: Duration = Duration::from_secs(45);
+    const SCAN_COOLDOWN: Duration = Duration::from_secs(10);
     const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
     // Centinela de slot vacío de lesión en FC25.exe: (-1, -1, 20080101, 20080101, 0)
@@ -155,11 +158,18 @@ mod win {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct VtBBlockAddr {
+        start_addr: u64,
+        slot_count: usize,
+    }
+
     #[derive(Default)]
     struct StageAddrCache {
         pid: u32,
         game_base: u64,
         stage_addrs: Vec<u64>,
+        vt_b_blocks: Vec<VtBBlockAddr>,
         injury_arr_addr: Option<u64>,
         status_arr_addr: Option<u64>,
         last_scan_finished: Option<Instant>,
@@ -247,6 +257,108 @@ mod win {
 
     fn read_u64_at(buf: &[u8], off: usize) -> u64 {
         u64::from_le_bytes(buf[off..off + 8].try_into().unwrap_or([0; 8]))
+    }
+
+    /// Parsea una fila de clasificación de 0xA0 bytes si su vtable y estadísticas son coherentes.
+    fn parse_team_row(raw_rows: &[u8], base: usize, expected_row_vt: Option<u64>, game_base: u64) -> Option<BgStageTeamRow> {
+        if base + STAGE_TEAM_STRIDE > raw_rows.len() {
+            return None;
+        }
+        let tid = read_i32_at(raw_rows, base + 0x04) as i64;
+        if tid <= 0 || tid >= 500_000 {
+            return None;
+        }
+        let pts = read_i32_at(raw_rows, base + 0x68) as i64;
+        let row_vt = read_u64_at(raw_rows, base + 0x70);
+        if let Some(exp) = expected_row_vt {
+            if row_vt != exp {
+                return None;
+            }
+        } else if row_vt < game_base || row_vt > game_base + 0x1800_0000 {
+            return None;
+        }
+        let hw = read_i32_at(raw_rows, base + 0x78) as i64;
+        let hd = read_i32_at(raw_rows, base + 0x7C) as i64;
+        let hl = read_i32_at(raw_rows, base + 0x80) as i64;
+        let hgf = read_i32_at(raw_rows, base + 0x84) as i64;
+        let hga = read_i32_at(raw_rows, base + 0x88) as i64;
+        let aw = read_i32_at(raw_rows, base + 0x8C) as i64;
+        let ad = read_i32_at(raw_rows, base + 0x90) as i64;
+        let al = read_i32_at(raw_rows, base + 0x94) as i64;
+        let agf = read_i32_at(raw_rows, base + 0x98) as i64;
+        let aga = read_i32_at(raw_rows, base + 0x9C) as i64;
+
+        if [hw, hd, hl, hgf, hga, aw, ad, al, agf, aga]
+            .iter()
+            .any(|&v| !(0..=250).contains(&v))
+        {
+            return None;
+        }
+        let won = hw + aw;
+        let drawn = hd + ad;
+        let lost = hl + al;
+        let played = won + drawn + lost;
+        if played > 60 {
+            return None;
+        }
+        let expected_pts = won * 3 + drawn;
+        if pts < -15 || pts > expected_pts {
+            return None;
+        }
+        let gf = hgf + agf;
+        let ga = hga + aga;
+        Some(BgStageTeamRow {
+            team_id: tid,
+            played,
+            won,
+            drawn,
+            lost,
+            gf,
+            ga,
+            gd: gf - ga,
+            pts,
+        })
+    }
+
+    /// Lee un bloque contiguo de filas VT_B ya localizado en heap (sin depender de TournamentStage).
+    fn parse_vt_b_block_at(h: Handle, game_base: u64, block: VtBBlockAddr) -> Option<BgTournamentStage> {
+        if !(8..=64).contains(&block.slot_count) {
+            return None;
+        }
+        let expected_vt_b = game_base.wrapping_add(RVA_ROW_VTABLE_B);
+        let mut raw_rows = vec![0u8; block.slot_count * STAGE_TEAM_STRIDE];
+        if !read_bytes(h, block.start_addr, &mut raw_rows) {
+            return None;
+        }
+        let mut teams = Vec::with_capacity(block.slot_count);
+        let mut seen_tids = HashSet::with_capacity(block.slot_count);
+        let mut any_played = false;
+        for idx in 0..block.slot_count {
+            if let Some(row) = parse_team_row(&raw_rows, idx * STAGE_TEAM_STRIDE, Some(expected_vt_b), game_base) {
+                if seen_tids.insert(row.team_id) {
+                    if row.played > 0 {
+                        any_played = true;
+                    }
+                    teams.push(row);
+                }
+            }
+        }
+        if teams.len() < 8 || !any_played {
+            return None;
+        }
+        teams.sort_by(|a, b| {
+            b.pts
+                .cmp(&a.pts)
+                .then_with(|| b.gd.cmp(&a.gd))
+                .then_with(|| b.gf.cmp(&a.gf))
+                .then_with(|| a.team_id.cmp(&b.team_id))
+        });
+        Some(BgTournamentStage {
+            stage_obj_id: -1,
+            league_id_hint: None,
+            comp_obj_id_hint: None,
+            teams,
+        })
     }
 
     fn parse_stage_at(h: Handle, game_base: u64, stage_addr: u64) -> Option<BgTournamentStage> {
@@ -559,9 +671,11 @@ mod win {
     fn scan_stage_addresses_fast(
         h: Handle,
         game_base: u64,
-    ) -> (Vec<u64>, Option<u64>, Option<u64>, usize) {
+    ) -> (Vec<u64>, Vec<VtBBlockAddr>, Option<u64>, Option<u64>, usize) {
         let target_vt = game_base.wrapping_add(RVA_STAGE_VTABLE);
         let pat = target_vt.to_le_bytes();
+        let target_vt_b = game_base.wrapping_add(RVA_ROW_VTABLE_B);
+        let pat_b = target_vt_b.to_le_bytes();
         // Patrón de 40 bytes (2 slots vacíos consecutivos) para localizar el array de lesiones
         let mut inj_pat = [0u8; 40];
         inj_pat[..20].copy_from_slice(&EMPTY_INJURY_SLOT);
@@ -577,6 +691,7 @@ mod win {
         // Los heaps de objetos C++ de Frostbite viven por debajo de 0x80_0000_0000 (512 GB)
         let max_addr: usize = 0x80_0000_0000;
         let mut found = Vec::new();
+        let mut vt_b_row_addrs: Vec<u64> = Vec::new();
         let mut found_inj_arr: Option<u64> = None;
         let mut found_status_arr: Option<u64> = None;
         let mut total_mb_read = 0usize;
@@ -622,8 +737,8 @@ mod win {
                     if ok != 0 && read >= 0x40 {
                         total_mb_read += read;
                         let slice = &chunk_buf[..read];
-                        // Todos los TournamentStage están alineados a 0x40 bytes en el allocator de Frostbite;
-                        // comprobamos cada 16 bytes por seguridad (2x más rápido que cada 8).
+                        // Todos los TournamentStage y las filas VT_B están alineados a 16 bytes
+                        // en el allocator de Frostbite; aprovechamos la misma pasada sobre el bloque.
                         let mut pos = 0usize;
                         let end = slice.len() - 8;
                         while pos <= end {
@@ -642,6 +757,19 @@ mod win {
                                     if (8..=64).contains(&nt) && ap > 0x10000 && ap < 0x7FFF_FFFF_FFFF {
                                         found.push(candidate);
                                     }
+                                }
+                            } else if slice[pos] == pat_b[0]
+                                && slice[pos + 1] == pat_b[1]
+                                && slice[pos + 2] == pat_b[2]
+                                && slice[pos..pos + 8] == pat_b
+                                && pos >= 0x70
+                                && pos + 0x30 <= slice.len()
+                            {
+                                let row_base = pos - 0x70;
+                                if parse_team_row(slice, row_base, Some(target_vt_b), game_base)
+                                    .is_some()
+                                {
+                                    vt_b_row_addrs.push((sub_base + row_base) as u64);
                                 }
                             }
                             pos += 16;
@@ -699,7 +827,46 @@ mod win {
             }
             addr = next_addr;
         }
-        (found, found_inj_arr, found_status_arr, total_mb_read / (1024 * 1024))
+
+        // Agrupar filas VT_B en bloques contiguos (tolerando un hueco de 1 fila centinela).
+        vt_b_row_addrs.sort_unstable();
+        vt_b_row_addrs.dedup();
+        let mut vt_b_blocks: Vec<VtBBlockAddr> = Vec::new();
+        let mut cur_start = 0u64;
+        let mut cur_end = 0u64;
+        let mut cur_rows = 0usize;
+        for row_addr in vt_b_row_addrs {
+            if cur_rows == 0 {
+                cur_start = row_addr;
+                cur_end = row_addr;
+                cur_rows = 1;
+            } else if row_addr <= cur_end + (STAGE_TEAM_STRIDE as u64) * 2
+                && (row_addr - cur_start) / (STAGE_TEAM_STRIDE as u64) < 64
+            {
+                cur_end = row_addr;
+                cur_rows += 1;
+            } else {
+                if cur_rows >= 8 {
+                    let slot_count = ((cur_end - cur_start) / (STAGE_TEAM_STRIDE as u64)) as usize + 1;
+                    vt_b_blocks.push(VtBBlockAddr {
+                        start_addr: cur_start,
+                        slot_count: slot_count.min(64),
+                    });
+                }
+                cur_start = row_addr;
+                cur_end = row_addr;
+                cur_rows = 1;
+            }
+        }
+        if cur_rows >= 8 {
+            let slot_count = ((cur_end - cur_start) / (STAGE_TEAM_STRIDE as u64)) as usize + 1;
+            vt_b_blocks.push(VtBBlockAddr {
+                start_addr: cur_start,
+                slot_count: slot_count.min(64),
+            });
+        }
+
+        (found, vt_b_blocks, found_inj_arr, found_status_arr, total_mb_read / (1024 * 1024))
     }
 
     fn spawn_background_scan_if_needed(pid: u32, game_base: u64) {
@@ -714,13 +881,14 @@ mod win {
             let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
             if !h.is_null() {
                 let _guard = HandleGuard(h);
-                let (addrs, inj_arr, status_arr, mb) = scan_stage_addresses_fast(h, game_base);
+                let (addrs, vt_b_blocks, inj_arr, status_arr, mb) = scan_stage_addresses_fast(h, game_base);
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 crate::logger::info(
                     "fc25_mem",
                     format!(
-                        "background scan PID={pid} base=0x{game_base:x}: {} candidate stages, injury_arr={}, status_arr={} across {mb} MB RW heap in {ms:.1} ms",
+                        "background scan PID={pid} base=0x{game_base:x}: {} candidate stages, {} VT_B blocks, injury_arr={}, status_arr={} across {mb} MB RW heap in {ms:.1} ms",
                         addrs.len(),
+                        vt_b_blocks.len(),
                         inj_arr.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_string()),
                         status_arr.map(|a| format!("0x{a:x}")).unwrap_or_else(|| "none".to_string()),
                     ),
@@ -729,6 +897,7 @@ mod win {
                     guard.pid = pid;
                     guard.game_base = game_base;
                     guard.stage_addrs = addrs;
+                    guard.vt_b_blocks = vt_b_blocks;
                     if inj_arr.is_some() {
                         guard.injury_arr_addr = inj_arr;
                     }
@@ -755,16 +924,16 @@ mod win {
             return Vec::new();
         };
 
-        let (cached_addrs, needs_bg_scan) = {
+        let (cached_addrs, cached_vt_b, needs_bg_scan) = {
             let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-            if guard.pid != pid || guard.game_base != game_base || guard.stage_addrs.is_empty() {
-                (Vec::new(), true)
+            if guard.pid != pid || guard.game_base != game_base || (guard.stage_addrs.is_empty() && guard.vt_b_blocks.is_empty()) {
+                (Vec::new(), Vec::new(), true)
             } else {
                 let expired = guard
                     .last_scan_finished
                     .map(|t| t.elapsed() >= SCAN_COOLDOWN)
                     .unwrap_or(true);
-                (guard.stage_addrs.clone(), expired)
+                (guard.stage_addrs.clone(), guard.vt_b_blocks.clone(), expired)
             }
         };
 
@@ -774,9 +943,15 @@ mod win {
                 stages.push(st);
             }
         }
+        for block in &cached_vt_b {
+            if let Some(st) = parse_vt_b_block_at(h, game_base, *block) {
+                stages.push(st);
+            }
+        }
 
-        // Si no había caché todavía o expiró el cooldown y faltan etapas principales, escanear en segundo plano SIN bloquear
-        if cached_addrs.is_empty() || (needs_bg_scan && stages.len() < 2) {
+        // Si no había caché todavía o expiró el cooldown, re-escanear en segundo plano SIN bloquear
+        // para detectar cualquier nueva liga que el usuario haya abierto en «Otras ligas».
+        if (cached_addrs.is_empty() && cached_vt_b.is_empty()) || needs_bg_scan {
             spawn_background_scan_if_needed(pid, game_base);
         }
 
@@ -785,14 +960,16 @@ mod win {
             let st_tids: HashSet<i64> = st.teams.iter().map(|t| t.team_id).collect();
             let st_max_pld = st.teams.iter().map(|t| t.played).max().unwrap_or(0);
             if let Some(existing) = unique.iter_mut().find(|u| {
-                u.teams.len() == st.teams.len()
+                u.teams.len().abs_diff(st.teams.len()) <= 2
                     && u.teams.iter().filter(|t| st_tids.contains(&t.team_id)).count() * 4
-                        >= st.teams.len() * 3
+                        >= st.teams.len().min(u.teams.len()) * 3
             }) {
                 let ex_max_pld = existing.teams.iter().map(|t| t.played).max().unwrap_or(0);
-                if st_max_pld > ex_max_pld
-                    || (existing.league_id_hint.is_none() && st.league_id_hint.is_some())
-                {
+                let replace = st_max_pld > ex_max_pld
+                    || (st_max_pld == ex_max_pld
+                        && (st.teams.len() > existing.teams.len()
+                            || (existing.league_id_hint.is_none() && st.league_id_hint.is_some())));
+                if replace {
                     *existing = st;
                 }
             } else {

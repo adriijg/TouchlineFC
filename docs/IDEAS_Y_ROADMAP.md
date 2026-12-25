@@ -173,3 +173,14 @@ Sección dedicada al legado completo de tu partida:
 - [x] **Noticias con criterio:** hitos menores solo de tu club, otros equipos solo 25+ goles; liderato solo tu liga/grandes ligas, cambio real y espaciamiento mínimo; derbis de tus partidos destacan. Arte por defecto SVG/CSS por tipo, sin hotlinks; estructura `payload_json.image_url` lista para fotos futuras.
 - [x] **Navegación:** Ojeo dentro de Fichajes y Academia dentro de Plantilla como subpáginas; Academia UI con cantera real de EA, sin reintroducir simulación de canteranos en la interfaz (motor simulado antiguo inerte en backend).
 - [ ] **Misión técnica — captura de datos de partido:** investigar con el escáner RAM de `develop` (u otra fuente real) posesión, tiros, tiros a puerta y minuto de gol/eventos; al capturarlos, guardarlos en BD asociados al partido (`match_detail`/`match_events`) y mostrar histórico de partidos anteriores. Sin datos inventados mientras no exista captura.
+
+---
+
+## Próximas implementaciones (2026-12-26)
+
+- [~] **Lectura de otras ligas en segundo plano (`TournamentStage` + `VT_B`):** el barrido completo de los 7,6 GB RW de `FC25.exe` y la revisión de las librerías de Live Editor v25.4.1 confirmaron que EA aplica *lazy loading* real (las ligas no abiertas en *Otras ligas* no existen en RAM). De momento queda implementado el **modelo híbrido seguro**:
+  - `LALIGA EA SPORTS`, `UEFA Champions League` y lesiones se leen automáticamente en segundo plano.
+  - Cualquier liga abierta en *Otras ligas* se captura automáticamente vía `VT_B` (`RVA 0x0A11_F630`, *stride* `0xA0`, `SCAN_COOLDOWN = 10 s`), con fusión parcial por `team_id`, y se fija como real (`sim=False`) en SQLite.
+  - El resto se simula de forma **determinista** (ordenando `sim_teams` por `ea_team_id`) para que no cambien de líder en cada sincronización.
+  - `[ ]` **Pendiente a futuro (alta complejidad):** investigar si es posible forzar la carga/simulación de otras ligas sin abrir *Otras ligas* únicamente si apareciese una API segura (sin inyección C++ frágil ni riesgo de crash/corrupción).
+- [ ] **Cuadros eliminatorios UEFA (UCL / UEL / UECL):** generar cuadros de Play-offs (9.º–24.º), Octavos, Cuartos, Semifinales y Final a partir de febrero cuando avance la fecha de la partida, con registro automático del campeón en `league_champions`.
