@@ -497,6 +497,12 @@ export interface LiveSquadPlayer {
   age?: number | null;
   morale?: LivePlayerMorale | null;
   comp_stats?: LiveCompStat[];
+  game_injured?: boolean;
+  game_injury_type?: number | null;
+  game_recovery_days?: number | null;
+  game_suspended?: boolean;
+  game_suspension_games?: number | null;
+  game_suspension_comp?: string | null;
 }
 
 export interface LiveYouthPlayer {
@@ -682,6 +688,7 @@ export interface PlayedMatchPlayerRow {
   rating: number | null;
   is_motm: boolean;
   is_starter?: boolean;
+  team_side?: string;
 }
 
 export interface PlayedMatchRow {

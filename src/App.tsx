@@ -8084,6 +8084,21 @@ export function App() {
                                 +
                               </span>
                             )}
+                            {p.game_suspended && (
+                              <span
+                                className="card-rect is-red"
+                                style={{ flexShrink: 0 }}
+                                title={[
+                                  "Sancionado",
+                                  p.game_suspension_comp || null,
+                                  p.game_suspension_games
+                                    ? `(${p.game_suspension_games} partido${p.game_suspension_games > 1 ? "s" : ""})`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              />
+                            )}
                             {flag && <img src={flag} alt="" className="flag-icon" />}
                           </div>
                         </td>
@@ -8179,6 +8194,33 @@ export function App() {
                                         : inj.severity === "knock"
                                           ? `Tocado ~${inj.fitness_impact}%`
                                           : `Lesionado (${inj.remaining_days}d)`}
+                                    </span>
+                                  )}
+                                  {p.game_suspended && (
+                                    <span
+                                      className="squad-status-pill"
+                                      style={{
+                                        background: "rgba(239, 68, 68, 0.18)",
+                                        borderColor: "rgba(239, 68, 68, 0.55)",
+                                        color: "#f87171",
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                        gap: 4,
+                                      }}
+                                      title={[
+                                        "Sancionado en EA FC 25",
+                                        p.game_suspension_comp || null,
+                                        p.game_suspension_games
+                                          ? `(${p.game_suspension_games} partido${p.game_suspension_games > 1 ? "s" : ""})`
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · ")}
+                                    >
+                                      <span className="card-rect is-red" style={{ width: 7, height: 10 }} />
+                                      {p.game_suspension_games
+                                        ? `Sancionado (${p.game_suspension_games}p)`
+                                        : "Sancionado"}
                                     </span>
                                   )}
                                   {pt && (
@@ -13879,9 +13921,8 @@ export function App() {
         const pm = selectedPlayedMatch;
         const hasScore = pm.user_goals !== null && pm.opp_goals !== null;
         const isBackfill = pm.source === "pmrh_backfill";
-        const scorers = pm.players.filter((p) => p.goals > 0);
-        const assisters = pm.players.filter((p) => p.assists > 0);
-        const cards = pm.players.filter((p) => p.yellow_cards > 0 || p.red_cards > 0);
+        const userPlayers = pm.players.filter((p) => p.team_side !== "opp");
+        const oppPlayers = pm.players.filter((p) => p.team_side === "opp");
         const motmPlayer = pm.players.find((p) => p.is_motm);
 
         // Orden exacto pedido: portero, lateral derecho, defensas, lateral izquierdo,
@@ -13904,18 +13945,18 @@ export function App() {
             default: return 99;
           }
         };
-        const hasExplicitStarters = pm.players.some((p) => p.is_starter);
+        const hasExplicitStarters = userPlayers.some((p) => p.is_starter);
         let starters: typeof pm.players = [];
         let bench: typeof pm.players = [];
         if (hasExplicitStarters) {
-          starters = pm.players
+          starters = userPlayers
             .filter((p) => p.is_starter)
             .sort((a, b) => tacticalRoleOrder(a.position_id) - tacticalRoleOrder(b.position_id));
-          bench = pm.players
+          bench = userPlayers
             .filter((p) => !p.is_starter)
             .sort((a, b) => tacticalRoleOrder(a.position_id) - tacticalRoleOrder(b.position_id));
         } else {
-          const sortedByMins = [...pm.players].sort((a, b) => {
+          const sortedByMins = [...userPlayers].sort((a, b) => {
             if (a.position_id === 0 && b.position_id !== 0) return -1;
             if (b.position_id === 0 && a.position_id !== 0) return 1;
             if (b.minutes_played !== a.minutes_played) return b.minutes_played - a.minutes_played;
@@ -13925,7 +13966,7 @@ export function App() {
             .slice(0, 11)
             .sort((a, b) => tacticalRoleOrder(a.position_id) - tacticalRoleOrder(b.position_id));
           const starterIds = new Set(starters.map((s) => s.ea_player_id));
-          bench = pm.players
+          bench = userPlayers
             .filter((p) => !starterIds.has(p.ea_player_id))
             .sort((a, b) => tacticalRoleOrder(a.position_id) - tacticalRoleOrder(b.position_id));
         }
@@ -13991,6 +14032,133 @@ export function App() {
           pm.away_team_name !== "Historial de minutos" &&
           pm.away_team_name !== "Rival";
 
+        const renderCardRects = (yc: number, rc: number) => {
+          if (yc <= 0 && rc <= 0) return null;
+          if (yc >= 2 && rc >= 1) {
+            return (
+              <span className="card-icon-group" title="Doble amarilla y roja">
+                <span className="card-rect is-yellow is-stacked-1" />
+                <span className="card-rect is-yellow is-stacked-2" />
+                <span className="card-rect is-red is-stacked-3" />
+              </span>
+            );
+          }
+          return (
+            <span
+              className="card-icon-group"
+              title={[yc > 0 ? `${yc} amarilla${yc > 1 ? "s" : ""}` : "", rc > 0 ? `${rc} roja${rc > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ")}
+            >
+              {Array.from({ length: Math.min(yc, 2) }).map((_, i) => (
+                <span key={`y-${i}`} className="card-rect is-yellow" />
+              ))}
+              {Array.from({ length: Math.min(rc, 1) }).map((_, i) => (
+                <span key={`r-${i}`} className="card-rect is-red" />
+              ))}
+            </span>
+          );
+        };
+
+        // Emparejar goleadores con asistentes solo cuando sea determinista (sin inventar datos)
+        const buildTeamEventRows = (teamList: typeof pm.players) => {
+          const teamScorers = teamList.filter((p) => p.goals > 0);
+          const teamAssisters = teamList.filter((p) => p.assists > 0);
+          const teamCards = teamList.filter((p) => p.yellow_cards > 0 || p.red_cards > 0);
+          const totalAssists = teamAssisters.reduce((s, p) => s + p.assists, 0);
+          const goalRows: Array<{ key: string; name: string; eaId: number; count: number; assistText: string | null }> = [];
+          let assistsLinked = false;
+
+          if (totalAssists === 1 && teamAssisters.length === 1) {
+            const ast = teamAssisters[0];
+            const candidates = teamScorers.filter((s) => s.ea_player_id !== ast.ea_player_id);
+            if (candidates.length === 1 && candidates[0].goals === 1) {
+              assistsLinked = true;
+              for (const s of teamScorers) {
+                goalRows.push({
+                  key: `sc-${s.ea_player_id}`,
+                  name: s.player_name,
+                  eaId: s.ea_player_id,
+                  count: s.goals,
+                  assistText: s.ea_player_id === candidates[0].ea_player_id ? ast.player_name : null,
+                });
+              }
+            }
+          }
+          if (!assistsLinked) {
+            for (const s of teamScorers) {
+              goalRows.push({
+                key: `sc-${s.ea_player_id}`,
+                name: s.player_name,
+                eaId: s.ea_player_id,
+                count: s.goals,
+                assistText: null,
+              });
+            }
+          }
+          return { goalRows, teamAssisters, teamCards, assistsLinked };
+        };
+
+        const renderTeamEventsColumn = (side: "home" | "away") => {
+          const isUserSide =
+            (side === "home" && pm.is_home !== false) ||
+            (side === "away" && pm.is_home === false);
+          if (isBackfill) {
+            return <div className={`scoreboard-events is-${side}`} />;
+          }
+          const list = isUserSide ? userPlayers : oppPlayers;
+          const { goalRows, teamAssisters, teamCards, assistsLinked } = buildTeamEventRows(list);
+          if (goalRows.length === 0 && teamCards.length === 0 && (assistsLinked || teamAssisters.length === 0)) {
+            return <div className={`scoreboard-events is-${side}`} />;
+          }
+          return (
+            <div className={`scoreboard-events is-${side}`}>
+              {goalRows.map((g) => (
+                <div key={g.key} className="sb-event-row is-goal">
+                  <span className="sb-event-icon" aria-hidden="true">⚽</span>
+                  <button
+                    type="button"
+                    className="entity-link sb-event-name"
+                    onClick={() => {
+                      setSelectedPlayedMatch(null);
+                      void openPlayerProfileByEaId(g.eaId, g.name);
+                    }}
+                  >
+                    {g.name}
+                  </button>
+                  {g.count > 1 && <span className="sb-event-mult">×{g.count}</span>}
+                  {g.assistText && (
+                    <span className="sb-event-assist">({g.assistText})</span>
+                  )}
+                </div>
+              ))}
+              {!assistsLinked && teamAssisters.length > 0 && (
+                <div className="sb-event-row is-assist-summary">
+                  <span className="sb-assist-label">Asist.:</span>
+                  <span>
+                    {teamAssisters
+                      .map((a) => `${a.player_name}${a.assists > 1 ? ` ×${a.assists}` : ""}`)
+                      .join(", ")}
+                  </span>
+                </div>
+              )}
+              {teamCards.map((c) => (
+                <div key={`sb-c-${c.ea_player_id}`} className="sb-event-row is-card">
+                  {renderCardRects(c.yellow_cards, c.red_cards)}
+                  <button
+                    type="button"
+                    className="entity-link sb-event-name"
+                    onClick={() => {
+                      setSelectedPlayedMatch(null);
+                      void openPlayerProfileByEaId(c.ea_player_id, c.player_name);
+                    }}
+                  >
+                    {c.player_name}
+                  </button>
+                </div>
+              ))}
+            </div>
+          );
+        };
+
         const renderPlayerRows = (list: typeof pm.players) =>
           list.map((pl) => (
             <tr key={pl.ea_player_id}>
@@ -14025,8 +14193,8 @@ export function App() {
               <td className="num muted">
                 {isBackfill ? "—" : pl.saves > 0 ? pl.saves : "—"}
               </td>
-              <td className="num muted">
-                {isBackfill ? "—" : `${pl.yellow_cards}/${pl.red_cards}`}
+              <td className="num">
+                {isBackfill ? "—" : renderCardRects(pl.yellow_cards, pl.red_cards) ?? <span className="muted">—</span>}
               </td>
               <td className="num">{formatMatchRating(pl.rating)}</td>
             </tr>
@@ -14065,38 +14233,52 @@ export function App() {
                         </span>
                       );
                     return (
-                      <div className="match-scoreboard">
-                        <div className="scoreboard-team">
-                          {crestBox(homeCrest, homeName)}
-                          <strong>{homeName}</strong>
+                      <div className="match-scoreboard-wrap">
+                        <div className="match-scoreboard">
+                          <div className="scoreboard-team">
+                            {crestBox(homeCrest, homeName)}
+                            <strong>{homeName}</strong>
+                          </div>
+                          <div className="scoreboard-center">
+                            <div className="scoreboard-score">
+                              {hasScore ? (
+                                <>
+                                  <span>{hasValidTeams ? homeScore : pm.user_goals}</span>
+                                  <em>-</em>
+                                  <span>{hasValidTeams ? awayScore : pm.opp_goals}</span>
+                                </>
+                              ) : (
+                                <span style={{ fontSize: "1rem" }}>vs</span>
+                              )}
+                            </div>
+                            <small className="muted">
+                              {pm.match_date} · Temporada {pm.season_label}
+                            </small>
+                            {motmPlayer && (
+                              <span className="scoreboard-mvp">
+                                ★ MVP: <strong>{motmPlayer.player_name}</strong>
+                              </span>
+                            )}
+                          </div>
+                          <div className="scoreboard-team">
+                            {awayName ? (
+                              <>
+                                {crestBox(awayCrest, awayName)}
+                                <strong>{awayName}</strong>
+                              </>
+                            ) : (
+                              <strong className="muted">Rival</strong>
+                            )}
+                          </div>
                         </div>
-                        <div className="scoreboard-score">
-                          {hasScore ? (
-                            <>
-                              <span>{hasValidTeams ? homeScore : pm.user_goals}</span>
-                              <em>-</em>
-                              <span>{hasValidTeams ? awayScore : pm.opp_goals}</span>
-                            </>
-                          ) : (
-                            <span style={{ fontSize: "1rem" }}>vs</span>
-                          )}
-                        </div>
-                        <div className="scoreboard-team">
-                          {awayName ? (
-                            <>
-                              {crestBox(awayCrest, awayName)}
-                              <strong>{awayName}</strong>
-                            </>
-                          ) : (
-                            <strong className="muted">Rival</strong>
-                          )}
+                        <div className="scoreboard-events-grid">
+                          {renderTeamEventsColumn("home")}
+                          <div className="scoreboard-events-spacer" />
+                          {renderTeamEventsColumn("away")}
                         </div>
                       </div>
                     );
                   })()}
-                  <small className="muted" style={{ display: "block", textAlign: "center" }}>
-                    Fecha: {pm.match_date} · Temporada {pm.season_label}
-                  </small>
                 </div>
                 <button
                   type="button"
@@ -14199,6 +14381,14 @@ export function App() {
                                 {player.goals > 1 ? `⚽${player.goals}` : "⚽"}
                               </span>
                             )}
+                            {(player.yellow_cards > 0 || player.red_cards > 0) && (
+                              <span className="pitch-card-badge">
+                                {renderCardRects(player.yellow_cards, player.red_cards)}
+                              </span>
+                            )}
+                            {player.is_motm && (
+                              <span className="pitch-mvp-badge" title="MVP del partido">★</span>
+                            )}
                           </div>
                           <span className="pitch-player-name">{shortName}</span>
                         </div>
@@ -14270,23 +14460,16 @@ export function App() {
                     })()}
                   </div>
 
-                  <div className="card" style={{ padding: "10px 12px" }}>
-                    <h4 style={{ margin: "0 0 8px", fontSize: "0.86rem" }}>
-                      Eventos del partido
-                    </h4>
-                    {scorers.length === 0 && assisters.length === 0 && cards.length === 0 && !motmPlayer ? (
-                      <small className="muted">
-                        Sin eventos de goles/tarjetas registrados para este encuentro.
-                      </small>
-                    ) : (
-                      <>
-                      {(pm.events?.length ?? 0) > 0 && (
+                  {(pm.events?.length ?? 0) > 0 && (
                     <div className="card" style={{ padding: "10px 12px" }}>
-                      <h4 style={{ margin: "0 0 8px", fontSize: "0.86rem" }}>Eventos del partido</h4>
+                      <h4 style={{ margin: "0 0 8px", fontSize: "0.86rem" }}>Minuto a minuto</h4>
                       <ul className="fixture-list">
                         {pm.events!.map((ev, i) => (
                           <li key={i} className="fixture-item">
-                            <div className="fixture-item-top"><span>{ev.minute != null ? `${ev.minute}'` : "—"} · {ev.event_type}</span><span>{ev.team_name}</span></div>
+                            <div className="fixture-item-top">
+                              <span>{ev.minute != null ? `${ev.minute}'` : "—"} · {ev.event_type}</span>
+                              <span>{ev.team_name}</span>
+                            </div>
                             <strong>{ev.player_name || ev.detail}</strong>
                             {ev.detail && ev.player_name && <small className="muted">{ev.detail}</small>}
                           </li>
@@ -14294,59 +14477,6 @@ export function App() {
                       </ul>
                     </div>
                   )}
-                  {(pm.events?.length ?? 0) === 0 && pm.home_possession == null && (
-                    <small className="muted">Posesión/tiros/minuto de goles: sin datos del bridge en este acta (estructura preparada; pendiente de que EA FC 25 los exponga).</small>
-                  )}
-                  <div className="match-events-grid">
-                        {scorers.length > 0 && (
-                          <div className="match-event-box">
-                            <span>Goles</span>
-                            <ul>
-                              {scorers.map((s) => (
-                                <li key={`g-${s.ea_player_id}`}>
-                                  <strong>{s.player_name}</strong>
-                                  {s.goals > 1 ? ` ×${s.goals}` : ""}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        {assisters.length > 0 && (
-                          <div className="match-event-box">
-                            <span>Asistencias</span>
-                            <ul>
-                              {assisters.map((a) => (
-                                <li key={`a-${a.ea_player_id}`}>
-                                  <strong>{a.player_name}</strong>
-                                  {a.assists > 1 ? ` ×${a.assists}` : ""}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        {(cards.length > 0 || motmPlayer) && (
-                          <div className="match-event-box">
-                            <span>MVP y Tarjetas</span>
-                            <ul>
-                              {motmPlayer && (
-                                <li>
-                                  MVP: <strong>{motmPlayer.player_name}</strong>
-                                </li>
-                              )}
-                              {cards.map((c) => (
-                                <li key={`c-${c.ea_player_id}`}>
-                                  {c.player_name}:{" "}
-                                  {c.yellow_cards > 0 ? `${c.yellow_cards} TA ` : ""}
-                                  {c.red_cards > 0 ? `${c.red_cards} TR` : ""}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                      </div>
-                      </>
-                    )}
-                  </div>
                 </div>
               </div>
             </div>

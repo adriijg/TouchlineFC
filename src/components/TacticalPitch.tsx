@@ -209,23 +209,68 @@ export function TacticalPitch({
           <p className="muted fm-tactics-note">
             De momento esta idea se guarda en Touchline FC. Aplicarla automáticamente a los sliders de EA FC 25 queda pendiente de validar en el juego.
           </p>
-          <h4>Banquillo</h4>
+          <h4>Banquillo ({bench.length})</h4>
           {bench.length === 0 ? (
             <p className="muted">Sin suplentes sincronizados.</p>
           ) : (
-            <ol className="fm-bench-list fm-bench-chips">
-              {bench.map((player) => (
-                <li key={player.playerid}>
-                  <button type="button" onClick={() => onPlayerClick(player)}>
-                    <span>#{player.jersey ?? "—"} {player.name ?? player.playerid}</span>
-                    <strong>{player.ovr ?? "—"}</strong>
-                  </button>
-                </li>
-              ))}
+            <ol className="fm-bench-grid">
+              {bench.map((player) => {
+                const face = getFaceUrl(assets, player.playerid);
+                const pos = posIdToLabel(player.position_id);
+                const lineClass =
+                  pos === "POR"
+                    ? "gk"
+                    : ["DFC", "LD", "LI", "CAD", "CAI"].includes(pos)
+                      ? "def"
+                      : ["MCD", "MC", "MCO", "MD", "MI"].includes(pos)
+                        ? "mid"
+                        : "att";
+                const parts = (player.name ?? String(player.playerid)).trim().split(/\s+/);
+                const displayName =
+                  parts.length >= 2 && parts[0].length + parts[parts.length - 1].length > 13
+                    ? `${parts[0][0]}. ${parts[parts.length - 1]}`
+                    : (player.name ?? String(player.playerid));
+                return (
+                  <li key={player.playerid}>
+                    <button
+                      type="button"
+                      className="fm-bench-card"
+                      onClick={() => onPlayerClick(player)}
+                      title={`#${player.jersey ?? "—"} ${player.name ?? player.playerid} · ${pos} · OVR ${player.ovr ?? "—"}`}
+                    >
+                      <div className="fm-bench-avatar-wrap">
+                        {face ? (
+                          <img src={face} alt="" className="fm-bench-avatar" />
+                        ) : (
+                          <span className="fm-bench-avatar fm-bench-avatar-fallback">
+                            {getInitials(player.name ?? String(player.playerid))}
+                          </span>
+                        )}
+                        {player.game_injured && (
+                          <span className="fm-bench-status-dot is-injured" title="Lesionado">+</span>
+                        )}
+                        {!player.game_injured && player.game_suspended && (
+                          <span className="fm-bench-status-dot is-suspended" title="Sancionado" />
+                        )}
+                      </div>
+                      <div className="fm-bench-info">
+                        <span className="fm-bench-name">{displayName}</span>
+                        <span className="fm-bench-meta">
+                          <span className={`pos-pill pos-${lineClass} fm-bench-pos`}>{pos}</span>
+                          <span className="fm-bench-jersey">#{player.jersey ?? "—"}</span>
+                        </span>
+                      </div>
+                      <strong className="fm-bench-ovr">{player.ovr ?? "—"}</strong>
+                    </button>
+                  </li>
+                );
+              })}
             </ol>
           )}
           {players.length > 20 && (
-            <p className="muted">+{players.length - 20} más en plantilla (no caben en el banquillo de la pizarra).</p>
+            <p className="muted fm-bench-more">
+              +{players.length - 20} jugadores más en plantilla fuera del banquillo
+            </p>
           )}
         </div>
       </div>

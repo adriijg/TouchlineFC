@@ -2753,9 +2753,35 @@ pub fn launch_live_editor(le_install_dir: Option<String>) -> Result<String, AppE
         },
     );
 
-    std::process::Command::new(&launcher)
-        .current_dir(&le_dir)
-        .spawn()?;
+    #[cfg(target_os = "windows")]
+    {
+        // Launcher.exe de Live Editor suele requerir elevación (UAC).
+        // Si `spawn()` directo falla con ERROR_ELEVATION_REQUIRED (740), usamos `Start-Process -Verb RunAs`.
+        if let Err(err) = std::process::Command::new(&launcher)
+            .current_dir(&le_dir)
+            .spawn()
+        {
+            if err.raw_os_error() == Some(740) {
+                let exe_esc = launcher.to_string_lossy().replace('\'', "''");
+                let dir_esc = le_dir.to_string_lossy().replace('\'', "''");
+                let ps_cmd = format!(
+                    "Start-Process -FilePath '{exe_esc}' -WorkingDirectory '{dir_esc}' -Verb RunAs"
+                );
+                let status = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .spawn()?;
+                drop(status);
+            } else {
+                return Err(err.into());
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(&launcher)
+            .current_dir(&le_dir)
+            .spawn()?;
+    }
 
     Ok(format!(
         "Lanzando EA FC 25 con Live Editor desde '{}'.",
@@ -4859,6 +4885,10 @@ pub async fn sync_live_world_to_db(
     Ok(updated)
 }
 
+fn default_user_side() -> String {
+    "user".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayedMatchPlayerRow {
     pub id: i64,
@@ -4875,6 +4905,8 @@ pub struct PlayedMatchPlayerRow {
     pub saves: i64,
     pub rating: Option<f64>,
     pub is_motm: bool,
+    #[serde(default = "default_user_side")]
+    pub team_side: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4978,9 +5010,13 @@ pub struct MatchResultMinEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchResultPayload {
     #[serde(default)]
+    pub trigger_event: Option<String>,
+    #[serde(default)]
     pub user_team_id: Option<i64>,
     #[serde(default)]
     pub user_team_name: Option<String>,
+    #[serde(default)]
+    pub opp_team_id: Option<i64>,
     #[serde(default)]
     pub career_date: Option<bridge::CareerDate>,
     #[serde(default)]
@@ -4991,6 +5027,8 @@ pub struct MatchResultPayload {
     pub match_minutes: Vec<MatchResultMinEntry>,
     #[serde(default)]
     pub player_stats: Vec<MatchResultStatPayload>,
+    #[serde(default)]
+    pub opp_player_stats: Vec<MatchResultStatPayload>,
     /// Detalle colectivo si el bridge consigue capturarlo (posesión/tiros).
     /// Hoy EA/LE no lo expone de forma conocida: llega a None y el acta lo
     /// muestra como "sin datos", sin inventar cifras.
@@ -5921,7 +5959,8 @@ fn query_played_matches_inner(
                     CASE WHEN pmp.position_id BETWEEN 0 AND 27 THEN pmp.position_id
                          ELSE COALESCE(pl.position_id, pmp.position_id) END,
                     pmp.minutes_played, pmp.goals, pmp.assists, pmp.yellow_cards, pmp.red_cards,
-                    pmp.clean_sheets, pmp.saves, pmp.rating, pmp.is_motm
+                    pmp.clean_sheets, pmp.saves, pmp.rating, pmp.is_motm,
+                    COALESCE(pmp.team_side, 'user')
              FROM played_match_players pmp
              JOIN played_matches pm ON pm.id = pmp.match_id
              LEFT JOIN players pl ON pl.ea_player_id = pmp.ea_player_id
@@ -5945,6 +5984,7 @@ fn query_played_matches_inner(
                 saves: r.get(11)?,
                 rating: r.get(12)?,
                 is_motm: motm_i != 0,
+                team_side: r.get(14)?,
             })
         })?;
         for pr in p_rows.flatten() {
@@ -7581,19 +7621,26 @@ fn refresh_player_stats_from_matches(
     }
     let mut rows: Vec<Agg> = Vec::new();
     {
+        // Agrupamos por team_side para sumar también goles/asistencias/tarjetas de los rivales
+        // a sus propias estadísticas en player_competition_stats y player_season_history.
         let mut stmt = conn.prepare(
             "SELECT pmp.ea_player_id, MAX(pmp.player_name), pm.comp_id, pm.comp_name,
                     COALESCE((SELECT t.ea_team_id FROM teams t
-                              WHERE t.name = pm.user_team_name AND t.is_national_team = 0
+                              WHERE t.name = (CASE WHEN COALESCE(pmp.team_side, 'user') = 'opp'
+                                                   THEN (CASE WHEN COALESCE(pm.is_home, 1) = 1 THEN pm.away_team_name ELSE pm.home_team_name END)
+                                                   ELSE pm.user_team_name END)
+                                AND t.is_national_team = 0
                                 AND t.gender = 0 AND t.ea_team_id IS NOT NULL LIMIT 1), 0),
-                    pm.user_team_name,
+                    (CASE WHEN COALESCE(pmp.team_side, 'user') = 'opp'
+                          THEN (CASE WHEN COALESCE(pm.is_home, 1) = 1 THEN pm.away_team_name ELSE pm.home_team_name END)
+                          ELSE pm.user_team_name END) AS resolved_team,
                     COUNT(*), SUM(pmp.minutes_played), SUM(pmp.goals), SUM(pmp.assists),
                     SUM(pmp.yellow_cards), SUM(pmp.red_cards), SUM(pmp.clean_sheets),
                     COALESCE(AVG(CASE WHEN pmp.rating > 0 THEN pmp.rating END), 0)
              FROM played_match_players pmp
              JOIN played_matches pm ON pm.id = pmp.match_id
              WHERE pm.season_label = ?1 AND pm.comp_id > 0
-             GROUP BY pmp.ea_player_id, pm.comp_id, pm.comp_name, pm.user_team_name",
+             GROUP BY pmp.ea_player_id, pm.comp_id, pm.comp_name, resolved_team",
         )?;
         let it = stmt.query_map([season_label], |r| {
             Ok(Agg {
@@ -9544,6 +9591,57 @@ fn record_match_result_payload_inner(
         .user_team_name
         .as_deref()
         .unwrap_or("Mi Club");
+    let is_prematch = payload.trigger_event.as_deref() == Some("ABOUT_TO_ENTER_PREMATCH");
+    if is_prematch {
+        // En prematch solo sembramos el snapshot previo (usuario + rival) para el diff post-partido
+        let tx = conn.transaction()?;
+        {
+            let mut s_stmt = tx.prepare(
+                "INSERT INTO match_stat_snapshots (
+                    season_label, ea_player_id, comp_id, apps, goals, assists,
+                    yellow_cards, red_cards, clean_sheets, saves, motm, avg_sum, goals_conceded
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(season_label, ea_player_id, comp_id) DO UPDATE SET
+                    apps = MAX(match_stat_snapshots.apps, excluded.apps),
+                    goals = MAX(match_stat_snapshots.goals, excluded.goals),
+                    assists = MAX(match_stat_snapshots.assists, excluded.assists),
+                    yellow_cards = MAX(match_stat_snapshots.yellow_cards, excluded.yellow_cards),
+                    red_cards = MAX(match_stat_snapshots.red_cards, excluded.red_cards),
+                    clean_sheets = MAX(match_stat_snapshots.clean_sheets, excluded.clean_sheets),
+                    saves = MAX(match_stat_snapshots.saves, excluded.saves),
+                    motm = MAX(match_stat_snapshots.motm, excluded.motm),
+                    avg_sum = MAX(match_stat_snapshots.avg_sum, excluded.avg_sum),
+                    goals_conceded = MAX(match_stat_snapshots.goals_conceded, excluded.goals_conceded)",
+            )?;
+            for st in payload.player_stats.iter().chain(payload.opp_player_stats.iter()) {
+                let cid = st
+                    .compobjid
+                    .or(st.tournamentid)
+                    .or(st.competitionid)
+                    .or(st.compid)
+                    .or(st.leagueid)
+                    .unwrap_or(0);
+                let _ = s_stmt.execute(rusqlite::params![
+                    season_label,
+                    st.playerid,
+                    cid,
+                    st.app.unwrap_or(0),
+                    st.goals.unwrap_or(0),
+                    st.assists.unwrap_or(0),
+                    st.yellow.unwrap_or(0),
+                    st.red.unwrap_or(0),
+                    st.clean_sheets.or(st.cleansheets).unwrap_or(0),
+                    st.saves.unwrap_or(0),
+                    st.motm.unwrap_or(0),
+                    st.avg.unwrap_or(0.0),
+                    st.goals_conceded.unwrap_or(0),
+                ]);
+            }
+        }
+        tx.commit()?;
+        return query_played_matches_inner(conn, None);
+    }
+
     process_stat_samples_diff(
         conn,
         season_label,
@@ -9554,6 +9652,168 @@ fn record_match_result_payload_inner(
         &samples,
         None,
     )?;
+
+    // Diff de goleadores/asistentes/tarjetas del equipo rival (team_side = 'opp')
+    if !payload.opp_player_stats.is_empty() && d_int > 0 {
+        let mut opp_existing: HashMap<(i64, i64), StatSnapRow> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ea_player_id, comp_id, apps, goals, assists, yellow_cards, red_cards,
+                    clean_sheets, saves, motm, avg_sum, goals_conceded
+             FROM match_stat_snapshots WHERE season_label = ?1",
+        ) {
+            if let Ok(rows) = stmt.query_map([season_label], |r| {
+                Ok((
+                    (r.get::<_, i64>(0)?, r.get::<_, i64>(1)?),
+                    StatSnapRow {
+                        apps: r.get(2)?,
+                        goals: r.get(3)?,
+                        assists: r.get(4)?,
+                        yellow_cards: r.get(5)?,
+                        red_cards: r.get(6)?,
+                        clean_sheets: r.get(7)?,
+                        saves: r.get(8)?,
+                        motm: r.get(9)?,
+                        avg_sum: r.get(10)?,
+                        goals_conceded: r.get(11)?,
+                    },
+                ))
+            }) {
+                for r in rows.flatten() {
+                    opp_existing.insert(r.0, r.1);
+                }
+            }
+        }
+
+        let tx_opp = conn.transaction()?;
+        {
+            let mut p_stmt = tx_opp.prepare(
+                "INSERT INTO played_match_players (
+                    match_id, ea_player_id, player_name, position_id,
+                    minutes_played, goals, assists, yellow_cards, red_cards,
+                    clean_sheets, saves, rating, is_motm, team_side
+                 ) VALUES (?1, ?2, ?3, NULL, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'opp')
+                 ON CONFLICT(match_id, ea_player_id) DO UPDATE SET
+                    goals = played_match_players.goals + excluded.goals,
+                    assists = played_match_players.assists + excluded.assists,
+                    yellow_cards = played_match_players.yellow_cards + excluded.yellow_cards,
+                    red_cards = played_match_players.red_cards + excluded.red_cards,
+                    clean_sheets = played_match_players.clean_sheets + excluded.clean_sheets,
+                    saves = played_match_players.saves + excluded.saves,
+                    rating = COALESCE(excluded.rating, played_match_players.rating),
+                    is_motm = MAX(played_match_players.is_motm, excluded.is_motm),
+                    team_side = 'opp'",
+            )?;
+            let mut s_stmt = tx_opp.prepare(
+                "INSERT INTO match_stat_snapshots (
+                    season_label, ea_player_id, comp_id, apps, goals, assists,
+                    yellow_cards, red_cards, clean_sheets, saves, motm, avg_sum, goals_conceded
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(season_label, ea_player_id, comp_id) DO UPDATE SET
+                    apps = MAX(match_stat_snapshots.apps, excluded.apps),
+                    goals = MAX(match_stat_snapshots.goals, excluded.goals),
+                    assists = MAX(match_stat_snapshots.assists, excluded.assists),
+                    yellow_cards = MAX(match_stat_snapshots.yellow_cards, excluded.yellow_cards),
+                    red_cards = MAX(match_stat_snapshots.red_cards, excluded.red_cards),
+                    clean_sheets = MAX(match_stat_snapshots.clean_sheets, excluded.clean_sheets),
+                    saves = MAX(match_stat_snapshots.saves, excluded.saves),
+                    motm = MAX(match_stat_snapshots.motm, excluded.motm),
+                    avg_sum = MAX(match_stat_snapshots.avg_sum, excluded.avg_sum),
+                    goals_conceded = MAX(match_stat_snapshots.goals_conceded, excluded.goals_conceded)",
+            )?;
+
+            for st in &payload.opp_player_stats {
+                let cid = st
+                    .compobjid
+                    .or(st.tournamentid)
+                    .or(st.competitionid)
+                    .or(st.compid)
+                    .or(st.leagueid)
+                    .unwrap_or(0);
+                let apps = st.app.unwrap_or(0);
+                let goals = st.goals.unwrap_or(0);
+                let assists = st.assists.unwrap_or(0);
+                let yellow = st.yellow.unwrap_or(0);
+                let red = st.red.unwrap_or(0);
+                let cs = st.clean_sheets.or(st.cleansheets).unwrap_or(0);
+                let saves = st.saves.unwrap_or(0);
+                let motm = st.motm.unwrap_or(0);
+                let avg = st.avg.unwrap_or(0.0);
+                let gc = st.goals_conceded.unwrap_or(0);
+
+                if let Some(prev) = opp_existing.get(&(st.playerid, cid)) {
+                    let d_apps = apps - prev.apps;
+                    let d_goals = (goals - prev.goals).max(0);
+                    let d_assists = (assists - prev.assists).max(0);
+                    let d_yc = (yellow - prev.yellow_cards).max(0);
+                    let d_rc = (red - prev.red_cards).max(0);
+                    if d_apps > 0 && (d_goals > 0 || d_assists > 0 || d_yc > 0 || d_rc > 0 || motm > prev.motm) {
+                        let match_id_opt: Option<i64> = tx_opp
+                            .query_row(
+                                "SELECT id FROM played_matches
+                                 WHERE season_label = ?1 AND match_date_int = ?2 AND comp_id = ?3
+                                 LIMIT 1",
+                                rusqlite::params![season_label, d_int, cid],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                            .or_else(|| {
+                                tx_opp
+                                    .query_row(
+                                        "SELECT id FROM played_matches
+                                         WHERE season_label = ?1 AND match_date_int = ?2
+                                         ORDER BY comp_id DESC LIMIT 1",
+                                        rusqlite::params![season_label, d_int],
+                                        |r| r.get(0),
+                                    )
+                                    .ok()
+                            });
+                        if let Some(mid) = match_id_opt {
+                            let pname = name_map
+                                .get(&st.playerid)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Jugador #{}", st.playerid));
+                            let r_diff = if d_apps > 0 && avg > prev.avg_sum {
+                                let v = (avg - prev.avg_sum) / (d_apps as f64);
+                                if (1.0..=10.5).contains(&v) { Some((v * 100.0).round() / 100.0) } else { None }
+                            } else {
+                                None
+                            };
+                            let _ = p_stmt.execute(rusqlite::params![
+                                mid,
+                                st.playerid,
+                                pname,
+                                d_goals,
+                                d_assists,
+                                d_yc,
+                                d_rc,
+                                (cs - prev.clean_sheets).max(0),
+                                (saves - prev.saves).max(0),
+                                r_diff,
+                                if motm > prev.motm { 1_i64 } else { 0_i64 },
+                            ]);
+                        }
+                    }
+                }
+
+                let _ = s_stmt.execute(rusqlite::params![
+                    season_label,
+                    st.playerid,
+                    cid,
+                    apps,
+                    goals,
+                    assists,
+                    yellow,
+                    red,
+                    cs,
+                    saves,
+                    motm,
+                    avg,
+                    gc,
+                ]);
+            }
+        }
+        tx_opp.commit()?;
+    }
 
     // Si POST_MATCH_REPORTS_DISPLAYED llega unos ms después con minutos recién escritos en pmrh,
     // actualizar minutos/nota/posición en played_match_players sin duplicar goles/asistencias.
@@ -12988,8 +13248,10 @@ mod tests {
             &mut conn,
             "2041/42",
             &MatchResultPayload {
+                trigger_event: None,
                 user_team_id: Some(240),
                 user_team_name: Some("Atlético de Madrid".to_string()),
+                opp_team_id: None,
                 career_date: Some(bridge::CareerDate {
                     day: 2,
                     month: 9,
@@ -12999,6 +13261,7 @@ mod tests {
                 }),
                 comp_names,
                 player_names,
+                opp_player_stats: vec![],
                 match_minutes: vec![
                     MatchResultMinEntry {
                         playerid: 1001,

@@ -2506,14 +2506,45 @@ local function export_match_result(trigger_event)
         end
     end
 
+    -- Detectar rival del partido actual/inminente para capturar también sus goleadores/tarjetas
+    local opp_team_id = nil
+    if user_team_id and cur_date_int > 0 and type(collect_fixtures) == "function" then
+        local ok_fx, fx_list = pcall(collect_fixtures, user_team_id, cdate)
+        if ok_fx and type(fx_list) == "table" then
+            local best_diff = 999999
+            for _, fx in ipairs(fx_list) do
+                local fd = (tonumber(fx.year) or 0) * 10000 + (tonumber(fx.month) or 0) * 100 + (tonumber(fx.day) or 0)
+                local diff = math.abs(fd - cur_date_int)
+                if fd > 0 and diff <= 4 and diff < best_diff then
+                    local hid, aid = tonumber(fx.home_team_id), tonumber(fx.away_team_id)
+                    if hid == user_team_id and aid and aid > 0 then
+                        opp_team_id = aid
+                        best_diff = diff
+                    elseif aid == user_team_id and hid and hid > 0 then
+                        opp_team_id = hid
+                        best_diff = diff
+                    end
+                end
+            end
+        end
+    end
+
     local player_stats = {}
+    local opp_player_stats = {}
     local player_names = {}
     if GetPlayersStats then
         local ok_s, all_stats = pcall(GetPlayersStats)
         if ok_s and type(all_stats) == "table" then
             for _, st in ipairs(all_stats) do
-                if not user_team_id or tonumber(st.teamid) == user_team_id then
+                local st_tid = tonumber(st.teamid)
+                local is_user = not user_team_id or st_tid == user_team_id
+                local is_opp = opp_team_id and opp_team_id > 0 and st_tid == opp_team_id
+                if is_user then
                     table.insert(player_stats, st)
+                elseif is_opp then
+                    table.insert(opp_player_stats, st)
+                end
+                if is_user or is_opp then
                     local pid = tonumber(st.playerid)
                     if pid and GetPlayerName and not player_names[tostring(pid)] then
                         local ok_n, pn = pcall(GetPlayerName, pid)
@@ -2614,15 +2645,17 @@ local function export_match_result(trigger_event)
         trigger_event = trigger_event or "USER_MATCH_COMPLETED",
         user_team_id = user_team_id,
         user_team_name = user_team_name,
+        opp_team_id = opp_team_id,
         career_date = cdate,
         updated_at = safe_time(),
         comp_names = comp_names,
         player_names = player_names,
         match_minutes = match_minutes,
         player_stats = player_stats,
+        opp_player_stats = opp_player_stats,
     })
     if ok_w then
-        log(string.format("Match result exportado (%d stats, %d mins)", #player_stats, #match_minutes))
+        log(string.format("Match result exportado (%d stats, %d rival, %d mins)", #player_stats, #opp_player_stats, #match_minutes))
     end
     return ok_w
 end

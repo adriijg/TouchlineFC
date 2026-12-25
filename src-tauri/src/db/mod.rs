@@ -418,6 +418,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             saves INTEGER NOT NULL DEFAULT 0,
             rating REAL,
             is_motm INTEGER NOT NULL DEFAULT 0,
+            team_side TEXT NOT NULL DEFAULT 'user',
             UNIQUE(match_id, ea_player_id)
         );
 
@@ -781,6 +782,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         // Procedencia: xG/minutos estimados no deben pasar por reales.
         "ALTER TABLE player_season_history ADD COLUMN xg_estimated INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE player_season_history ADD COLUMN minutes_estimated INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE played_match_players ADD COLUMN team_side TEXT NOT NULL DEFAULT 'user'",
         // Fixtures manuales: excluidos de la poda de fantasmas del sync.
         "ALTER TABLE career_fixtures_cache ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE player_talks ADD COLUMN outcome TEXT NOT NULL DEFAULT ''",

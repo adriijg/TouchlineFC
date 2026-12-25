@@ -232,6 +232,12 @@ pub struct LiveSquadPlayer {
     pub game_injury_type: Option<i64>,
     #[serde(default)]
     pub game_recovery_days: Option<i64>,
+    #[serde(default)]
+    pub game_suspended: bool,
+    #[serde(default)]
+    pub game_suspension_games: Option<i64>,
+    #[serde(default)]
+    pub game_suspension_comp: Option<String>,
     /// Edad si el bridge la expone; None en payloads antiguos.
     #[serde(default)]
     pub age: Option<i64>,

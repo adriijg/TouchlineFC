@@ -602,7 +602,7 @@ mod win {
                 && (mbi.protect & PAGE_GUARD) == 0
                 && mbi.protect == PAGE_READWRITE
                 && mbi.region_size >= 0x10000
-                && mbi.region_size <= 64 * 1024 * 1024;
+                && mbi.region_size <= 256 * 1024 * 1024;
 
             if is_private_rw_heap {
                 let mut off = 0usize;

@@ -4,6 +4,19 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 
+### Añadido / Mejorado (2026-12-25, rama `develop`)
+- **Acta de partido más visual con goles, asistencias, tarjetas y rivales (`src/App.tsx`, `src/App.css`, `src/types/career.ts`, `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`, `bridge-lua/touchline_bridge.lua`):**
+  - Cabecera del marcador rediseñada con goleadores (`⚽`), asistencias entre paréntesis (cuando la asignación es determinista; separadas en `Asist.: ...` en caso contrario), MVP centrado bajo el marcador y enlaces clicables a cada jugador.
+  - Tarjetas visuales de árbitro en CSS (amarilla, roja directa y doble amarilla + roja solapadas) en el marcador, en la columna `TA/TR` y sobre los avatares del campo.
+  - Captura de goleadores, asistentes y tarjetas del **equipo rival** (`opp_player_stats`) al finalizar el partido (`USER_MATCH_COMPLETED*`), persistidos en `played_match_players` con `team_side = 'opp'` y sumados automáticamente a sus propias estadísticas en `player_competition_stats` y `player_season_history`.
+- **Banquillo visual en la pizarra táctica (`src/components/TacticalPitch.tsx`, `src/App.css`):** rejilla de tarjetas compactas con avatar circular, posición coloreada por línea, `#dorsal`, media (OVR) e indicador de lesión/sanción.
+- **UI de sanciones preparada (`src/App.tsx`, `src-tauri/src/bridge/mod.rs`, `src/types/career.ts`):** tarjeta roja junto al nombre, pastilla `Sancionado (Np)` en la columna Estado y tooltip con la competición (`game_suspension_comp`).
+
+### Corregido (2026-12-25, rama `develop`)
+- **Escáner de lesiones de EA en regiones > 64 MB (`src-tauri/src/bridge/fc25_mem.rs`):** subido el límite de `mbi.region_size` de `64 MB` a `256 MB` (siguiendo leyendo por bloques reutilizables de `8 MB`), corrigiendo el caso en que `FC25.exe` asignaba `injury_arr` / `status_arr` en un heap privado RW de `120 MB`.
+- **Lanzamiento de Live Editor con elevación UAC (`src-tauri/src/commands/mod.rs`):** `launch_live_editor` gestiona el error de Windows `740` (`ERROR_ELEVATION_REQUIRED`) usando `Start-Process -Verb RunAs`.
+- **Estabilidad de `touchline_bridge.lua`:** retirada la llamada a `export_match_result` en `ABOUT_TO_ENTER_PREMATCH` y la lectura innecesaria de `playersuspensions` en `DAY_PASSED` (siempre vacía en Champions League).
+
 ### Añadido / Mejorado (2026-12-22, rama `develop`)
 - **Lectura real de lesiones del motor de EA FC 25 (`src-tauri/src/bridge/fc25_mem.rs`, `src-tauri/src/commands/mod.rs`, `src/App.tsx`):**
   - El escáner externo no bloqueante de RAM (`FC25.exe`) localiza dinámicamente la tabla interna de 256 slots de lesiones del Modo Carrera (stride de 20 bytes) mediante el centinela de slots vacíos (`(-1, -1, 20080101, 20080101, 0)`), sin riesgo de crash.
