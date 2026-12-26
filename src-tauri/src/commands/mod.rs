@@ -7925,14 +7925,19 @@ fn sync_bg_mem_and_reconcile_db(
     if read_external_mem {
         if let Some(save_data) = bridge::fc25_save::read_latest_career_save_cached() {
             for sl in save_data.leagues {
-                // En FC 25 el save etiqueta Conference League como C226; Touchline usa 225.
+                // Mapeo de códigos internos del save de FC 25 a los IDs de Touchline:
+                // - C226 -> 225 (UEFA Conference League)
+                // - C225 -> 90056 (Supercopa de España: 2 semis + final)
+                // - C232 -> 90226 (UEFA Super Cup)
                 let lid = match sl.ea_league_id {
                     226 => 225,
+                    225 => 90056,
+                    232 => 90226,
                     other => other,
                 };
                 // Ignorar ligas no mapeadas a nuestro catálogo de competiciones (p. ej. C900/C901 internacionales)
                 let is_known_target = cached_leagues.contains_key(&lid)
-                    || matches!(lid, 53 | 208 | 223 | 224 | 225);
+                    || matches!(lid, 53 | 208 | 223 | 224 | 225 | 90056 | 90226);
                 if !is_known_target {
                     continue;
                 }
@@ -7973,6 +7978,8 @@ fn sync_bg_mem_and_reconcile_db(
                         224 => "UEFA Europa League".to_string(),
                         225 => "UEFA Conference League".to_string(),
                         53 => "LALIGA EA SPORTS".to_string(),
+                        90056 => "Supercopa de España".to_string(),
+                        90226 => "UEFA Super Cup".to_string(),
                         _ => format!("Competición #{lid}"),
                     };
                     (
@@ -9439,14 +9446,17 @@ pub async fn sync_live_standings_cache(
         }
 
         // Incluir también las eliminatorias de otros clubes ya guardadas en live_standings_cache
-        // (p. ej. EA league_id=208 "Copa de Espana" -> se fusiona con 90055 "Copa del Rey").
+        // desde el save/RAM: 208 (Copa del Rey), 90056 (Supercopa de España) y 90226 (UEFA Super Cup).
+        // Nota: NO leer 90055 aquí para no realimentar partidos mezclados de sincronizaciones previas.
         if let Ok(mut st) = conn.prepare(
             "SELECT league_name, payload_json FROM live_standings_cache
-             WHERE season_label = ?1 AND league_id < 90000
-               AND (LOWER(league_name) LIKE '%copa de espa%'
-                 OR LOWER(league_name) LIKE '%copa del rey%'
-                 OR LOWER(league_name) LIKE '%supercopa de espa%'
-                 OR LOWER(league_name) LIKE '%uefa super%')",
+             WHERE season_label = ?1
+               AND (league_id IN (208, 90056, 90226)
+                 OR (league_id < 90000
+                   AND (LOWER(league_name) LIKE '%copa de espa%'
+                     OR LOWER(league_name) LIKE '%copa del rey%'
+                     OR LOWER(league_name) LIKE '%supercopa de espa%'
+                     OR LOWER(league_name) LIKE '%uefa super%')))",
         ) {
             if let Ok(rows) = st.query_map([&season_label], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -9496,12 +9506,8 @@ pub async fn sync_live_standings_cache(
                  ) VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
                  ON CONFLICT(season_label, league_id) DO UPDATE SET
                     league_name = excluded.league_name,
-                    payload_json = CASE
-                        WHEN excluded.has_played_data = 1 OR live_standings_cache.has_played_data = 0
-                        THEN excluded.payload_json
-                        ELSE live_standings_cache.payload_json
-                    END,
-                    has_played_data = MAX(live_standings_cache.has_played_data, excluded.has_played_data),
+                    payload_json = excluded.payload_json,
+                    has_played_data = excluded.has_played_data,
                     updated_at = datetime('now')",
             )?;
             for &(klid, kname, pats) in ko_specs {
@@ -9509,6 +9515,11 @@ pub async fn sync_live_standings_cache(
                     .iter()
                     .filter(|fx| {
                         let low = fx.comp_name.to_lowercase();
+                        // CRÍTICO: "supercopa de españa" contiene la subcadena "copa de espa",
+                        // así que Copa del Rey (90055) debe excluir siempre cualquier "supercopa".
+                        if klid == 90055 && low.contains("supercopa") {
+                            return false;
+                        }
                         if klid == 90056 && (low.contains("europa") || low.contains("uefa") || low.contains("super cup")) {
                             return false;
                         }
@@ -9717,6 +9728,56 @@ pub async fn sync_live_standings_cache(
                 }
             }
 
+            // Cargar estadísticas previas por (jugador, liga) desglosadas por club para que,
+            // si un futbolista cambia de equipo a mitad de temporada dentro de la misma liga
+            // (ej. UD Almería -> Atlético de Madrid en enero), los acumulados globales que reporta
+            // EA en `leaders` se resten de lo que ya jugó en su club anterior y NUNCA se dupliquen
+            // ni se atribuyan al club nuevo.
+            let mut prior_by_player_league: std::collections::HashMap<(i64, i64), Vec<(i64, i64, i64, i64, i64, i64, i64)>> =
+                std::collections::HashMap::new();
+            if let Ok(mut q_prev) = tx_hist.prepare(
+                "SELECT ea_player_id, ea_league_id, ea_team_id, apps, goals, assists, yellow_cards, red_cards, clean_sheets
+                 FROM player_competition_stats
+                 WHERE season_label = ?1 AND apps > 0",
+            ) {
+                if let Ok(rows_prev) = q_prev.query_map([&season_label], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                }) {
+                    for (pid, lid, tid, ap, gl, as_, yc, rc, cs) in rows_prev.flatten() {
+                        prior_by_player_league
+                            .entry((pid, lid))
+                            .or_default()
+                            .push((tid, ap, gl, as_, yc, rc, cs));
+                    }
+                }
+            }
+
+            // Conjunto de jugadores con traspaso en la temporada actual (para recalcular limpio su nuevo club)
+            let mut transferred_in_season: std::collections::HashSet<(i64, i64)> =
+                std::collections::HashSet::new();
+            if let Ok(mut q_tr) = tx_hist.prepare(
+                "SELECT ea_player_id, to_team_id FROM club_transfer_history
+                 WHERE season_label = ?1 AND ea_player_id IS NOT NULL AND to_team_id IS NOT NULL",
+            ) {
+                if let Ok(rows_tr) = q_tr.query_map([&season_label], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                }) {
+                    for pair in rows_tr.flatten() {
+                        transferred_in_season.insert(pair);
+                    }
+                }
+            }
+
             // Sincronizar estadísticas por competición desde `leaders` (Champions, ligas en vivo, etc.)
             let mut ups_pcs = tx_hist.prepare(
                 "INSERT INTO player_competition_stats (
@@ -9726,16 +9787,24 @@ pub async fn sync_live_standings_cache(
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, datetime('now'))
                  ON CONFLICT(season_label, ea_player_id, ea_team_id, ea_league_id) DO UPDATE SET
                     league_name = excluded.league_name,
-                    apps = MAX(player_competition_stats.apps, excluded.apps),
-                    minutes_played = MAX(player_competition_stats.minutes_played, excluded.minutes_played),
-                    goals = MAX(player_competition_stats.goals, excluded.goals),
-                    assists = MAX(player_competition_stats.assists, excluded.assists),
-                    xg = MAX(player_competition_stats.xg, excluded.xg),
+                    apps = excluded.apps,
+                    minutes_played = CASE
+                        WHEN player_competition_stats.apps = excluded.apps AND player_competition_stats.minutes_played > 0
+                        THEN player_competition_stats.minutes_played
+                        ELSE excluded.minutes_played
+                    END,
+                    goals = excluded.goals,
+                    assists = excluded.assists,
+                    xg = excluded.xg,
                     avg_rating = CASE WHEN excluded.avg_rating > 0 THEN excluded.avg_rating ELSE player_competition_stats.avg_rating END,
-                    yellow_cards = MAX(player_competition_stats.yellow_cards, excluded.yellow_cards),
-                    red_cards = MAX(player_competition_stats.red_cards, excluded.red_cards),
-                    clean_sheets = MAX(player_competition_stats.clean_sheets, excluded.clean_sheets),
+                    yellow_cards = excluded.yellow_cards,
+                    red_cards = excluded.red_cards,
+                    clean_sheets = excluded.clean_sheets,
                     saved_at = datetime('now')",
+            )?;
+            let mut del_pcs = tx_hist.prepare(
+                "DELETE FROM player_competition_stats
+                 WHERE season_label = ?1 AND ea_player_id = ?2 AND ea_team_id = ?3 AND ea_league_id = ?4",
             )?;
 
             #[derive(Default)]
@@ -9777,12 +9846,59 @@ pub async fn sync_live_standings_cache(
                 for it in &lg.leaders.clean_sheets { touch_leader(&mut by_p, it).clean_sheets = it.value.round() as i64; }
                 for it in &lg.leaders.yellows { touch_leader(&mut by_p, it).yellows = it.value.round() as i64; }
                 for it in &lg.leaders.reds { touch_leader(&mut by_p, it).reds = it.value.round() as i64; }
-                for it in &lg.leaders.ratings { touch_leader(&mut by_p, it).rating = it.value; }
+                for it in &lg.leaders.ratings {
+                    let norm_r = if it.value > 10.5 { it.value / 10.0 } else { it.value };
+                    touch_leader(&mut by_p, it).rating = norm_r;
+                }
 
                 for (pid, st) in by_p {
                     if pid <= 0 || st.team_id <= 0 { continue; }
-                    let mins = st.apps * 84;
-                    let xg = (st.goals as f64 * 0.88 + st.assists as f64 * 0.14 * 100.0).round() / 100.0;
+
+                    // Si la liga viene de EA (no simulada), `st` trae el acumulado total de la competición
+                    // sin separar clubes: restamos lo que el jugador ya disputó en esta misma liga con otros clubes.
+                    let (mut c_apps, mut c_goals, mut c_assists, mut c_yc, mut c_rc, mut c_cs) =
+                        (st.apps, st.goals, st.assists, st.yellows, st.reds, st.clean_sheets);
+                    if !lg.is_simulated {
+                        if let Some(prev_clubs) = prior_by_player_league.get(&(pid, lg.league_id)) {
+                            let mut p_apps = 0;
+                            let mut p_goals = 0;
+                            let mut p_assists = 0;
+                            let mut p_yc = 0;
+                            let mut p_rc = 0;
+                            let mut p_cs = 0;
+                            for &(ptid, pap, pgl, pas, pyc, prc, pcs) in prev_clubs {
+                                if ptid != st.team_id {
+                                    p_apps += pap;
+                                    p_goals += pgl;
+                                    p_assists += pas;
+                                    p_yc += pyc;
+                                    p_rc += prc;
+                                    p_cs += pcs;
+                                }
+                            }
+                            if p_apps > 0 {
+                                c_apps = (c_apps - p_apps).max(0);
+                                c_goals = (c_goals - p_goals).max(0);
+                                c_assists = (c_assists - p_assists).max(0);
+                                c_yc = (c_yc - p_yc).max(0);
+                                c_rc = (c_rc - p_rc).max(0);
+                                c_cs = (c_cs - p_cs).max(0);
+                            }
+                        }
+                    }
+
+                    if c_apps <= 0 {
+                        let _ = del_pcs.execute(rusqlite::params![
+                            season_label,
+                            pid,
+                            st.team_id,
+                            lg.league_id,
+                        ]);
+                        continue;
+                    }
+
+                    let mins = c_apps * 84;
+                    let xg = ((c_goals as f64 * 0.88 + c_assists as f64 * 0.14) * 100.0).round() / 100.0;
                     let _ = ups_pcs.execute(rusqlite::params![
                         season_label,
                         pid,
@@ -9791,20 +9907,34 @@ pub async fn sync_live_standings_cache(
                         st.team_name,
                         lg.league_id,
                         lg.league_name,
-                        st.apps,
+                        c_apps,
                         mins,
-                        st.goals,
-                        st.assists,
+                        c_goals,
+                        c_assists,
                         xg,
                         st.rating,
-                        st.yellows,
-                        st.reds,
-                        st.clean_sheets,
+                        c_yc,
+                        c_rc,
+                        c_cs,
                     ]);
                 }
             }
 
-            // Consolidar totales multi-competición en player_season_history sin duplicar
+            // Si un jugador traspasado esta temporada tenía un total inflado en player_season_history
+            // en su club destino, recalcularlo exactamente desde la suma de sus competiciones en ese club.
+            for (pid, to_tid) in &transferred_in_season {
+                let _ = tx_hist.execute(
+                    "DELETE FROM player_season_history
+                     WHERE season_label = ?1 AND ea_player_id = ?2 AND ea_team_id = ?3
+                       AND EXISTS (
+                         SELECT 1 FROM player_competition_stats c
+                         WHERE c.season_label = ?1 AND c.ea_player_id = ?2 AND c.ea_team_id != ?3 AND c.apps > 0
+                       )",
+                    rusqlite::params![season_label, pid, to_tid],
+                );
+            }
+
+            // Consolidar totales multi-competición en player_season_history por (temporada, jugador, club)
             let _ = tx_hist.execute(
                 "INSERT INTO player_season_history (
                     season_label, ea_player_id, player_name, ea_team_id, team_name,
@@ -9812,20 +9942,27 @@ pub async fn sync_live_standings_cache(
                     yellow_cards, red_cards, clean_sheets, saved_at
                  )
                  SELECT
-                    season_label, ea_player_id, MAX(player_name), ea_team_id, MAX(team_name),
-                    0, SUM(apps), SUM(minutes_played), SUM(goals), SUM(assists),
-                    ROUND(SUM(xg), 2), COALESCE(AVG(NULLIF(avg_rating, 0.0)), 0.0),
-                    SUM(yellow_cards), SUM(red_cards), SUM(clean_sheets), datetime('now')
-                 FROM player_competition_stats
-                 WHERE season_label = ?1
-                 GROUP BY season_label, ea_player_id, ea_team_id
+                    c.season_label, c.ea_player_id, MAX(c.player_name), c.ea_team_id, MAX(c.team_name),
+                    COALESCE((SELECT p.ovr FROM players p WHERE p.ea_player_id = c.ea_player_id LIMIT 1), 0),
+                    SUM(c.apps), SUM(c.minutes_played), SUM(c.goals), SUM(c.assists),
+                    ROUND(SUM(c.xg), 2),
+                    COALESCE(ROUND(SUM(CASE WHEN c.avg_rating > 10.5 THEN c.avg_rating / 10.0 ELSE c.avg_rating END * c.apps) / NULLIF(SUM(CASE WHEN c.avg_rating > 0 THEN c.apps ELSE 0 END), 0), 2), 0.0),
+                    SUM(c.yellow_cards), SUM(c.red_cards), SUM(c.clean_sheets), datetime('now')
+                 FROM player_competition_stats c
+                 WHERE c.season_label = ?1 AND c.apps > 0
+                 GROUP BY c.season_label, c.ea_player_id, c.ea_team_id
                  ON CONFLICT(season_label, ea_player_id, ea_team_id) DO UPDATE SET
+                    ovr = CASE WHEN player_season_history.ovr > 0 THEN player_season_history.ovr ELSE excluded.ovr END,
                     apps = MAX(player_season_history.apps, excluded.apps),
                     minutes_played = MAX(player_season_history.minutes_played, excluded.minutes_played),
                     goals = MAX(player_season_history.goals, excluded.goals),
                     assists = MAX(player_season_history.assists, excluded.assists),
                     xg = MAX(player_season_history.xg, excluded.xg),
-                    avg_rating = CASE WHEN excluded.avg_rating > 0 AND player_season_history.avg_rating <= 0 THEN excluded.avg_rating ELSE player_season_history.avg_rating END,
+                    avg_rating = CASE
+                        WHEN player_season_history.avg_rating > 10.5 THEN ROUND(player_season_history.avg_rating / 10.0, 2)
+                        WHEN excluded.avg_rating > 0 AND player_season_history.avg_rating <= 0 THEN excluded.avg_rating
+                        ELSE player_season_history.avg_rating
+                    END,
                     yellow_cards = MAX(player_season_history.yellow_cards, excluded.yellow_cards),
                     red_cards = MAX(player_season_history.red_cards, excluded.red_cards),
                     clean_sheets = MAX(player_season_history.clean_sheets, excluded.clean_sheets),

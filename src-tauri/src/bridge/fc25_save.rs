@@ -415,8 +415,9 @@ pub fn parse_career_save_bytes(bytes: &[u8], path: PathBuf, size_bytes: u64, mti
             continue;
         };
         // Solo nos interesan las tablas principales de liga/fase liga (>= 8 clubes)
-        // o las copas conocidas con fixtures reales (ej. C208 = Copa del Rey).
-        let is_known_cup = ea_league_id == 208;
+        // o las copas/supercopas conocidas con fixtures reales:
+        // C208 = Copa del Rey, C225 = Supercopa de España, C232 = UEFA Super Cup.
+        let is_known_cup = matches!(ea_league_id, 208 | 225 | 232);
         let max_played = rows.iter().map(|r| r.played).max().unwrap_or(0);
         let comp_fx = fx_by_comp.get(&comp_node.id).cloned().unwrap_or_default();
         let played_fx = comp_fx.iter().filter(|f| f.played).count();

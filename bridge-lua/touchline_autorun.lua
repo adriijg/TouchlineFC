@@ -75,6 +75,7 @@ local last_cmd_check = 0
 local last_fast_sync = 0
 local last_full_sync = 0
 local last_match_export = 0
+local last_match_transition = 0
 local day_counter = 0
 -- Tras cada partido del usuario, hacemos sync completo al avanzar los siguientes 2 días
 -- para capturar partidos tardíos de la misma jornada sin frenar días vacíos de calendario.
@@ -128,17 +129,18 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
 
             elseif ev_name == "DAY_PASSED" then
                 day_counter = day_counter + 1
-                if has_pending_command(now) then
+                local safe_from_match_unload = (now - last_match_transition) >= 15
+                if safe_from_match_unload and has_pending_command(now) then
                     run_bridge("command_check", ev_name)
                 end
-                -- Durante simulación rápida de calendario, evitar exportar 2 MB cada día:
-                -- tras un partido del usuario sí sincronizamos completo en los 2 días siguientes
-                -- (para recoger todos los resultados tardíos de esa jornada); en días normales,
-                -- una vez cada 7 días (≈ 1 jornada) con mínimo 30 s entre volcados completos.
+                -- Durante simulación rápida de calendario y especialmente durante la descarga
+                -- del motor 3D al salir de un partido hacia el menú (<15 s), evitar volcados
+                -- pesados de 2.3 MB (24k teamplayerlinks + competitionkits) que congelan el hilo
+                -- principal de Frostbite (sobre todo con speedhack_menu activo).
                 if (now - last_fast_sync) >= 2.2 then
                     last_fast_sync = now
-                    local needs_post_match = (pending_post_match_syncs > 0) and ((now - last_full_sync) >= 6)
-                    local needs_weekly = (day_counter >= 7) and ((now - last_full_sync) >= 30)
+                    local needs_post_match = safe_from_match_unload and (pending_post_match_syncs > 0) and ((now - last_full_sync) >= 12)
+                    local needs_weekly = safe_from_match_unload and (day_counter >= 7) and ((now - last_full_sync) >= 30)
                     if needs_post_match or needs_weekly then
                         if pending_post_match_syncs > 0 then
                             pending_post_match_syncs = pending_post_match_syncs - 1
@@ -155,11 +157,13 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
 
             elseif ev_name == "ABOUT_TO_ENTER_PREMATCH" then
                 -- Nunca exportar tablas pesadas al cargar el motor de partido: solo asegurar fitness de lesionados (<1ms)
+                last_match_transition = now
                 run_bridge("fitness_only", ev_name)
 
             elseif ev_name == "USER_MATCH_COMPLETED"
                 or ev_name == "USER_MATCH_COMPLETED_IN_TOURNAMENT"
                 or ev_name == "USER_INTERNATIONAL_MATCH_COMPLETED" then
+                last_match_transition = now
                 if (now - last_match_export) >= 1.5 then
                     last_match_export = now
                     last_fast_sync = now
@@ -168,16 +172,18 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
                 end
 
             elseif ev_name == "POST_MATCH_REPORTS_DISPLAYED" then
+                -- Al salir del partido hacia el menú Frostbite está liberando la escena 3D:
+                -- hacemos fast_sync ligero en lugar de sync completo de 2.3 MB.
+                last_match_transition = now
                 last_match_export = now
-                last_full_sync = now
                 last_fast_sync = now
-                day_counter = 0
                 pending_post_match_syncs = 2
-                run_bridge("match_completed_full", ev_name)
+                run_bridge("fast_sync", ev_name)
 
             elseif ev_name == "SCREEN_HAS_DONE_LOADING" then
-                -- En navegación normal de menús solo atendemos órdenes pendientes (<0.1ms si no hay comando)
-                if has_pending_command(now) then
+                -- En navegación normal de menús solo atendemos órdenes pendientes cuando ya terminó
+                -- por completo la transición post-partido (>= 5 s).
+                if (now - last_match_transition) >= 5 and has_pending_command(now) then
                     run_bridge("command_check", ev_name)
                 end
             end

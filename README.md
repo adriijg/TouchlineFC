@@ -2,7 +2,7 @@
 
 **Touchline FC** es una aplicación de escritorio portátil (Tauri v2 + Rust + React + SQLite) diseñada para transformar el **Modo Carrera de EA FC 25** en un simulador de fútbol más denso, realista y personalizable.
 
-> **Estado del proyecto:** `v0.3.0-alpha` — Aplicación de escritorio **Tauri v2 + SQLite + Bridge Lua** operativa con HUB completo de club, plantilla, mercado avanzado tipo SoFIFA y motor de negociación de fichajes en 2 fases conectado en vivo con EA FC 25.
+> **Estado del proyecto:** `v0.9.0` — Aplicación de escritorio **Tauri v2 + Rust + React + SQLite + Bridge Lua** con HUB estilo Football Manager, lector en segundo plano de RAM (`fc25_mem.rs`) y del save `ManagerCareer*` (`fc25_save.rs`), simulación determinista de ligas extranjeras, ruedas de prensa, charlas, ojeo, enfermería realista y **Editor/Compilador nativo de Equipaciones** (`.zip` de FIFA Kit Creator → `.fifamod` con icono Touchline FC + minikits Legacy `.dds` + `teamkits`/`player.lua`).
 
 ---
 

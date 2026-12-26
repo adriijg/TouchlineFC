@@ -3449,7 +3449,7 @@ export function App() {
           </div>
         )}
         <header className="launcher-header">
-          <span className="badge">v0.8.0 · Modo Carrera Simulador</span>
+          <span className="badge">v0.9.0 · Modo Carrera Simulador</span>
           <h1>Touchline FC</h1>
           <p>HUB externo y simulador realista para EA FC 25</p>
         </header>
@@ -4394,36 +4394,64 @@ export function App() {
                         },
                       ];
                     }
-                    // Con 2+ competiciones, no prorrateamos ni inventamos minutos: solo mostramos si son exactos
-                    return nonZeroComps.map((c, idx) => {
-                      const recorded =
-                        c.comp_id && c.comp_id > 0
-                          ? (recordedCompMinutes.get(c.comp_id) ?? 0)
-                          : 0;
-                      const exactMins =
-                        c.minutes_played && c.minutes_played > 0
-                          ? c.minutes_played
-                          : recorded > 0
-                            ? recorded
-                            : null;
-                      return {
-                        comp_name:
-                          c.comp_name && c.comp_name !== "Temporada"
-                            ? c.comp_name
-                            : `Competición ${idx + 1}`,
-                        apps: c.apps,
-                        minutes_played: exactMins,
-                        goals: c.goals,
-                        assists: c.assists,
-                        avg_rating: c.avg_rating ?? null,
-                        yellow_cards: c.yellow_cards,
-                        red_cards: c.red_cards,
-                        xg:
-                          typeof c.xg === "number"
-                            ? c.xg
-                            : estimateXg(c.goals, c.assists, c.apps, liveDetail?.position_id),
-                      };
-                    });
+                    // Con 2+ competiciones, restamos por competición lo que el jugador ya disputó en otros clubes
+                    // esta temporada (EA acumula `comp_stats` sin separar club cuando cambia de equipo en la misma liga).
+                    const curS = getCurrentSeasonLabel();
+                    const uTid = liveState?.user_team_id ?? 0;
+                    return nonZeroComps
+                      .map((c, idx) => {
+                        const priorRows = detailCompStats.filter(
+                          (r) =>
+                            r.season_label === curS &&
+                            uTid > 0 &&
+                            r.ea_team_id !== uTid &&
+                            ((c.comp_id && c.comp_id > 0 && r.ea_league_id === c.comp_id) ||
+                              (c.comp_name && r.league_name === c.comp_name))
+                        );
+                        const pApps = priorRows.reduce((s, r) => s + r.apps, 0);
+                        const pGoals = priorRows.reduce((s, r) => s + r.goals, 0);
+                        const pAssists = priorRows.reduce((s, r) => s + r.assists, 0);
+                        const pYc = priorRows.reduce((s, r) => s + r.yellow_cards, 0);
+                        const pRc = priorRows.reduce((s, r) => s + r.red_cards, 0);
+                        const pMins = priorRows.reduce((s, r) => s + r.minutes_played, 0);
+
+                        const clubApps = Math.max(0, c.apps - pApps);
+                        const clubGoals = Math.max(0, c.goals - pGoals);
+                        const clubAssists = Math.max(0, c.assists - pAssists);
+                        const clubYc = Math.max(0, c.yellow_cards - pYc);
+                        const clubRc = Math.max(0, c.red_cards - pRc);
+
+                        const recorded =
+                          c.comp_id && c.comp_id > 0
+                            ? (recordedCompMinutes.get(c.comp_id) ?? 0)
+                            : 0;
+                        const rawExactMins =
+                          c.minutes_played && c.minutes_played > 0
+                            ? Math.max(0, c.minutes_played - pMins)
+                            : recorded > 0
+                              ? recorded
+                              : null;
+                        const exactMins = clubApps > 0 ? rawExactMins : 0;
+                        return {
+                          comp_name:
+                            c.comp_name && c.comp_name !== "Temporada"
+                              ? c.comp_name
+                              : `Competición ${idx + 1}`,
+                          apps: clubApps,
+                          minutes_played: exactMins,
+                          goals: clubGoals,
+                          assists: clubAssists,
+                          avg_rating:
+                            pApps > 0 && clubApps === 0 ? null : (c.avg_rating ?? null),
+                          yellow_cards: clubYc,
+                          red_cards: clubRc,
+                          xg:
+                            pApps === 0 && typeof c.xg === "number"
+                              ? c.xg
+                              : estimateXg(clubGoals, clubAssists, clubApps, liveDetail?.position_id),
+                        };
+                      })
+                      .filter((row) => row.apps > 0);
                   })();
 
                   // Fusionar con lo persistido por competición (BD) para no perder partidos recientes
@@ -4979,38 +5007,62 @@ export function App() {
                         const rt = ld.ratings.find((x) => x.player_id === pid);
                         const anyItem = rt ?? sc ?? as ?? cs ?? yl ?? rd;
                         if (anyItem) {
-                          const goals = Math.round(sc?.value ?? 0);
-                          const assists = Math.round(as?.value ?? 0);
-                          items.push({
-                            id: -lg.league_id,
-                            season_label: curSeason,
-                            ea_player_id: pid,
-                            player_name: detailPlayer.full_name,
-                            ea_team_id: anyItem.team_id,
-                            team_name: anyItem.team_name,
-                            ea_league_id: lg.league_id,
-                            league_name: lg.league_name,
-                            apps: anyItem.apps,
-                            minutes_played: anyItem.apps * 84,
-                            goals,
-                            assists,
-                            xg: Number((goals * 0.88 + assists * 0.14).toFixed(2)),
-                            avg_rating: rt?.value ?? 0,
-                            yellow_cards: Math.round(yl?.value ?? 0),
-                            red_cards: Math.round(rd?.value ?? 0),
-                            clean_sheets: Math.round(cs?.value ?? 0),
-                          });
+                          const priorOtherClubs = !lg.is_simulated
+                            ? detailCompStats.filter(
+                                (r) =>
+                                  r.season_label === curSeason &&
+                                  r.ea_league_id === lg.league_id &&
+                                  r.ea_team_id !== anyItem.team_id
+                              )
+                            : [];
+                          const pApps = priorOtherClubs.reduce((s, r) => s + r.apps, 0);
+                          const pGoals = priorOtherClubs.reduce((s, r) => s + r.goals, 0);
+                          const pAssists = priorOtherClubs.reduce((s, r) => s + r.assists, 0);
+                          const pYl = priorOtherClubs.reduce((s, r) => s + r.yellow_cards, 0);
+                          const pRd = priorOtherClubs.reduce((s, r) => s + r.red_cards, 0);
+                          const pCs = priorOtherClubs.reduce((s, r) => s + r.clean_sheets, 0);
+
+                          const remApps = Math.max(0, anyItem.apps - pApps);
+                          if (remApps > 0) {
+                            const goals = Math.max(0, Math.round(sc?.value ?? 0) - pGoals);
+                            const assists = Math.max(0, Math.round(as?.value ?? 0) - pAssists);
+                            const rawRt = rt?.value ?? 0;
+                            const normRt = rawRt > 10.5 ? rawRt / 10 : rawRt;
+                            items.push({
+                              id: -lg.league_id,
+                              season_label: curSeason,
+                              ea_player_id: pid,
+                              player_name: detailPlayer.full_name,
+                              ea_team_id: anyItem.team_id,
+                              team_name: anyItem.team_name,
+                              ea_league_id: lg.league_id,
+                              league_name: lg.league_name,
+                              apps: remApps,
+                              minutes_played: remApps * 84,
+                              goals,
+                              assists,
+                              xg: Number((goals * 0.88 + assists * 0.14).toFixed(2)),
+                              avg_rating: normRt,
+                              yellow_cards: Math.max(0, Math.round(yl?.value ?? 0) - pYl),
+                              red_cards: Math.max(0, Math.round(rd?.value ?? 0) - pRd),
+                              clean_sheets: Math.max(0, Math.round(cs?.value ?? 0) - pCs),
+                            });
+                          }
                         }
                       }
                       return items;
                     })();
+                    // Clave obligatoria (temporada + CLUB + competición) para no pisar el club anterior
                     const mergedCompStats = (() => {
                       const byKey = new Map<string, PlayerCompetitionStatRow>();
                       for (const r of detailCompStats) {
-                        byKey.set(`${r.season_label}:${r.ea_league_id}`, r);
+                        if (r.apps <= 0) continue;
+                        const norm = r.avg_rating > 10.5 ? { ...r, avg_rating: r.avg_rating / 10 } : r;
+                        byKey.set(`${r.season_label}:${r.ea_team_id}:${r.ea_league_id}`, norm);
                       }
                       for (const r of liveCompEntries) {
-                        const k = `${r.season_label}:${r.ea_league_id}`;
+                        if (r.apps <= 0) continue;
+                        const k = `${r.season_label}:${r.ea_team_id}:${r.ea_league_id}`;
                         if (!byKey.has(k)) byKey.set(k, r);
                       }
                       return Array.from(byKey.values()).sort(
