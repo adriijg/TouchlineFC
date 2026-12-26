@@ -1,6 +1,72 @@
 import { useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { LiveTeamKit } from "../types/career";
+
+interface ClubKitSlotState {
+  team_id: number;
+  kit_type: number;
+  source_zip_name: string;
+  jersey_color: string | null;
+  shorts_color: string | null;
+  socks_color: string | null;
+  crest_color: string | null;
+  crest_shorts_color: string | null;
+  brand_jersey_color: string | null;
+  brand_shorts_color: string | null;
+  blank_png: string | null;
+  minikit_png: string | null;
+  minikit_legacy_dds: string | null;
+  teamkit_fields: Record<string, number>;
+}
+
+interface FifamodTextureSlot {
+  res_name: string;
+  short_label: string;
+  res_index: number;
+  chunk_index: number;
+  width: number;
+  height: number;
+  mip_count: number;
+  logical_size: number;
+  bpp_hint: string;
+  chunk_guid: string;
+}
+
+interface FifamodInspection {
+  path: string;
+  version: number;
+  game: string;
+  title: string;
+  author: string;
+  total_entries: number;
+  texture_slots: FifamodTextureSlot[];
+}
+
+interface FifamodBuildResult {
+  output_path: string;
+  size_bytes: number;
+  replaced_count: number;
+  icon_replaced: boolean;
+  mod_manager_activated: boolean;
+  warnings: string[];
+}
+
+interface SavedMinikitItem {
+  team_id: number;
+  kit_type: number;
+  png_path: string;
+  legacy_dds_exists: boolean;
+}
+
+interface MinikitExportResult {
+  legacy_dds_path: string;
+  library_png_path: string;
+  width: number;
+  height: number;
+  dds_bytes: number;
+}
 
 interface PlayerLuaKitOverride {
   target_team_id: number;
@@ -559,6 +625,252 @@ export function CreateKitPanel({
 }: CreateKitPanelProps) {
   const [luaState, setLuaState] = useState<PlayerLuaKitState | null>(null);
   const [luaMsg, setLuaMsg] = useState<string | null>(null);
+
+  // Estado del importador de texturas (.fifamod nativo) y minikits legacy (.dds)
+  const [baseModInfo, setBaseModInfo] = useState<FifamodInspection | null>(null);
+  const [pendingPngs, setPendingPngs] = useState<Record<string, string>>({});
+  const [outModName, setOutModName] = useState<string>("touchline_kits.fifamod");
+  const [activateInMm, setActivateInMm] = useState<boolean>(true);
+  const [modBuildBusy, setModBuildBusy] = useState<boolean>(false);
+  const [modBuildMsg, setModBuildMsg] = useState<string>("");
+  const [minikitSlot, setMinikitSlot] = useState<number>(0);
+  const [savedMinikits, setSavedMinikits] = useState<SavedMinikitItem[]>([]);
+  const [minikitMsg, setMinikitMsg] = useState<string>("");
+
+  // Slots de ZIPs de FIFA Kit Creator (arrastrar y soltar por equipación)
+  const [clubSlots, setClubSlots] = useState<ClubKitSlotState[]>([]);
+  const [hoveredZipSlot, setHoveredZipSlot] = useState<number | null>(null);
+  const [zipBusySlot, setZipBusySlot] = useState<number | null>(null);
+  const [zipMsg, setZipMsg] = useState<string>("");
+  const [slotsBuildBusy, setSlotsBuildBusy] = useState<boolean>(false);
+
+  const refreshClubSlots = () => {
+    if (!teamId) {
+      setClubSlots([]);
+      return;
+    }
+    invoke<ClubKitSlotState[]>("list_club_kit_slots", { teamId })
+      .then(setClubSlots)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshClubSlots();
+  }, [teamId]);
+
+  const importZipIntoSlot = async (zipPath: string, slotType: number) => {
+    if (!teamId) {
+      setZipMsg("Sincroniza primero tu club en EA FC 25 para identificar su team_id.");
+      return;
+    }
+    if (!zipPath.toLowerCase().endsWith(".zip")) {
+      setZipMsg("Arrastra un archivo .zip descargado desde FIFA Kit Creator.");
+      return;
+    }
+    setZipBusySlot(slotType);
+    setZipMsg(`Importando ZIP en ${KIT_LABELS[slotType] ?? `Kit ${slotType}`}...`);
+    try {
+      const st = await invoke<ClubKitSlotState>("import_kit_zip_for_slot", {
+        zipPath,
+        teamId,
+        kitType: slotType,
+      });
+      refreshClubSlots();
+      refreshMinikits();
+      const tkCount = Object.keys(st.teamkit_fields ?? {}).length;
+      setZipMsg(
+        `✓ ${KIT_LABELS[slotType] ?? `Kit ${slotType}`} importada (${st.source_zip_name})${st.minikit_legacy_dds ? " · Minikit Legacy DDS ✓" : ""}${tkCount > 0 ? ` · ${tkCount} metadatos TeamKits guardados` : ""}`
+      );
+    } catch (err) {
+      setZipMsg(`Error importando ZIP: ${String(err)}`);
+    } finally {
+      setZipBusySlot(null);
+    }
+  };
+
+  const handlePickZipForSlot = async (slotType: number) => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: `Seleccionar ZIP de FIFA Kit Creator para ${KIT_LABELS[slotType] ?? `Kit ${slotType}`}`,
+        filters: [{ name: "Archivo ZIP", extensions: ["zip"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      await importZipIntoSlot(picked, slotType);
+    } catch (err) {
+      setZipMsg(`Error seleccionando ZIP: ${String(err)}`);
+    }
+  };
+
+  const handleClearSlot = async (slotType: number) => {
+    if (!teamId) return;
+    await invoke("clear_club_kit_slot", { teamId, kitType: slotType }).catch(() => {});
+    refreshClubSlots();
+  };
+
+  const handleBuildFromSlots = async () => {
+    if (!teamId) return;
+    setSlotsBuildBusy(true);
+    setZipMsg("Compilando .fifamod con el icono de Touchline FC e instalando en Mod Manager...");
+    try {
+      const res = await invoke<FifamodBuildResult>("build_club_fifamod_from_slots", {
+        teamId,
+        baseModPath: baseModInfo?.path ?? null,
+        outputFilename: outModName,
+        activateInModManager: activateInMm,
+      });
+      const mb = (res.size_bytes / (1024 * 1024)).toFixed(2);
+      setZipMsg(
+        `✓ Mod listo en FIFA Mod Manager: ${res.output_path} (${mb} MB · ${res.replaced_count} texturas · icono Touchline ${res.icon_replaced ? "✓" : "original"}${res.mod_manager_activated ? " · activado automáticamente" : ""})`
+      );
+    } catch (err) {
+      setZipMsg(`Error compilando mod desde ZIPs: ${String(err)}`);
+    } finally {
+      setSlotsBuildBusy(false);
+    }
+  };
+
+  // Drag & Drop nativo de Tauri: detecta sobre qué tarjeta [data-kit-slot] cae el .zip
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    const findSlotAt = (pos?: { x: number; y: number }): number | null => {
+      if (!pos) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const tryPoints: Array<[number, number]> = [
+        [pos.x / dpr, pos.y / dpr],
+        [pos.x, pos.y],
+      ];
+      for (const [cx, cy] of tryPoints) {
+        const el = document.elementFromPoint(cx, cy) as HTMLElement | null;
+        const card = el?.closest?.("[data-kit-slot]") as HTMLElement | null;
+        if (card) {
+          const val = Number(card.getAttribute("data-kit-slot"));
+          if (Number.isFinite(val)) return val;
+        }
+      }
+      return null;
+    };
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const p = event.payload;
+        if (p.type === "over" || p.type === "enter") {
+          setHoveredZipSlot(findSlotAt(p.position));
+        } else if (p.type === "leave") {
+          setHoveredZipSlot(null);
+        } else if (p.type === "drop") {
+          const slotHit = findSlotAt(p.position);
+          setHoveredZipSlot(null);
+          const zipFile = (p.paths ?? []).find((fp) => fp.toLowerCase().endsWith(".zip"));
+          if (zipFile && slotHit !== null) {
+            void importZipIntoSlot(zipFile, slotHit);
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [teamId]);
+
+  const refreshMinikits = () => {
+    invoke<SavedMinikitItem[]>("list_saved_minikits", { teamId: teamId ?? null })
+      .then(setSavedMinikits)
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshMinikits();
+  }, [teamId]);
+
+  const handlePickBaseFifamod = async () => {
+    setModBuildMsg("");
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: "Seleccionar .fifamod base (solo lectura)",
+        filters: [{ name: "EA FC 25 Mod", extensions: ["fifamod"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const info = await invoke<FifamodInspection>("inspect_fifamod_file", { path: picked });
+      setBaseModInfo(info);
+      setPendingPngs({});
+      setModBuildMsg(
+        `Mod cargado (${info.title} · ${info.texture_slots.length} texturas detectadas). El archivo base nunca se modifica.`
+      );
+    } catch (err) {
+      setModBuildMsg(`Error al inspeccionar .fifamod: ${String(err)}`);
+    }
+  };
+
+  const handlePickSlotPng = async (resName: string) => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: `Seleccionar textura PNG para ${resName}`,
+        filters: [{ name: "Imagen", extensions: ["png", "jpg", "jpeg", "webp"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      setPendingPngs((prev) => ({ ...prev, [resName]: picked }));
+    } catch (err) {
+      setModBuildMsg(`Error seleccionando imagen: ${String(err)}`);
+    }
+  };
+
+  const handleCompileFifamod = async () => {
+    if (!baseModInfo) return;
+    const replacements = Object.entries(pendingPngs).map(([res_name, png_path]) => ({
+      res_name,
+      png_path,
+    }));
+    setModBuildBusy(true);
+    setModBuildMsg("Compilando texturas BC1/BC3 + icono Touchline FC...");
+    try {
+      const res = await invoke<FifamodBuildResult>("build_touchline_fifamod", {
+        baseModPath: baseModInfo.path,
+        outputFilename: outModName,
+        replacements,
+        activateInModManager: activateInMm,
+      });
+      const mb = (res.size_bytes / (1024 * 1024)).toFixed(2);
+      setModBuildMsg(
+        `✓ Generado ${res.output_path} (${mb} MB · ${res.replaced_count} texturas · icono Touchline ${res.icon_replaced ? "OK" : "original"}${res.mod_manager_activated ? " · activado en Mod Manager" : ""})`
+      );
+    } catch (err) {
+      setModBuildMsg(`Error compilando .fifamod: ${String(err)}`);
+    } finally {
+      setModBuildBusy(false);
+    }
+  };
+
+  const handleImportMinikit = async () => {
+    if (!teamId) {
+      setMinikitMsg("Sincroniza primero tu club en EA FC 25 para saber su team_id.");
+      return;
+    }
+    setMinikitMsg("");
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: `Seleccionar minikit PNG (con fondo transparente) para ${KIT_LABELS[minikitSlot] ?? `Kit ${minikitSlot}`}`,
+        filters: [{ name: "Imagen PNG", extensions: ["png", "webp"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const res = await invoke<MinikitExportResult>("export_kit_minikit", {
+        pngPath: picked,
+        teamId,
+        kitType: minikitSlot,
+      });
+      setMinikitMsg(
+        `✓ Minikit exportado a Legacy (${res.width}×${res.height} DXT5): ${res.legacy_dds_path}`
+      );
+      refreshMinikits();
+    } catch (err) {
+      setMinikitMsg(`Error exportando minikit: ${String(err)}`);
+    }
+  };
   const [newTargetTeam, setNewTargetTeam] = useState<string>(teamId ? String(teamId) : "");
   const [newTargetKt, setNewTargetKt] = useState<number>(4);
   const [newSourceTeam, setNewSourceTeam] = useState<string>("");
@@ -645,14 +957,24 @@ export function CreateKitPanel({
         }}
       >
         <div>
-          <h2 style={{ margin: 0, fontSize: "1.05rem" }}>Crear nueva equipación</h2>
+          <h2 style={{ margin: 0, fontSize: "1.05rem" }}>Gestor de Equipaciones (.zip → .fifamod)</h2>
           <p className="muted" style={{ margin: "4px 0 0", fontSize: "0.84rem" }}>
-            Diseña las texturas en 3D con <strong>FIFA Kit Creator</strong> y vincula aquí los huecos extra (3.ª, 4.ª, 5.ª…) en <code>player.lua</code>.
+            Descarga el <strong>.zip</strong> desde <strong>FIFA Kit Creator</strong>, arrástralo sobre la equipación que quieras (Local, Visitante, Portero, 3.ª o 4.ª) y Touchline extrae texturas, minikit Legacy y <code>teamkits</code> para generar tu mod listo en FIFA Mod Manager.
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button type="button" onClick={openKitCreator}>
             Abrir FIFA Kit Creator
+          </button>
+          <button
+            type="button"
+            disabled={slotsBuildBusy || clubSlots.length === 0}
+            onClick={handleBuildFromSlots}
+            style={{ background: "var(--accent)", color: "#04130b", fontWeight: 700 }}
+          >
+            {slotsBuildBusy
+              ? "Compilando .fifamod..."
+              : `Compilar e instalar en Mod Manager (${clubSlots.length})`}
           </button>
           {onLaunchModManager && (
             <button type="button" className="btn-secondary" onClick={onLaunchModManager}>
@@ -660,6 +982,176 @@ export function CreateKitPanel({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Tarjetas Drag & Drop por slot de equipación */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: "0.95rem" }}>
+              Equipaciones de {teamName} — Arrastra tus .zip de FIFA Kit Creator
+            </h3>
+            <small className="muted">
+              Al soltar un <code>.zip</code>, Touchline instala el minikit en Legacy (<code>.dds</code>) y guarda los metadatos en <code>kit_overrides.json</code> (persistentes al recargar carrera).
+            </small>
+          </div>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "0.8rem" }}>
+            <span className="muted">Nombre del mod:</span>
+            <input
+              type="text"
+              value={outModName}
+              onChange={(e) => setOutModName(e.target.value)}
+              style={{ width: 190, padding: "4px 8px", fontSize: "0.8rem" }}
+            />
+          </label>
+        </div>
+
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
+            gap: 10,
+          }}
+        >
+          {[
+            { slot: 0, title: "1.ª Equipación (Local)" },
+            { slot: 1, title: "2.ª Equipación (Visitante)" },
+            { slot: 2, title: "Equipación Portero" },
+            { slot: 3, title: "3.ª Equipación" },
+            { slot: 4, title: "4.ª Equipación (Extra)" },
+          ].map(({ slot, title }) => {
+            const assigned = clubSlots.find((s) => s.kit_type === slot) ?? null;
+            const isOver = hoveredZipSlot === slot;
+            const isBusy = zipBusySlot === slot;
+            const tkCount = assigned ? Object.keys(assigned.teamkit_fields ?? {}).length : 0;
+            return (
+              <div
+                key={slot}
+                data-kit-slot={slot}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: 12,
+                  borderRadius: 12,
+                  background: isOver
+                    ? "rgba(34, 197, 94, 0.16)"
+                    : assigned
+                      ? "rgba(34, 197, 94, 0.06)"
+                      : "rgba(255,255,255,0.025)",
+                  border: isOver
+                    ? "2px dashed #4ade80"
+                    : assigned
+                      ? "1px solid rgba(34, 197, 94, 0.35)"
+                      : "1px dashed rgba(255,255,255,0.16)",
+                  transition: "border-color 0.15s, background 0.15s",
+                  minHeight: 190,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <strong style={{ fontSize: "0.84rem" }}>{title}</strong>
+                  <span className="badge-soft" style={{ fontSize: "0.68rem" }}>Slot {slot}</span>
+                </div>
+
+                {assigned ? (
+                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+                    {assigned.minikit_png ? (
+                      <img
+                        src={convertFileSrc(assigned.minikit_png)}
+                        alt={title}
+                        style={{ width: 84, height: 84, objectFit: "contain" }}
+                      />
+                    ) : (
+                      <div
+                        style={{
+                          width: 72,
+                          height: 72,
+                          borderRadius: 10,
+                          background: "rgba(255,255,255,0.05)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: "0.72rem",
+                        }}
+                        className="muted"
+                      >
+                        ZIP cargado
+                      </div>
+                    )}
+                    <small
+                      className="muted"
+                      style={{
+                        fontSize: "0.72rem",
+                        maxWidth: "100%",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={assigned.source_zip_name}
+                    >
+                      {assigned.source_zip_name}
+                    </small>
+                    <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 4, fontSize: "0.68rem" }}>
+                      {assigned.jersey_color && <span className="badge-soft">Camiseta ✓</span>}
+                      {assigned.shorts_color && <span className="badge-soft">Pantalón ✓</span>}
+                      {assigned.socks_color && <span className="badge-soft">Medias ✓</span>}
+                      {assigned.minikit_legacy_dds && <span className="badge-soft">Minikit ✓</span>}
+                      {tkCount > 0 && <span className="badge-soft">TeamKits ({tkCount})</span>}
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      flex: 1,
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      textAlign: "center",
+                      gap: 4,
+                      padding: "10px 4px",
+                    }}
+                  >
+                    <span style={{ fontSize: "1.25rem", opacity: 0.7 }}>📦</span>
+                    <span className="muted" style={{ fontSize: "0.76rem" }}>
+                      {isOver ? "Suelta aquí el .zip" : "Arrastra aquí un .zip"}
+                    </span>
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={isBusy}
+                    style={{ flex: 1, padding: "5px 8px", fontSize: "0.75rem" }}
+                    onClick={() => handlePickZipForSlot(slot)}
+                  >
+                    {isBusy ? "Extrayendo..." : assigned ? "Cambiar .zip" : "Elegir .zip"}
+                  </button>
+                  {assigned && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: "5px 8px", fontSize: "0.75rem" }}
+                      onClick={() => handleClearSlot(slot)}
+                      title="Quitar slot"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {zipMsg && (
+          <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
+            {zipMsg}
+          </p>
+        )}
       </div>
 
       {/* Gestor global de player.lua */}
@@ -782,6 +1274,174 @@ export function CreateKitPanel({
         {luaMsg && (
           <p className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
             {luaMsg}
+          </p>
+        )}
+      </div>
+
+      {/* Importador nativo de texturas (.fifamod con icono Touchline FC) */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: "0.95rem" }}>Compilador de texturas .fifamod (Touchline FC)</h3>
+            <small className="muted">
+              Carga un <code>.fifamod</code> base en solo lectura, sustituye las texturas PNG (camiseta, pantalón, medias) y genera un mod nuevo con el icono de Touchline FC listo para EA FC 25.
+            </small>
+          </div>
+          <button type="button" onClick={handlePickBaseFifamod}>
+            {baseModInfo ? "Cambiar .fifamod base" : "Cargar .fifamod base"}
+          </button>
+        </div>
+
+        {baseModInfo && (
+          <>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, fontSize: "0.8rem" }}>
+              <span className="badge-soft">{baseModInfo.game} · v{baseModInfo.version}</span>
+              <span className="muted">
+                Base: <strong>{baseModInfo.title}</strong> ({baseModInfo.texture_slots.length} ranuras de textura)
+              </span>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="muted">Archivo destino:</span>
+                <input
+                  type="text"
+                  value={outModName}
+                  onChange={(e) => setOutModName(e.target.value)}
+                  style={{ width: 210, padding: "4px 8px", fontSize: "0.8rem" }}
+                />
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={activateInMm}
+                  onChange={(e) => setActivateInMm(e.target.checked)}
+                />
+                <span>Activar en FIFA Mod Manager.json</span>
+              </label>
+              <button
+                type="button"
+                disabled={modBuildBusy}
+                onClick={handleCompileFifamod}
+              >
+                {modBuildBusy
+                  ? "Compilando..."
+                  : `Generar .fifamod (${Object.keys(pendingPngs).length} cambios)`}
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(310px, 1fr))", gap: 8, maxHeight: 280, overflowY: "auto" }}>
+              {baseModInfo.texture_slots
+                .filter((s) => s.res_name.endsWith("_color"))
+                .map((slot) => {
+                  const chosen = pendingPngs[slot.res_name];
+                  return (
+                    <div
+                      key={slot.res_name}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "7px 10px",
+                        borderRadius: 8,
+                        background: chosen ? "rgba(34, 197, 94, 0.1)" : "rgba(255,255,255,0.03)",
+                        border: chosen ? "1px solid rgba(34, 197, 94, 0.35)" : "1px solid rgba(255,255,255,0.07)",
+                        fontSize: "0.78rem",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {slot.short_label}
+                        </div>
+                        <small className="muted">
+                          {slot.width}×{slot.height} · {slot.bpp_hint}
+                          {chosen ? ` · PNG listo` : ""}
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "4px 8px", fontSize: "0.74rem", flexShrink: 0 }}
+                        onClick={() => handlePickSlotPng(slot.res_name)}
+                      >
+                        {chosen ? "Cambiar PNG" : "Elegir PNG"}
+                      </button>
+                    </div>
+                  );
+                })}
+            </div>
+          </>
+        )}
+
+        {modBuildMsg && (
+          <p className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
+            {modBuildMsg}
+          </p>
+        )}
+      </div>
+
+      {/* Minikits en Legacy Explorer (DXT5 .dds + biblioteca local) */}
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: "0.95rem" }}>Minikits en Legacy Explorer ({teamName})</h3>
+            <small className="muted">
+              Convierte un PNG transparente a <code>DXT5 (.dds)</code> y lo instala directamente en{" "}
+              <code>C:\FC 25 Live Editor\mods\legacy\data\ui\imgAssets\kits\</code> sin FIFA Editor Tool.
+            </small>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <select
+              value={minikitSlot}
+              onChange={(e) => setMinikitSlot(Number(e.target.value))}
+              style={{ width: 130 }}
+            >
+              {[0, 1, 2, 3, 4].map((k) => (
+                <option key={k} value={k}>
+                  {KIT_LABELS[k] ?? `Kit ${k}`} ({k})
+                </option>
+              ))}
+            </select>
+            <button type="button" onClick={handleImportMinikit}>
+              Importar minikit PNG → DDS
+            </button>
+          </div>
+        </div>
+
+        {savedMinikits.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+            {savedMinikits.map((mk) => (
+              <div
+                key={`${mk.team_id}-${mk.kit_type}`}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: 4,
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  background: "rgba(255,255,255,0.03)",
+                  border: "1px solid rgba(255,255,255,0.08)",
+                  width: 112,
+                }}
+              >
+                <img
+                  src={convertFileSrc(mk.png_path)}
+                  alt=""
+                  style={{ width: 76, height: 76, objectFit: "contain" }}
+                />
+                <span style={{ fontSize: "0.75rem", fontWeight: 600 }}>
+                  {KIT_LABELS[mk.kit_type] ?? `Kit ${mk.kit_type}`}
+                </span>
+                <small className="muted" style={{ fontSize: "0.68rem" }}>
+                  {mk.legacy_dds_exists ? "Legacy DDS ✓" : "Solo local"}
+                </small>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {minikitMsg && (
+          <p className="muted" style={{ margin: 0, fontSize: "0.78rem" }}>
+            {minikitMsg}
           </p>
         )}
       </div>

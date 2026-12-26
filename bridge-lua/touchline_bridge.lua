@@ -8,6 +8,7 @@ local MATCH_RESULT_FILE = BRIDGE_DIR .. "\\match_result.json"
 local COMMAND_FILE = BRIDGE_DIR .. "\\command.json"
 local COMMAND_ACK_FILE = BRIDGE_DIR .. "\\command_ack.json"
 local ACTIVE_INJURIES_FILE = BRIDGE_DIR .. "\\active_injuries.json"
+local KIT_OVERRIDES_FILE = BRIDGE_DIR .. "\\kit_overrides.json"
 
 local ok_json, json = pcall(require, 'imports/external/json')
 pcall(require, 'imports/other/helpers')
@@ -976,6 +977,88 @@ local function collect_player_awards()
     return out
 end
 
+-- Aplica campos numéricos sobre teamkits (y competitionkits si apply_comp ~= false).
+local function apply_teamkit_entry(tid, ktype, fields, apply_comp)
+    if not (tid and tid > 0 and ktype ~= nil and ktype >= 0 and ktype <= 10 and type(fields) == "table" and LE and LE.db) then
+        return 0, 0
+    end
+    local tables = (apply_comp ~= false) and { "teamkits", "competitionkits" } or { "teamkits" }
+    local updated_rows = 0
+    local updated_fields = 0
+    for _, tbl_name in ipairs(tables) do
+        local tk_tbl = LE.db:GetTable(tbl_name)
+        if tk_tbl and tk_tbl.fields then
+            local f = tk_tbl.fields
+            local tid_col = (f.teamtechid and "teamtechid") or (f.teamid and "teamid") or nil
+            local kt_col = (f.teamkittypetechid and "teamkittypetechid") or (f.teamkittypeid and "teamkittypeid") or (f.kittypeid and "kittypeid") or (f.kitid and "kitid") or nil
+            if tid_col and kt_col then
+                local r = safe_first_record(tk_tbl)
+                while r > 0 do
+                    local ok_t, cur_tid = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, tid_col)) end)
+                    local ok_k, cur_kt = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, kt_col)) end)
+                    if ok_t and ok_k and cur_tid == math.floor(tid) and cur_kt == math.floor(ktype) then
+                        local row_touched = false
+                        for fn, val in pairs(fields) do
+                            local n = tonumber(val)
+                            if n and f[fn] then
+                                local ok_s = pcall(function()
+                                    tk_tbl:SetRecordFieldValue(r, fn, math.floor(n))
+                                end)
+                                if ok_s then
+                                    updated_fields = updated_fields + 1
+                                    row_touched = true
+                                end
+                            end
+                        end
+                        if row_touched then updated_rows = updated_rows + 1 end
+                    end
+                    r = tk_tbl:GetNextValidRecord()
+                end
+            end
+        end
+    end
+    return updated_fields, updated_rows
+end
+
+local function read_kit_overrides()
+    if not ok_json or not json or not json.decode then return {} end
+    local ok_f, fh = pcall(io.open, KIT_OVERRIDES_FILE, "r")
+    if not ok_f or not fh then return {} end
+    local raw = fh:read("*a")
+    pcall(fh.close, fh)
+    if not raw or raw == "" then return {} end
+    local ok_d, parsed = pcall(json.decode, raw)
+    if ok_d and type(parsed) == "table" then return parsed end
+    return {}
+end
+
+local function save_kit_override(tid, ktype, fields, apply_comp)
+    local overrides = read_kit_overrides()
+    local key = string.format("%d_%d", math.floor(tid), math.floor(ktype))
+    overrides[key] = {
+        teamid = math.floor(tid),
+        teamkittypeid = math.floor(ktype),
+        apply_competitionkits = (apply_comp ~= false),
+        fields = fields,
+        updated_at = safe_time(),
+    }
+    write_json_atomic(KIT_OVERRIDES_FILE, overrides)
+end
+
+local function reapply_saved_kit_overrides()
+    local overrides = read_kit_overrides()
+    local total_applied = 0
+    for _, entry in pairs(overrides) do
+        if type(entry) == "table" and entry.teamid and entry.teamkittypeid ~= nil and type(entry.fields) == "table" then
+            local nf = apply_teamkit_entry(entry.teamid, entry.teamkittypeid, entry.fields, entry.apply_competitionkits)
+            if nf > 0 then total_applied = total_applied + 1 end
+        end
+    end
+    if total_applied > 0 then
+        log(string.format("Reaplicados %d overrides persistentes de teamkits/competitionkits", total_applied))
+    end
+end
+
 local function export_career_state(trigger_event, full_sync)
     local in_cm = false
     if IsInCM then
@@ -1004,6 +1087,16 @@ local function export_career_state(trigger_event, full_sync)
         or (trigger_event == "sell_player")
         or (trigger_event == "loan_player")
         or (trigger_event == "manual")
+
+    -- Reaplicar automáticamente los metadatos de teamkits/competitionkits guardados por Touchline FC
+    -- al cargar carrera o arrancar, ya que EA FC 25 no persiste ediciones en RAM de teamkits en el save.
+    if trigger_event == "ENTERED_HUB_FIRST_TIME" or trigger_event == "autorun_init" then
+        pcall(function()
+            if type(reapply_saved_kit_overrides) == "function" then
+                reapply_saved_kit_overrides()
+            end
+        end)
+    end
 
     local user_team_id = nil
     if GetUserTeamID then
@@ -3691,46 +3784,15 @@ local function execute_single_command(cmd)
         local fields = cmd.payload and cmd.payload.fields
         local apply_comp = not (cmd.payload and cmd.payload.apply_competitionkits == false)
         if tid and tid > 0 and ktype ~= nil and ktype >= 0 and ktype <= 10 and type(fields) == "table" and LE and LE.db then
-            local tables = apply_comp and { "teamkits", "competitionkits" } or { "teamkits" }
-            local updated_rows = 0
-            local updated_fields = 0
-            for _, tbl_name in ipairs(tables) do
-                local tk_tbl = LE.db:GetTable(tbl_name)
-                if tk_tbl and tk_tbl.fields then
-                    local f = tk_tbl.fields
-                    local tid_col = (f.teamtechid and "teamtechid") or (f.teamid and "teamid") or nil
-                    local kt_col = (f.teamkittypetechid and "teamkittypetechid") or (f.teamkittypeid and "teamkittypeid") or (f.kittypeid and "kittypeid") or (f.kitid and "kitid") or nil
-                    if tid_col and kt_col then
-                        local r = safe_first_record(tk_tbl)
-                        while r > 0 do
-                            local ok_t, cur_tid = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, tid_col)) end)
-                            local ok_k, cur_kt = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, kt_col)) end)
-                            if ok_t and ok_k and cur_tid == math.floor(tid) and cur_kt == math.floor(ktype) then
-                                local row_touched = false
-                                for fn, val in pairs(fields) do
-                                    local n = tonumber(val)
-                                    if n and f[fn] then
-                                        local ok_s = pcall(function()
-                                            tk_tbl:SetRecordFieldValue(r, fn, math.floor(n))
-                                        end)
-                                        if ok_s then
-                                            updated_fields = updated_fields + 1
-                                            row_touched = true
-                                        end
-                                    end
-                                end
-                                if row_touched then updated_rows = updated_rows + 1 end
-                            end
-                            r = tk_tbl:GetNextValidRecord()
-                        end
-                    end
-                end
-            end
+            local updated_fields, updated_rows = apply_teamkit_entry(tid, ktype, fields, apply_comp)
             ok_exec = (updated_fields > 0)
             msg = ok_exec
-                and string.format("Equipación %d actualizada (%d campos en %d filas)", math.floor(ktype), updated_fields, updated_rows)
+                and string.format("Equipación %d actualizada (%d campos en %d filas) y guardada en kit_overrides.json", math.floor(ktype), updated_fields, updated_rows)
                 or "No se encontraron registros de equipación para ese club/tipo"
-            if ok_exec then pcall(export_career_state, "set_teamkit") end
+            if ok_exec then
+                pcall(save_kit_override, tid, ktype, fields, apply_comp)
+                pcall(export_career_state, "set_teamkit")
+            end
         else
             msg = "Parámetros de equipación inválidos o LE.db no disponible"
         end

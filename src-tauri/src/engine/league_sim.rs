@@ -20,6 +20,9 @@ pub struct SimPlayerInput {
     pub ea_team_id: i64,
     pub ovr: i64,
     pub position_id: i64,
+    /// Fecha efectiva (`YYYYMMDD`) en la que llegó al club actual esta temporada.
+    /// Si existe, no jugará jornadas simuladas anteriores a esa fecha.
+    pub joined_date_int: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -408,12 +411,17 @@ pub fn simulate_league_with_stats(
             (home, hs, hg, ag),
             (away, aws, ag, hg),
         ] {
+            let eligible_xi: Vec<&SimPlayerInput> = tstr
+                .xi
+                .iter()
+                .filter(|p| p.joined_date_int.map_or(true, |jd| date_int >= jd))
+                .collect();
             let mut match_goals: HashMap<i64, i64> = HashMap::new();
             let mut match_assists: HashMap<i64, i64> = HashMap::new();
 
-            let goal_weights: Vec<(&SimPlayerInput, f64)> = tstr
-                .xi
+            let goal_weights: Vec<(&SimPlayerInput, f64)> = eligible_xi
                 .iter()
+                .copied()
                 .map(|p| {
                     let b = pos_bucket(p.position_id);
                     let base = match b {
@@ -428,9 +436,9 @@ pub fn simulate_league_with_stats(
                 })
                 .collect();
 
-            let assist_weights: Vec<(&SimPlayerInput, f64)> = tstr
-                .xi
+            let assist_weights: Vec<(&SimPlayerInput, f64)> = eligible_xi
                 .iter()
+                .copied()
                 .map(|p| {
                     let b = pos_bucket(p.position_id);
                     let base = match p.position_id {
@@ -463,7 +471,7 @@ pub fn simulate_league_with_stats(
             }
 
             let gk_id = tstr.gk.as_ref().map(|g| g.ea_player_id);
-            for p in &tstr.xi {
+            for p in &eligible_xi {
                 let acc = p_acc.entry(p.ea_player_id).or_insert_with(|| PlayerAcc {
                     name: p.name.clone(),
                     team_id: team_ref.ea_team_id,
@@ -741,9 +749,14 @@ pub fn simulate_euro_league_phase(
         }
 
         for (team_ref, tstr, gf, ga) in [(home, hs, hg, ag), (away, aws, ag, hg)] {
+            let eligible_xi: Vec<&SimPlayerInput> = tstr
+                .xi
+                .iter()
+                .filter(|p| p.joined_date_int.map_or(true, |jd| date_int >= jd))
+                .collect();
             let mut match_goals: HashMap<i64, i64> = HashMap::new();
             let mut match_assists: HashMap<i64, i64> = HashMap::new();
-            let goal_weights: Vec<(&SimPlayerInput, f64)> = tstr.xi.iter().map(|p| {
+            let goal_weights: Vec<(&SimPlayerInput, f64)> = eligible_xi.iter().copied().map(|p| {
                 let base = match pos_bucket(p.position_id) {
                     "ATT" => 5.2, "MID" => 1.7, "DEF" => 0.32, _ => 0.0,
                 };
@@ -751,7 +764,7 @@ pub fn simulate_euro_league_phase(
                 let streak = player_streak_factor(season_label, p.ea_player_id, md);
                 (p, base * ovr_factor * streak)
             }).collect();
-            let assist_weights: Vec<(&SimPlayerInput, f64)> = tstr.xi.iter().map(|p| {
+            let assist_weights: Vec<(&SimPlayerInput, f64)> = eligible_xi.iter().copied().map(|p| {
                 let b = pos_bucket(p.position_id);
                 let base = match p.position_id {
                     18 | 23 | 27 => 4.2, 14 | 12 | 16 => 3.0,
@@ -775,7 +788,7 @@ pub fn simulate_euro_league_phase(
                 }
             }
             let gk_id = tstr.gk.as_ref().map(|g| g.ea_player_id);
-            for p in &tstr.xi {
+            for p in &eligible_xi {
                 let acc = p_acc.entry(p.ea_player_id).or_insert_with(|| PlayerAcc {
                     name: p.name.clone(), team_id: team_ref.ea_team_id,
                     team_name: team_ref.name.clone(), ovr: p.ovr, ..Default::default()
@@ -1326,17 +1339,17 @@ mod tests {
 
     fn fake_team(id: i64, name: &str, ovr: i64) -> SimTeamInput {
         let players = vec![
-            SimPlayerInput { ea_player_id: id * 100 + 1, name: format!("GK {name}"), ea_team_id: id, ovr, position_id: 0 },
-            SimPlayerInput { ea_player_id: id * 100 + 2, name: format!("CB1 {name}"), ea_team_id: id, ovr, position_id: 5 },
-            SimPlayerInput { ea_player_id: id * 100 + 3, name: format!("CB2 {name}"), ea_team_id: id, ovr, position_id: 5 },
-            SimPlayerInput { ea_player_id: id * 100 + 4, name: format!("LB {name}"), ea_team_id: id, ovr, position_id: 7 },
-            SimPlayerInput { ea_player_id: id * 100 + 5, name: format!("RB {name}"), ea_team_id: id, ovr, position_id: 3 },
-            SimPlayerInput { ea_player_id: id * 100 + 6, name: format!("CM1 {name}"), ea_team_id: id, ovr, position_id: 14 },
-            SimPlayerInput { ea_player_id: id * 100 + 7, name: format!("CM2 {name}"), ea_team_id: id, ovr, position_id: 14 },
-            SimPlayerInput { ea_player_id: id * 100 + 8, name: format!("CAM {name}"), ea_team_id: id, ovr, position_id: 18 },
-            SimPlayerInput { ea_player_id: id * 100 + 9, name: format!("LW {name}"), ea_team_id: id, ovr, position_id: 27 },
-            SimPlayerInput { ea_player_id: id * 100 + 10, name: format!("RW {name}"), ea_team_id: id, ovr, position_id: 23 },
-            SimPlayerInput { ea_player_id: id * 100 + 11, name: format!("ST {name}"), ea_team_id: id, ovr: ovr + 2, position_id: 25 },
+            SimPlayerInput { ea_player_id: id * 100 + 1, name: format!("GK {name}"), ea_team_id: id, ovr, position_id: 0, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 2, name: format!("CB1 {name}"), ea_team_id: id, ovr, position_id: 5, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 3, name: format!("CB2 {name}"), ea_team_id: id, ovr, position_id: 5, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 4, name: format!("LB {name}"), ea_team_id: id, ovr, position_id: 7, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 5, name: format!("RB {name}"), ea_team_id: id, ovr, position_id: 3, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 6, name: format!("CM1 {name}"), ea_team_id: id, ovr, position_id: 14, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 7, name: format!("CM2 {name}"), ea_team_id: id, ovr, position_id: 14, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 8, name: format!("CAM {name}"), ea_team_id: id, ovr, position_id: 18, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 9, name: format!("LW {name}"), ea_team_id: id, ovr, position_id: 27, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 10, name: format!("RW {name}"), ea_team_id: id, ovr, position_id: 23, joined_date_int: None },
+            SimPlayerInput { ea_player_id: id * 100 + 11, name: format!("ST {name}"), ea_team_id: id, ovr: ovr + 2, position_id: 25, joined_date_int: None },
         ];
         SimTeamInput {
             ea_team_id: id,
@@ -1344,6 +1357,35 @@ mod tests {
             fallback_ovr: ovr,
             players,
         }
+    }
+
+    #[test]
+    fn winter_transfer_only_plays_matches_after_arrival_date() {
+        let mut teams = vec![
+            fake_team(1, "Chelsea", 85),
+            fake_team(2, "Liverpool", 85),
+            fake_team(3, "Aston Villa", 80),
+            fake_team(4, "Everton", 75),
+        ];
+        // Fichaje de invierno que llega el 1/1/2042
+        let winter_pid = teams[0].players[3].ea_player_id;
+        teams[0].players[3].joined_date_int = Some(20420101);
+
+        let before = simulate_league_with_stats(13, "Premier League", "2041/42", 20420101 - 1, &teams).unwrap();
+        assert!(
+            before.player_stats.iter().all(|ps| ps.ea_player_id != winter_pid),
+            "Un jugador fichado el 1/1/2042 no puede tener partidos simulados antes de enero"
+        );
+
+        let later = simulate_league_with_stats(13, "Premier League", "2041/42", 20420530, &teams).unwrap();
+        let later_stat = later.player_stats.iter().find(|ps| ps.ea_player_id == winter_pid).unwrap();
+        let teammate_stat = later.player_stats.iter().find(|ps| ps.ea_player_id == teams[0].players[1].ea_player_id).unwrap();
+        assert!(
+            later_stat.apps < teammate_stat.apps,
+            "Un fichaje de invierno debe tener menos partidos ({}) que un titular de toda la temporada ({})",
+            later_stat.apps,
+            teammate_stat.apps
+        );
     }
 
     #[test]

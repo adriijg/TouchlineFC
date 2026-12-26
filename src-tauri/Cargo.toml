@@ -21,6 +21,8 @@ csv = "1"
 thiserror = "2"
 notify = "7"
 tauri-plugin-dialog = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Optimizar en modo desarrollo (tauri dev) para que simulación de ligas, SQLite y
 # lectura de memoria corran ~25x más rápido sin bloquear y manteniendo debugabilidad.

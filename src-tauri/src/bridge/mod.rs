@@ -11,6 +11,7 @@ use crate::error::AppError;
 
 pub mod fc25_mem;
 pub mod fc25_save;
+pub mod fifamod;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerDate {

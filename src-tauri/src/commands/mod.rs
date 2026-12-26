@@ -8696,6 +8696,41 @@ pub async fn sync_live_standings_cache(
             }
         }
 
+        // Fechas efectivas de llegada al club actual esta temporada (evita que fichajes de invierno
+        // acumulen 19 partidos simulados de agosto–diciembre con su nuevo equipo).
+        let mut joined_dates: HashMap<(i64, i64), i64> = HashMap::new();
+        if let Ok(mut js) = conn.prepare(
+            "SELECT ea_player_id, to_team_id, in_game_date
+             FROM club_transfer_history
+             WHERE season_label = ?1 AND ea_player_id IS NOT NULL AND to_team_id IS NOT NULL",
+        ) {
+            if let Ok(rows) = js.query_map([&season_label], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            }) {
+                for (pid, to_tid, dstr) in rows.flatten() {
+                    let parts: Vec<&str> = dstr.trim().split('/').collect();
+                    if parts.len() == 3 {
+                        if let (Ok(d), Ok(m), Ok(y)) = (
+                            parts[0].parse::<i64>(),
+                            parts[1].parse::<i64>(),
+                            parts[2].parse::<i64>(),
+                        ) {
+                            // Un acuerdo cerrado fuera de ventana (sep–dic) se hace efectivo el 1 de enero.
+                            let eff = if (9..=12).contains(&m) {
+                                (y + 1) * 10000 + 101
+                            } else {
+                                y * 10000 + m * 100 + d
+                            };
+                            let entry = joined_dates.entry((pid, to_tid)).or_insert(eff);
+                            if eff > *entry {
+                                *entry = eff;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut players_by_team: HashMap<i64, Vec<SimPlayerInput>> = HashMap::new();
         if let Ok(mut ps) = conn.prepare(
             "SELECT p.ea_player_id, p.full_name, t.ea_team_id, COALESCE(p.ovr, 68), COALESCE(p.position_id, 14)
@@ -8704,12 +8739,15 @@ pub async fn sync_live_standings_cache(
              WHERE p.ea_player_id IS NOT NULL AND t.ea_team_id IS NOT NULL",
         ) {
             if let Ok(rows) = ps.query_map([], |r| {
+                let pid: i64 = r.get(0)?;
+                let tid: i64 = r.get(2)?;
                 Ok(SimPlayerInput {
-                    ea_player_id: r.get(0)?,
+                    ea_player_id: pid,
                     name: r.get(1)?,
-                    ea_team_id: r.get(2)?,
+                    ea_team_id: tid,
                     ovr: r.get(3)?,
                     position_id: r.get(4)?,
+                    joined_date_int: joined_dates.get(&(pid, tid)).copied(),
                 })
             }) {
                 for p in rows.flatten() {
@@ -8786,6 +8824,12 @@ pub async fn sync_live_standings_cache(
                     if let Ok(json_str) = serde_json::to_string(&sim_res.standing) {
                         let _ = upd.execute(rusqlite::params![json_str, season_label, lid]);
                     }
+                    // Limpiar filas obsoletas de esta liga simulada (p. ej. fichajes de invierno
+                    // que antes tenían partidos simulados erróneos de la primera vuelta).
+                    let _ = tx.execute(
+                        "DELETE FROM player_competition_stats WHERE season_label = ?1 AND ea_league_id = ?2",
+                        rusqlite::params![season_label, lid],
+                    );
                     for ps in &sim_res.player_stats {
                         let _ = ups_p.execute(rusqlite::params![
                             season_label,
@@ -8823,6 +8867,21 @@ pub async fn sync_live_standings_cache(
                             ps.clean_sheets,
                         ]);
                     }
+                    // Eliminar filas huérfanas en player_season_history de clubes de esta liga simulada
+                    // que ya no tengan ninguna competición registrada para esa temporada/club.
+                    for t in &sim_teams {
+                        let _ = tx.execute(
+                            "DELETE FROM player_season_history
+                             WHERE season_label = ?1 AND ea_team_id = ?2
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM player_competition_stats c
+                                 WHERE c.season_label = player_season_history.season_label
+                                   AND c.ea_player_id = player_season_history.ea_player_id
+                                   AND c.ea_team_id = player_season_history.ea_team_id
+                               )",
+                            rusqlite::params![season_label, t.ea_team_id],
+                        );
+                    }
                 }
             }
         }
@@ -8856,15 +8915,49 @@ pub async fn sync_live_standings_cache(
                         for (tid, ovr) in rows.flatten() { team_ovrs_adv.insert(tid, ovr); }
                     }
                 }
+                let mut joined_dates_adv: HashMap<(i64, i64), i64> = HashMap::new();
+                if let Ok(mut js) = conn.prepare(
+                    "SELECT ea_player_id, to_team_id, in_game_date
+                     FROM club_transfer_history
+                     WHERE season_label = ?1 AND ea_player_id IS NOT NULL AND to_team_id IS NOT NULL",
+                ) {
+                    if let Ok(rows) = js.query_map([&season_label], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                    }) {
+                        for (pid, to_tid, dstr) in rows.flatten() {
+                            let parts: Vec<&str> = dstr.trim().split('/').collect();
+                            if parts.len() == 3 {
+                                if let (Ok(d), Ok(m), Ok(y)) = (
+                                    parts[0].parse::<i64>(),
+                                    parts[1].parse::<i64>(),
+                                    parts[2].parse::<i64>(),
+                                ) {
+                                    let eff = if (9..=12).contains(&m) {
+                                        (y + 1) * 10000 + 101
+                                    } else {
+                                        y * 10000 + m * 100 + d
+                                    };
+                                    let entry = joined_dates_adv.entry((pid, to_tid)).or_insert(eff);
+                                    if eff > *entry { *entry = eff; }
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut players_adv: HashMap<i64, Vec<SimPlayerInput>> = HashMap::new();
                 if let Ok(mut ps) = conn.prepare(
                     "SELECT p.ea_player_id, p.full_name, t.ea_team_id, COALESCE(p.ovr, 68), COALESCE(p.position_id, 14)
                      FROM players p JOIN teams t ON t.id = p.team_id
                      WHERE p.ea_player_id IS NOT NULL AND t.ea_team_id IS NOT NULL",
                 ) {
-                    if let Ok(rows) = ps.query_map([], |r| Ok(SimPlayerInput {
-                        ea_player_id: r.get(0)?, name: r.get(1)?, ea_team_id: r.get(2)?, ovr: r.get(3)?, position_id: r.get(4)?,
-                    })) {
+                    if let Ok(rows) = ps.query_map([], |r| {
+                        let pid: i64 = r.get(0)?;
+                        let tid: i64 = r.get(2)?;
+                        Ok(SimPlayerInput {
+                            ea_player_id: pid, name: r.get(1)?, ea_team_id: tid, ovr: r.get(3)?, position_id: r.get(4)?,
+                            joined_date_int: joined_dates_adv.get(&(pid, tid)).copied(),
+                        })
+                    }) {
                         for p in rows.flatten() { players_adv.entry(p.ea_team_id).or_default().push(p); }
                     }
                 }
@@ -9125,6 +9218,7 @@ pub async fn sync_live_standings_cache(
                             ea_team_id: r.get(2)?,
                             ovr: r.get(3)?,
                             position_id: r.get(4)?,
+                            joined_date_int: None,
                         })
                     }) {
                         for p in rows.flatten() {
@@ -14232,4 +14326,242 @@ pub fn open_external_url(url: String) -> Result<(), AppError> {
         std::process::Command::new("xdg-open").arg(trimmed).spawn()?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Motor de equipaciones: .fifamod nativo (icono Touchline FC) y minikits legacy
+// ---------------------------------------------------------------------------
+
+fn touchline_kits_library_dir() -> PathBuf {
+    let userprofile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".to_string());
+    PathBuf::from(userprofile)
+        .join("Documents")
+        .join("TouchlineFC")
+        .join("kits")
+}
+
+#[tauri::command]
+pub fn inspect_fifamod_file(path: String) -> Result<bridge::fifamod::FifamodInspection, AppError> {
+    bridge::fifamod::inspect_fifamod(std::path::Path::new(path.trim())).map_err(AppError::Message)
+}
+
+#[tauri::command]
+pub fn build_touchline_fifamod(
+    base_mod_path: String,
+    output_filename: Option<String>,
+    replacements: Vec<bridge::fifamod::TextureReplacement>,
+    activate_in_mod_manager: Option<bool>,
+) -> Result<bridge::fifamod::FifamodBuildResult, AppError> {
+    let mm_root = bridge::fifamod::default_mod_manager_root().ok_or_else(|| {
+        AppError::Message(
+            "No se detectó FIFA Mod Manager instalado en el equipo para guardar el .fifamod."
+                .to_string(),
+        )
+    })?;
+    let fname = output_filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("touchline_kits.fifamod");
+    let safe_name = if fname.to_lowercase().ends_with(".fifamod") {
+        fname.to_string()
+    } else {
+        format!("{fname}.fifamod")
+    };
+    let out_path = mm_root.join("Mods").join("FC25").join(safe_name);
+    let mm_json = mm_root.join("FIFA Mod Manager.json");
+    bridge::fifamod::build_fifamod_from_base(
+        std::path::Path::new(base_mod_path.trim()),
+        &out_path,
+        &replacements,
+        activate_in_mod_manager.unwrap_or(true),
+        Some(&mm_json),
+    )
+    .map_err(AppError::Message)
+}
+
+#[tauri::command]
+pub fn export_kit_minikit(
+    png_path: String,
+    team_id: i64,
+    kit_type: i64,
+) -> Result<bridge::fifamod::MinikitExportResult, AppError> {
+    if team_id <= 0 || !(0..=10).contains(&kit_type) {
+        return Err(AppError::Message("team_id o kit_type fuera de rango.".to_string()));
+    }
+    let legacy_root = bridge::fifamod::default_le_legacy_root();
+    let lib_dir = touchline_kits_library_dir();
+    bridge::fifamod::export_legacy_minikit(
+        std::path::Path::new(png_path.trim()),
+        team_id,
+        kit_type,
+        &legacy_root,
+        &lib_dir,
+    )
+    .map_err(AppError::Message)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedMinikitItem {
+    pub team_id: i64,
+    pub kit_type: i64,
+    pub png_path: String,
+    pub legacy_dds_exists: bool,
+}
+
+#[tauri::command]
+pub fn list_saved_minikits(team_id: Option<i64>) -> Result<Vec<SavedMinikitItem>, AppError> {
+    let lib_dir = touchline_kits_library_dir();
+    let legacy_dir = bridge::fifamod::default_le_legacy_root()
+        .join("data")
+        .join("ui")
+        .join("imgAssets")
+        .join("kits");
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&lib_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(rest) = name.strip_prefix("minikit_").and_then(|s| s.strip_suffix(".png")) {
+                let parts: Vec<&str> = rest.split('_').collect();
+                if parts.len() == 2 {
+                    if let (Ok(tid), Ok(kt)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+                        if team_id.map_or(true, |wanted| wanted == tid) {
+                            let dds = legacy_dir.join(format!("j{kt}_{tid}_0.dds"));
+                            out.push(SavedMinikitItem {
+                                team_id: tid,
+                                kit_type: kt,
+                                png_path: path.display().to_string(),
+                                legacy_dds_exists: dds.exists(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by_key(|x| (x.team_id, x.kit_type));
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn import_kit_zip_for_slot(
+    zip_path: String,
+    team_id: i64,
+    kit_type: i64,
+) -> Result<bridge::fifamod::ClubKitSlotState, AppError> {
+    if team_id <= 0 || !(0..=10).contains(&kit_type) {
+        return Err(AppError::Message("team_id o kit_type fuera de rango.".to_string()));
+    }
+    let userprofile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".to_string());
+    let bridge_dir = PathBuf::from(&userprofile)
+        .join("Documents")
+        .join("TouchlineFC")
+        .join("bridge");
+    bridge::fifamod::import_kit_zip_slot(
+        std::path::Path::new(zip_path.trim()),
+        team_id,
+        kit_type,
+        &touchline_kits_library_dir(),
+        &bridge::fifamod::default_le_legacy_root(),
+        &bridge_dir,
+    )
+    .map_err(AppError::Message)
+}
+
+#[tauri::command]
+pub fn list_club_kit_slots(team_id: i64) -> Result<Vec<bridge::fifamod::ClubKitSlotState>, AppError> {
+    if team_id <= 0 {
+        return Ok(Vec::new());
+    }
+    Ok(bridge::fifamod::list_club_kit_slots(
+        team_id,
+        &touchline_kits_library_dir(),
+    ))
+}
+
+#[tauri::command]
+pub fn clear_club_kit_slot(team_id: i64, kit_type: i64) -> Result<(), AppError> {
+    let slot_dir = touchline_kits_library_dir()
+        .join(format!("team_{team_id}"))
+        .join(format!("slot_{kit_type}"));
+    if slot_dir.exists() {
+        let _ = std::fs::remove_dir_all(&slot_dir);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn build_club_fifamod_from_slots(
+    team_id: i64,
+    base_mod_path: Option<String>,
+    output_filename: Option<String>,
+    activate_in_mod_manager: Option<bool>,
+) -> Result<bridge::fifamod::FifamodBuildResult, AppError> {
+    let mm_root = bridge::fifamod::default_mod_manager_root().ok_or_else(|| {
+        AppError::Message("No se detectó FIFA Mod Manager en el equipo.".to_string())
+    })?;
+    let mods_dir = mm_root.join("Mods").join("FC25");
+
+    // Si el usuario no pasó un .fifamod base explícito, buscamos automáticamente el primer .fifamod
+    // en Mods\FC25 que contenga texturas del club (p. ej. atm_mod.fifamod para team_id=240).
+    let base_path: PathBuf = if let Some(explicit) = base_mod_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(explicit)
+    } else {
+        let mut auto_found: Option<PathBuf> = None;
+        if let Ok(rd) = std::fs::read_dir(&mods_dir) {
+            let mut candidates: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+                    name.ends_with(".fifamod") && !name.starts_with("touchline_")
+                })
+                .collect();
+            candidates.sort();
+            for cand in candidates {
+                if let Ok(insp) = bridge::fifamod::inspect_fifamod(&cand) {
+                    if insp
+                        .texture_slots
+                        .iter()
+                        .any(|s| s.res_name.contains(&format!("_{team_id}/")) || s.res_name.contains(&format!("_{team_id}_")))
+                    {
+                        auto_found = Some(cand);
+                        break;
+                    }
+                }
+            }
+        }
+        auto_found.ok_or_else(|| {
+            AppError::Message(format!(
+                "No se encontró automáticamente un .fifamod base para el club #{team_id} en {}. Selecciónalo manualmente una vez.",
+                mods_dir.display()
+            ))
+        })?
+    };
+
+    let fname = output_filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("touchline_kits.fifamod");
+    let safe_name = if fname.to_lowercase().ends_with(".fifamod") {
+        fname.to_string()
+    } else {
+        format!("{fname}.fifamod")
+    };
+    let out_path = mods_dir.join(safe_name);
+    let mm_json = mm_root.join("FIFA Mod Manager.json");
+
+    bridge::fifamod::build_club_fifamod_from_slots(
+        team_id,
+        &base_path,
+        &out_path,
+        &touchline_kits_library_dir(),
+        activate_in_mod_manager.unwrap_or(true),
+        Some(&mm_json),
+    )
+    .map_err(AppError::Message)
 }

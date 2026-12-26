@@ -188,6 +188,14 @@ pub fn run() {
             commands::delete_player_lua_kit_override,
             commands::launch_fifa_mod_manager,
             commands::open_external_url,
+            commands::inspect_fifamod_file,
+            commands::build_touchline_fifamod,
+            commands::export_kit_minikit,
+            commands::list_saved_minikits,
+            commands::import_kit_zip_for_slot,
+            commands::list_club_kit_slots,
+            commands::clear_club_kit_slot,
+            commands::build_club_fifamod_from_slots,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");
