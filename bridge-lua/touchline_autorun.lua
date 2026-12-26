@@ -76,6 +76,9 @@ local last_fast_sync = 0
 local last_full_sync = 0
 local last_match_export = 0
 local day_counter = 0
+-- Tras cada partido del usuario, hacemos sync completo al avanzar los siguientes 2 días
+-- para capturar partidos tardíos de la misma jornada sin frenar días vacíos de calendario.
+local pending_post_match_syncs = 0
 
 -- Whitelist estricta por ID numérico para no entrar en Lua desde eventos/hilos de carga o simulación IA
 -- 7 = USER_MATCH_COMPLETED, 8 = USER_MATCH_COMPLETED_IN_TOURNAMENT, 10 = USER_INTERNATIONAL_MATCH_COMPLETED,
@@ -129,10 +132,17 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
                     run_bridge("command_check", ev_name)
                 end
                 -- Durante simulación rápida de calendario, evitar exportar 2 MB cada día:
-                -- aplicamos solo fitness de lesionados y hacemos sync ligero cada >= 2.2s (o completo cada 10 días y >= 90s)
+                -- tras un partido del usuario sí sincronizamos completo en los 2 días siguientes
+                -- (para recoger todos los resultados tardíos de esa jornada); en días normales,
+                -- una vez cada 7 días (≈ 1 jornada) con mínimo 30 s entre volcados completos.
                 if (now - last_fast_sync) >= 2.2 then
                     last_fast_sync = now
-                    if day_counter >= 10 and (now - last_full_sync) >= 90 then
+                    local needs_post_match = (pending_post_match_syncs > 0) and ((now - last_full_sync) >= 6)
+                    local needs_weekly = (day_counter >= 7) and ((now - last_full_sync) >= 30)
+                    if needs_post_match or needs_weekly then
+                        if pending_post_match_syncs > 0 then
+                            pending_post_match_syncs = pending_post_match_syncs - 1
+                        end
                         day_counter = 0
                         last_full_sync = now
                         run_bridge("sync", ev_name)
@@ -153,6 +163,7 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
                 if (now - last_match_export) >= 1.5 then
                     last_match_export = now
                     last_fast_sync = now
+                    pending_post_match_syncs = 2
                     run_bridge("match_completed", ev_name)
                 end
 
@@ -161,6 +172,7 @@ if not TOUCHLINE_AUTORUN_REGISTERED then
                 last_full_sync = now
                 last_fast_sync = now
                 day_counter = 0
+                pending_post_match_syncs = 2
                 run_bridge("match_completed_full", ev_name)
 
             elseif ev_name == "SCREEN_HAS_DONE_LOADING" then

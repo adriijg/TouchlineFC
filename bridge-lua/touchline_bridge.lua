@@ -2553,6 +2553,10 @@ local function export_career_state(trigger_event, full_sync)
         payload.team_kits = tk_list
         payload.team_kits_diag = tk_diag
     end
+    -- Guardar calendario en memoria para que export_match_result identifique siempre al rival real
+    if type(fixtures) == "table" and #fixtures > 0 then
+        TOUCHLINE_LAST_FIXTURES = fixtures
+    end
     local ok_w, err_w = write_json_atomic(STATE_FILE, payload)
 
     if ok_w then
@@ -2600,24 +2604,31 @@ local function export_match_result(trigger_event)
         end
     end
 
-    -- Detectar rival del partido actual/inminente para capturar también sus goleadores/tarjetas
+    -- Detectar rival del partido actual/inminente usando TOUCHLINE_LAST_FIXTURES (caché de export_career_state)
     local opp_team_id = nil
-    if user_team_id and cur_date_int > 0 and type(collect_fixtures) == "function" then
-        local ok_fx, fx_list = pcall(collect_fixtures, user_team_id, cdate)
-        if ok_fx and type(fx_list) == "table" then
-            local best_diff = 999999
-            for _, fx in ipairs(fx_list) do
-                local fd = (tonumber(fx.year) or 0) * 10000 + (tonumber(fx.month) or 0) * 100 + (tonumber(fx.day) or 0)
-                local diff = math.abs(fd - cur_date_int)
-                if fd > 0 and diff <= 4 and diff < best_diff then
-                    local hid, aid = tonumber(fx.home_team_id), tonumber(fx.away_team_id)
-                    if hid == user_team_id and aid and aid > 0 then
-                        opp_team_id = aid
-                        best_diff = diff
-                    elseif aid == user_team_id and hid and hid > 0 then
-                        opp_team_id = hid
-                        best_diff = diff
-                    end
+    local fx_source = TOUCHLINE_LAST_FIXTURES
+    if (type(fx_source) ~= "table" or #fx_source == 0) and ok_json and json then
+        local raw_st = read_file(STATE_FILE)
+        if raw_st and raw_st ~= "" then
+            local ok_st, dec_st = pcall(json.decode, raw_st)
+            if ok_st and type(dec_st) == "table" and type(dec_st.fixtures) == "table" then
+                fx_source = dec_st.fixtures
+            end
+        end
+    end
+    if user_team_id and cur_date_int > 0 and type(fx_source) == "table" then
+        local best_diff = 999999
+        for _, fx in ipairs(fx_source) do
+            local fd = (tonumber(fx.year) or 0) * 10000 + (tonumber(fx.month) or 0) * 100 + (tonumber(fx.day) or 0)
+            local diff = math.abs(fd - cur_date_int)
+            if fd > 0 and diff <= 4 and diff < best_diff then
+                local hid, aid = tonumber(fx.home_team_id), tonumber(fx.away_team_id)
+                if hid == user_team_id and aid and aid > 0 then
+                    opp_team_id = aid
+                    best_diff = diff
+                elseif aid == user_team_id and hid and hid > 0 then
+                    opp_team_id = hid
+                    best_diff = diff
                 end
             end
         end
@@ -2854,7 +2865,7 @@ local function execute_single_command(cmd)
     local msg = "Acción desconocida: " .. tostring(cmd.action)
 
     if cmd.action == "sync_state" then
-        ok_exec = export_career_state("ui_command")
+        ok_exec = export_career_state("ui_command", true)
         msg = ok_exec and "Estado sincronizado con Touchline FC" or "Error al sincronizar"
     elseif cmd.action == "set_budget" then
         local amount = cmd.payload and tonumber(cmd.payload.amount)
