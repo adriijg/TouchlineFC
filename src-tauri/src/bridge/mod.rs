@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter};
 use crate::error::AppError;
 
 pub mod fc25_mem;
+pub mod fc25_save;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerDate {

@@ -4423,9 +4423,9 @@ pub async fn process_due_pending_transfers(
             if (pt.action == "sell_player" || pt.action == "loan_player") && pt.from_team_id.is_some() {
                 let cur_team: Option<(Option<i64>, String)> = conn
                     .query_row(
-                        "SELECT p.team_id, COALESCE(t.name, 'otro club')
+                        "SELECT t.ea_team_id, COALESCE(t.name, 'otro club')
                          FROM players p
-                         LEFT JOIN teams t ON t.ea_team_id = p.team_id
+                         LEFT JOIN teams t ON t.id = p.team_id
                          WHERE p.ea_player_id = ?1
                          LIMIT 1",
                         [pt.ea_player_id],
@@ -7494,6 +7494,15 @@ fn merge_live_league_with_cache(
         next.fixtures = prev.fixtures.clone();
     }
 
+    // Si Lua devolvió teams en 0 (sin visitar Clasificación en EA), conservar la tabla
+    // acumulada previa (que ya trae los PJ reales desde fc25_mem.rs) sin perder los
+    // goleadores/líderes nuevos que SÍ llegaron actualizados en `next.leaders`.
+    let next_max_pj = next.teams.iter().map(|t| t.played).max().unwrap_or(0);
+    let prev_max_pj = prev.teams.iter().map(|t| t.played).max().unwrap_or(0);
+    if next_max_pj == 0 && prev_max_pj > 0 {
+        next.teams = prev.teams.clone();
+    }
+
     if next.leaders.scorers.is_empty() && !prev.leaders.scorers.is_empty() {
         next.leaders = prev.leaders.clone();
     }
@@ -7907,6 +7916,152 @@ fn sync_bg_mem_and_reconcile_db(
                 if let Ok(lg) = serde_json::from_str::<bridge::LiveLeagueStanding>(&raw) {
                     cached_leagues.insert(lid, (has_real, lg));
                 }
+            }
+        }
+    }
+
+    // 0) Inyectar clasificaciones y fixtures reales desde el save ManagerCareer* (solo lectura).
+    // Prioridad por competición: RAM (VT_B / TournamentStage) > Save > Simulación determinista.
+    if read_external_mem {
+        if let Some(save_data) = bridge::fc25_save::read_latest_career_save_cached() {
+            for sl in save_data.leagues {
+                // En FC 25 el save etiqueta Conference League como C226; Touchline usa 225.
+                let lid = match sl.ea_league_id {
+                    226 => 225,
+                    other => other,
+                };
+                // Ignorar ligas no mapeadas a nuestro catálogo de competiciones (p. ej. C900/C901 internacionales)
+                let is_known_target = cached_leagues.contains_key(&lid)
+                    || matches!(lid, 53 | 208 | 223 | 224 | 225);
+                if !is_known_target {
+                    continue;
+                }
+                let save_played_fx = sl.fixtures.iter().filter(|f| f.played).count();
+                let save_total_fx = sl.fixtures.len();
+                let (existing_src, existing_max_pj, existing_played_fx, existing_total_fx) =
+                    match cached_leagues.get(&lid) {
+                        Some((has_real, lg)) if *has_real == 1 && !lg.is_simulated => (
+                            bridge::fc25_save::StandingSource::Ram,
+                            lg.teams.iter().map(|t| t.played).max().unwrap_or(0),
+                            lg.fixtures.iter().filter(|f| f.played).count(),
+                            lg.fixtures.len(),
+                        ),
+                        Some((_, lg)) => (
+                            bridge::fc25_save::StandingSource::Simulation,
+                            lg.teams.iter().map(|t| t.played).max().unwrap_or(0),
+                            lg.fixtures.iter().filter(|f| f.played).count(),
+                            lg.fixtures.len(),
+                        ),
+                        None => (bridge::fc25_save::StandingSource::Simulation, 0, 0, 0),
+                    };
+                if !bridge::fc25_save::should_apply_source(
+                    existing_src,
+                    existing_max_pj,
+                    existing_played_fx,
+                    existing_total_fx,
+                    bridge::fc25_save::StandingSource::Save,
+                    sl.max_played,
+                    save_played_fx,
+                    save_total_fx,
+                ) {
+                    continue;
+                }
+                let entry = cached_leagues.entry(lid).or_insert_with(|| {
+                    let lname = match lid {
+                        208 => "Copa de Espana".to_string(),
+                        223 => "UEFA Champions League".to_string(),
+                        224 => "UEFA Europa League".to_string(),
+                        225 => "UEFA Conference League".to_string(),
+                        53 => "LALIGA EA SPORTS".to_string(),
+                        _ => format!("Competición #{lid}"),
+                    };
+                    (
+                        1,
+                        bridge::LiveLeagueStanding {
+                            league_id: lid,
+                            league_name: lname,
+                            is_women: false,
+                            is_simulated: false,
+                            teams: Vec::new(),
+                            leaders: bridge::LiveLeagueLeaders::default(),
+                            fixtures: Vec::new(),
+                        },
+                    )
+                });
+                let prev_clone = entry.1.clone();
+                let prev_names: HashMap<i64, String> = entry
+                    .1
+                    .teams
+                    .iter()
+                    .map(|t| (t.team_id, t.name.clone()))
+                    .collect();
+                let mut candidate = bridge::LiveLeagueStanding {
+                    league_id: lid,
+                    league_name: entry.1.league_name.clone(),
+                    is_women: entry.1.is_women,
+                    is_simulated: false,
+                    teams: sl
+                        .teams
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            let name = prev_names
+                                .get(&r.team_id)
+                                .cloned()
+                                .or_else(|| team_names.get(&r.team_id).cloned())
+                                .unwrap_or_else(|| format!("Club #{}", r.team_id));
+                            bridge::LiveStandingTeam {
+                                team_id: r.team_id,
+                                name,
+                                pos: (i + 1) as i64,
+                                played: r.played,
+                                won: r.won,
+                                drawn: r.drawn,
+                                lost: r.lost,
+                                gf: r.gf,
+                                ga: r.ga,
+                                gd: r.gd,
+                                pts: r.pts,
+                            }
+                        })
+                        .collect(),
+                    leaders: entry.1.leaders.clone(),
+                    fixtures: sl
+                        .fixtures
+                        .iter()
+                        .map(|fx| bridge::LiveLeagueFixture {
+                            matchday: fx.matchday,
+                            day: fx.day,
+                            month: fx.month,
+                            year: fx.year,
+                            date_int: fx.date_int,
+                            match_time: Some(fx.match_time.clone()),
+                            home_team_id: fx.home_team_id,
+                            away_team_id: fx.away_team_id,
+                            home_name: team_names
+                                .get(&fx.home_team_id)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Club #{}", fx.home_team_id)),
+                            away_name: team_names
+                                .get(&fx.away_team_id)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Club #{}", fx.away_team_id)),
+                            home_goals: fx.home_goals,
+                            away_goals: fx.away_goals,
+                            played: fx.played,
+                        })
+                        .collect(),
+                };
+                if prev_clone.is_simulated {
+                    // No mezclar fixtures simulados antiguos con fixtures reales del save
+                    entry.1 = candidate;
+                } else {
+                    merge_live_league_with_cache(&prev_clone, &mut candidate);
+                    entry.1 = candidate;
+                }
+                entry.0 = 1;
+                entry.1.is_simulated = false;
+                changed_any = true;
             }
         }
     }
@@ -8425,7 +8580,8 @@ pub async fn sync_live_standings_cache(
                     && ((has_pts && has_fx_or_leaders)
                         || (is_user_or_euro
                             && (lg_clean.teams.iter().any(|t| t.played > 0)
-                                || lg_clean.fixtures.iter().any(|f| f.played))));
+                                || lg_clean.fixtures.iter().any(|f| f.played)
+                                || !lg_clean.leaders.scorers.is_empty())));
                 if has_real_data {
                     if let Some(prev_lg) = prev_real_map.get(&lg_clean.league_id) {
                         merge_live_league_with_cache(prev_lg, &mut lg_clean);
@@ -9185,6 +9341,51 @@ pub async fn sync_live_standings_cache(
                 }
             }
         }
+
+        // Incluir también las eliminatorias de otros clubes ya guardadas en live_standings_cache
+        // (p. ej. EA league_id=208 "Copa de Espana" -> se fusiona con 90055 "Copa del Rey").
+        if let Ok(mut st) = conn.prepare(
+            "SELECT league_name, payload_json FROM live_standings_cache
+             WHERE season_label = ?1 AND league_id < 90000
+               AND (LOWER(league_name) LIKE '%copa de espa%'
+                 OR LOWER(league_name) LIKE '%copa del rey%'
+                 OR LOWER(league_name) LIKE '%supercopa de espa%'
+                 OR LOWER(league_name) LIKE '%uefa super%')",
+        ) {
+            if let Ok(rows) = st.query_map([&season_label], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (cname, payload) in rows.flatten() {
+                    if let Ok(lg) = serde_json::from_str::<bridge::LiveLeagueStanding>(&payload) {
+                        for fx in lg.fixtures {
+                            let dup = all_ko_fx.iter().any(|x| {
+                                x.date_int == fx.date_int
+                                    && x.home_name.eq_ignore_ascii_case(&fx.home_name)
+                                    && x.away_name.eq_ignore_ascii_case(&fx.away_name)
+                            });
+                            if !dup {
+                                all_ko_fx.push(KoRawFx {
+                                    day: fx.day,
+                                    month: fx.month,
+                                    year: fx.year,
+                                    date_int: fx.date_int,
+                                    match_time: fx.match_time,
+                                    home_id: fx.home_team_id,
+                                    away_id: fx.away_team_id,
+                                    home_name: fx.home_name,
+                                    away_name: fx.away_name,
+                                    comp_name: cname.clone(),
+                                    hg: fx.home_goals,
+                                    ag: fx.away_goals,
+                                    played: fx.played,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        all_ko_fx.sort_by_key(|x| (x.date_int, x.home_name.clone()));
 
         let ko_specs: &[(i64, &str, &[&str])] = &[
             (90226, "UEFA Super Cup", &["uefa super", "supercopa de europa", "super cup"]),
@@ -13689,6 +13890,91 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn pending_sale_join_uses_teams_internal_id_not_ea_team_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "touchline_ojeda_join_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dir);
+        let conn = db::open_connection(&dir).expect("open temp db");
+        db::run_migrations(&conn).expect("run migrations");
+
+        // Simula Atlético de Madrid: teams.id interno = 102, teams.ea_team_id = 240
+        conn.execute(
+            "INSERT INTO teams (id, ea_team_id, name, ovr) VALUES (102, 240, 'Atlético de Madrid', 83)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO players (ea_player_id, full_name, team_id, ovr, pot) VALUES (477234, 'Juan Ojeda', 102, 81, 84)",
+            [],
+        )
+        .unwrap();
+
+        let (resolved_ea_tid, resolved_name): (Option<i64>, String) = conn
+            .query_row(
+                "SELECT t.ea_team_id, COALESCE(t.name, 'otro club')
+                 FROM players p
+                 LEFT JOIN teams t ON t.id = p.team_id
+                 WHERE p.ea_player_id = 477234
+                 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(resolved_ea_tid, Some(240));
+        assert_eq!(resolved_name, "Atlético de Madrid");
+
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn copa_del_rey_dedupe_prevents_duplicate_fixtures() {
+        let prev = bridge::LiveLeagueStanding {
+            league_id: 208,
+            league_name: "Copa de Espana".to_string(),
+            is_women: false,
+            is_simulated: false,
+            teams: Vec::new(),
+            leaders: bridge::LiveLeagueLeaders::default(),
+            fixtures: vec![bridge::LiveLeagueFixture {
+                matchday: 1,
+                day: 5,
+                month: 1,
+                year: 2042,
+                date_int: 20420105,
+                match_time: Some("20:00".to_string()),
+                home_team_id: 480,
+                away_team_id: 240,
+                home_name: "Rayo Vallecano".to_string(),
+                away_name: "Atlético de Madrid".to_string(),
+                home_goals: None,
+                away_goals: None,
+                played: false,
+            }],
+        };
+        let mut next = prev.clone();
+        next.fixtures.push(bridge::LiveLeagueFixture {
+            matchday: 1,
+            day: 4,
+            month: 1,
+            year: 2042,
+            date_int: 20420104,
+            match_time: Some("18:00".to_string()),
+            home_team_id: 452,
+            away_team_id: 481,
+            home_name: "Girona FC".to_string(),
+            away_name: "Sevilla FC".to_string(),
+            home_goals: None,
+            away_goals: None,
+            played: false,
+        });
+        merge_live_league_with_cache(&prev, &mut next);
+        assert_eq!(next.fixtures.len(), 2);
     }
 }
 
