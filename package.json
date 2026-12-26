@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node tools/run-ts-tests.mjs",
+    "test": "tsc --noEmit && node tools/run-ts-tests.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

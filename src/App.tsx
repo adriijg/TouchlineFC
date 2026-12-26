@@ -470,6 +470,19 @@ export function App() {
   const [selectedMatchday, setSelectedMatchday] = useState<number | null>(null);
   const [standingsSplit, setStandingsSplit] = useState<"all" | "home" | "away">("all");
   const [uefaPhase, setUefaPhase] = useState<"league" | "knockout">("league");
+  const [enableLeagueSim, setEnableLeagueSim] = useState<boolean>(true);
+  useEffect(() => {
+    if (!overview) return;
+    let cancelled = false;
+    loadCareerPref("enable_league_sim").then((val) => {
+      if (!cancelled && (val === "0" || val === "1")) {
+        setEnableLeagueSim(val === "1");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [overview]);
   const [historySeasons, setHistorySeasons] = useState<string[]>([]);
   const [selectedHistorySeason, setSelectedHistorySeason] = useState<string>("");
   const [compSeason, setCompSeason] = useState<string>("");
@@ -781,7 +794,62 @@ export function App() {
     };
   }
   const [transferHistory, setTransferHistory] = useState<ClubTransferHistoryRow[]>([]);
-  const [marketViewMode, setMarketViewMode] = useState<"market" | "history" | "scouting">("market");
+  const [marketViewMode, setMarketViewMode] = useState<"market" | "history" | "scouting" | "watchlist">("market");
+  const [watchlist, setWatchlist] = useState<
+    Array<{
+      ea_player_id: number;
+      full_name: string;
+      team_name: string;
+      position: string;
+      ovr: number;
+      pot: number;
+      age: number | null;
+      market_value: number;
+      contract_until: number | null;
+    }>
+  >([]);
+  useEffect(() => {
+    if (!overview) return;
+    let cancelled = false;
+    loadCareerPref("watchlist_players").then((raw) => {
+      if (cancelled || !raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setWatchlist(parsed);
+      } catch {
+        // Ignorar preferencia corrupta
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [overview]);
+
+  const toggleWatchlistPlayer = (p: PlayerRow) => {
+    const pid = p.ea_player_id;
+    if (!pid || pid <= 0) return;
+    setWatchlist((prev) => {
+      const exists = prev.some((w) => w.ea_player_id === pid);
+      const next = exists
+        ? prev.filter((w) => w.ea_player_id !== pid)
+        : [
+            {
+              ea_player_id: pid,
+              full_name: p.full_name,
+              team_name: p.team_name ?? "Agente libre",
+              position: p.position ?? "",
+              ovr: p.ovr,
+              pot: p.pot,
+              age: p.age ?? null,
+              market_value: p.market_value_est ?? 0,
+              contract_until: p.contract_until ?? null,
+            },
+            ...prev,
+          ];
+      void saveCareerPref("watchlist_players", JSON.stringify(next));
+      return next;
+    });
+  };
   const [squadViewMode, setSquadViewMode] = useState<"squad" | "academy">("squad");
   const [transferHistorySeason, setTransferHistorySeason] = useState<string>("__current__");
   const [transferHistoryScope, setTransferHistoryScope] = useState<"all" | "club">("all");
@@ -1298,6 +1366,7 @@ export function App() {
           standings: [],
           currentDateInt: liveCdInt,
           userLeagueId: liveState?.user_league_id ?? undefined,
+          enableSimulation: enableLeagueSim,
         })
           .then((rows) => {
             setCachedStandings(rows);
@@ -1523,6 +1592,7 @@ export function App() {
                   liveState.career_date.day
                 : undefined,
               userLeagueId: liveState.user_league_id ?? undefined,
+              enableSimulation: enableLeagueSim,
             });
             if (!cancelled && cachedSt.length > 0) {
               setCachedStandings(cachedSt);
@@ -2216,6 +2286,7 @@ export function App() {
             standings: [],
             currentDateInt: curDateInt,
             userLeagueId: undefined,
+            enableSimulation: enableLeagueSim,
           });
         })
         .then((stRows) => {
@@ -2425,6 +2496,7 @@ export function App() {
           standings: [],
           currentDateInt: cdInt,
           userLeagueId: liveState?.user_league_id ?? undefined,
+          enableSimulation: enableLeagueSim,
         })
           .then((stRows) => {
             if (stRows.length > 0) setCachedStandings(stRows);
@@ -3377,7 +3449,7 @@ export function App() {
           </div>
         )}
         <header className="launcher-header">
-          <span className="badge">v0.2.0-alpha · Modo Carrera Simulador</span>
+          <span className="badge">v0.8.0 · Modo Carrera Simulador</span>
           <h1>Touchline FC</h1>
           <p>HUB externo y simulador realista para EA FC 25</p>
         </header>
@@ -3947,6 +4019,22 @@ export function App() {
                       </>
                     ) : (
                       <>
+                        <button
+                          type="button"
+                          className={
+                            detailPlayer.ea_player_id &&
+                            watchlist.some((w) => w.ea_player_id === detailPlayer.ea_player_id)
+                              ? ""
+                              : "btn-secondary"
+                          }
+                          disabled={!detailPlayer.ea_player_id}
+                          onClick={() => toggleWatchlistPlayer(detailPlayer)}
+                        >
+                          {detailPlayer.ea_player_id &&
+                          watchlist.some((w) => w.ea_player_id === detailPlayer.ea_player_id)
+                            ? "★ En lista de interés"
+                            : "☆ Añadir a lista de interés"}
+                        </button>
                         <button
                           type="button"
                           disabled={isManagingNationalTeam}
@@ -4962,17 +5050,29 @@ export function App() {
                     const existingCurrentRow = detailSeasonHistory.find(
                       (r) => r.season_label === curSeason && (curTeamId === 0 || r.ea_team_id === curTeamId)
                     );
+                    // Evitar duplicar una fila ya archivada del club anterior (ej. tras un traspaso):
+                    // `cachedStMatch` solo se usa si NO existe ya una fila real (>0 PJ) para ese mismo (season, team_id).
+                    const cachedTeamId = cachedStMatch ? cachedStMatch.team_id || curTeamId : 0;
+                    const existingCachedTeamRow =
+                      cachedStMatch != null
+                        ? detailSeasonHistory.find(
+                            (r) =>
+                              r.season_label === curSeason &&
+                              r.ea_team_id === cachedTeamId &&
+                              r.apps > 0
+                          )
+                        : undefined;
                     const historyRows: PlayerSeasonHistoryRow[] =
                       existingCurrentRow && existingCurrentRow.apps > 0
                         ? detailSeasonHistory
-                        : cachedStMatch
+                        : cachedStMatch && !existingCachedTeamRow
                           ? [
                               {
                                 id: -1,
                                 season_label: curSeason,
                                 ea_player_id: detailPlayer.ea_player_id ?? 0,
                                 player_name: detailPlayer.full_name,
-                                ea_team_id: cachedStMatch.team_id || curTeamId,
+                                ea_team_id: cachedTeamId,
                                 team_name: cachedStMatch.team_name || curTeamName,
                                 ovr: liveDetail?.ovr ?? detailPlayer.ovr,
                                 apps: cachedStMatch.apps,
@@ -5899,8 +5999,23 @@ export function App() {
                       const renderSquadRows = (list: PlayerRow[]) =>
                         list.map((pl) => {
                           const faceUrl = pl.ea_player_id ? getFaceUrl(assets, pl.ea_player_id) : null;
+                          const inWl = pl.ea_player_id
+                            ? watchlist.some((w) => w.ea_player_id === pl.ea_player_id)
+                            : false;
                           return (
-                            <tr key={`cp-pl-${pl.id}`}>
+                            <tr
+                              key={`cp-pl-${pl.id}`}
+                              onContextMenu={(e) => {
+                                if (isUserClub) return;
+                                e.preventDefault();
+                                setCtxMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  kind: "market",
+                                  marketPlayer: pl,
+                                });
+                              }}
+                            >
                               <td>
                                 <button
                                   type="button"
@@ -5912,6 +6027,11 @@ export function App() {
                                     <img src={faceUrl} alt="" className="club-crest-xs" style={{ borderRadius: "50%" }} />
                                   )}
                                   <span>{pl.full_name}</span>
+                                  {inWl && (
+                                    <span title="En lista de interés" style={{ color: "#facc15", fontSize: "0.82rem" }}>
+                                      ★
+                                    </span>
+                                  )}
                                 </button>
                               </td>
                               <td>
@@ -7668,6 +7788,7 @@ export function App() {
                   <button type="button" onClick={() => setMarketViewMode("market")}>Mercado</button>
                   <button type="button" onClick={() => { refreshTransferHistory(); refreshPendingTransfers(); setMarketViewMode("history"); }}>Historial</button>
                   <button type="button" className="active">Ojeo</button>
+                  <button type="button" onClick={() => setMarketViewMode("watchlist")}>Lista de interés ({watchlist.length})</button>
                 </div>
               </div>
             </header>
@@ -8443,6 +8564,9 @@ export function App() {
                     <button type="button" onClick={() => setMarketViewMode("scouting")}>
                       Ojeo
                     </button>
+                    <button type="button" onClick={() => setMarketViewMode("watchlist")}>
+                      Lista de interés ({watchlist.length})
+                    </button>
                   </div>
                   <div className="pill-select">
                     <button
@@ -8755,6 +8879,114 @@ export function App() {
           );
         })()}
 
+        {activeTab === "market" && marketViewMode === "watchlist" && (
+          <section className="panel-scroll">
+            <header className="section-head">
+              <div>
+                <h2>Fichajes · Lista de interés</h2>
+                <small className="muted">
+                  Jugadores guardados para seguir y fichar más adelante en esta carrera.
+                </small>
+              </div>
+              <div className="pill-select">
+                <button type="button" onClick={() => setMarketViewMode("market")}>Mercado</button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    refreshTransferHistory();
+                    refreshPendingTransfers();
+                    setMarketViewMode("history");
+                  }}
+                >
+                  Historial ({transferHistory.length}
+                  {pendingTransfers.length > 0 ? ` · ${pendingTransfers.length} acord.` : ""})
+                </button>
+                <button type="button" onClick={() => setMarketViewMode("scouting")}>Ojeo</button>
+                <button type="button" className="active">
+                  Lista de interés ({watchlist.length})
+                </button>
+              </div>
+            </header>
+
+            {watchlist.length === 0 ? (
+              <div className="card">
+                <p className="muted" style={{ margin: 0 }}>
+                  Tu lista de interés está vacía. Abre la ficha de cualquier futbolista y pulsa{" "}
+                  <strong>☆ Añadir a lista de interés</strong>.
+                </p>
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="compact-table">
+                  <thead>
+                    <tr>
+                      <th>Jugador</th>
+                      <th>Club</th>
+                      <th>Pos</th>
+                      <th className="num">OVR</th>
+                      <th className="num">POT</th>
+                      <th className="num">Edad</th>
+                      <th className="num">Valor</th>
+                      <th className="num">Contrato</th>
+                      <th style={{ width: 160 }}>Acciones</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {watchlist.map((w) => {
+                      const face = getFaceUrl(assets, w.ea_player_id);
+                      return (
+                        <tr key={w.ea_player_id}>
+                          <td>
+                            <button
+                              type="button"
+                              className="team-cell entity-link"
+                              onClick={() => void openPlayerProfileByEaId(w.ea_player_id)}
+                            >
+                              {face && <img src={face} alt="" className="avatar-xs" />}
+                              <strong>{w.full_name}</strong>
+                            </button>
+                          </td>
+                          <td className="muted">{w.team_name}</td>
+                          <td>{w.position || "—"}</td>
+                          <td className="num"><strong>{w.ovr}</strong></td>
+                          <td className="num pot">{w.pot}</td>
+                          <td className="num">{w.age ?? "—"}</td>
+                          <td className="num">{w.market_value > 0 ? formatMoney(w.market_value) : "—"}</td>
+                          <td className="num">{w.contract_until ?? "—"}</td>
+                          <td>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn-tiny"
+                                onClick={() => void openPlayerProfileByEaId(w.ea_player_id)}
+                              >
+                                Ver
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-tiny"
+                                onClick={() => {
+                                  setWatchlist((prev) => {
+                                    const next = prev.filter((x) => x.ea_player_id !== w.ea_player_id);
+                                    void saveCareerPref("watchlist_players", JSON.stringify(next));
+                                    return next;
+                                  });
+                                }}
+                              >
+                                Quitar
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+
         {activeTab === "market" && marketViewMode === "market" && (
           <div className="market-split">
             <div className="market-main">
@@ -8763,7 +8995,7 @@ export function App() {
                   <h2>HUB de Fichajes</h2>
                   <small className="muted">
                     Clic en un jugador para ver su ficha completa de atributos ·{" "}
-                    <strong>Clic derecho</strong> para fichar o pedir cesión.
+                    <strong>Clic derecho</strong> para fichar, pedir cesión o añadir a lista de interés.
                   </small>
                 </div>
                 <div className="squad-toolbar-group">
@@ -8784,6 +9016,9 @@ export function App() {
                     </button>
                     <button type="button" onClick={() => setMarketViewMode("scouting")}>
                       Ojeo
+                    </button>
+                    <button type="button" onClick={() => setMarketViewMode("watchlist")}>
+                      Lista de interés ({watchlist.length})
                     </button>
                   </div>
                   <span className="badge">{players.length >= 150 ? "primeros 150 resultados" : `${players.length} resultados`}</span>
@@ -8854,6 +9089,15 @@ export function App() {
                                 </div>
                               )}
                               <strong className="ellipsis">{p.full_name}</strong>
+                              {p.ea_player_id &&
+                                watchlist.some((w) => w.ea_player_id === p.ea_player_id) && (
+                                  <span
+                                    title="En lista de interés"
+                                    style={{ color: "#facc15", fontSize: "0.82rem", flexShrink: 0 }}
+                                  >
+                                    ★
+                                  </span>
+                                )}
                               {flag && <img src={flag} alt="" className="flag-icon" />}
                             </div>
                           </td>
@@ -9263,7 +9507,11 @@ export function App() {
                       fx.away_name.toLowerCase() === userTeamNameLow))
               )) ||
             ((userLid === 53 || userLid === 54) && (l.league_id === 90055 || l.league_id === 90056));
-          const myLeagues = allLiveLeagues.filter(isMyComp);
+          const hasMergedCopaDelRey = allLiveLeagues.some((l) => l.league_id === 90055);
+          const visibleLiveLeagues = hasMergedCopaDelRey
+            ? allLiveLeagues.filter((l) => l.league_id !== 208)
+            : allLiveLeagues;
+          const myLeagues = visibleLiveLeagues.filter(isMyComp);
           const LEAGUE_NATION_BY_COUNTRY: Record<string, number> = {
             "España": 45, "Spain": 45,
             "Inglaterra": 14, "England": 14, "Reino Unido": 14,
@@ -9367,7 +9615,7 @@ export function App() {
             308: 20, 10: 21, 54: 22, 14: 23, 4: 24, 68: 25, 50: 26, 1: 27, 189: 28, 80: 29,
             353: 35, 39: 36, 350: 37, 41: 38, 56: 39, 66: 40,
           };
-          const otherLeagues = allLiveLeagues
+          const otherLeagues = visibleLiveLeagues
             .filter((l) => !isMyComp(l))
             .sort((a, b) => {
               const pa = LEAGUE_PRIORITY[a.league_id] ?? 999;
@@ -9735,6 +9983,9 @@ export function App() {
                             activeStanding.league_id === 208 ||
                             activeStanding.league_name.toLowerCase().includes("copa del rey") ||
                             activeStanding.league_name.toLowerCase().includes("copa de espa");
+                          const isSupercopaDeEspana =
+                            activeStanding.league_id === 90056 ||
+                            activeStanding.league_name.toLowerCase().includes("supercopa de espa");
 
                           type KoRoundGroup = {
                             label: string;
@@ -9786,6 +10037,24 @@ export function App() {
                                 items.length === 0 ? Math.min(ph.expected, 4) : 0;
                               roundGroups.push({ label: ph.label, items, placeholders });
                             }
+                          } else if (isSupercopaDeEspana) {
+                            // Supercopa de España: 2 semifinales + 1 final (3 partidos).
+                            // Si solo tenemos 1 semifinal desde el calendario, mostramos un hueco para la otra.
+                            const semis =
+                              koFixtures.length >= 3
+                                ? koFixtures.slice(0, 2)
+                                : koFixtures.slice(0, Math.min(koFixtures.length, 2));
+                            const finals = koFixtures.length >= 3 ? koFixtures.slice(2, 3) : [];
+                            roundGroups.push({
+                              label: "Semifinales",
+                              items: semis,
+                              placeholders: Math.max(0, 2 - semis.length),
+                            });
+                            roundGroups.push({
+                              label: "Final",
+                              items: finals,
+                              placeholders: finals.length === 0 ? 1 : 0,
+                            });
                           } else {
                             const byDate = new Map<string, typeof koFixtures>();
                             for (const fx of koFixtures) {
@@ -9868,7 +10137,7 @@ export function App() {
                                   </button>
                                 </div>
                               )}
-                              {koFixtures.length === 0 && !isCopaDelRey ? (
+                              {koFixtures.length === 0 && !isCopaDelRey && !isSupercopaDeEspana ? (
                                 <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
                                   Esta competición del KO aún no ha comenzado en tu calendario actual. En cuanto se disputen o programen sus eliminatorias aparecerán aquí.
                                 </p>
@@ -9888,32 +10157,6 @@ export function App() {
                                         {grp.label}
                                       </div>
                                       <div className="league-round-list" style={{ gap: 8 }}>
-                                        {grp.items.length === 0 &&
-                                          Array.from({ length: grp.placeholders }).map((_, pi) => (
-                                            <div
-                                              key={`${grp.label}-tbd-${pi}`}
-                                              style={{
-                                                display: "grid",
-                                                gridTemplateColumns: "1fr auto 1fr",
-                                                alignItems: "center",
-                                                gap: 10,
-                                                padding: "8px 12px",
-                                                borderRadius: 8,
-                                                background: "rgba(255,255,255,0.02)",
-                                                border: "1px dashed rgba(255,255,255,0.12)",
-                                                fontSize: "0.82rem",
-                                                opacity: 0.65,
-                                              }}
-                                            >
-                                              <span style={{ textAlign: "right" }} className="muted">
-                                                Por definir
-                                              </span>
-                                              <span className="muted" style={{ fontSize: "0.75rem" }}>
-                                                Sin disputar
-                                              </span>
-                                              <span className="muted">Por definir</span>
-                                            </div>
-                                          ))}
                                         {grp.items.map((fx, fi) => {
                                           const hc = getCrestUrl(assets, fx.home_team_id);
                                           const ac = getCrestUrl(assets, fx.away_team_id);
@@ -10018,6 +10261,32 @@ export function App() {
                                             </div>
                                           );
                                         })}
+                                        {grp.placeholders > 0 &&
+                                          Array.from({ length: grp.placeholders }).map((_, pi) => (
+                                            <div
+                                              key={`${grp.label}-tbd-${pi}`}
+                                              style={{
+                                                display: "grid",
+                                                gridTemplateColumns: "1fr auto 1fr",
+                                                alignItems: "center",
+                                                gap: 10,
+                                                padding: "8px 12px",
+                                                borderRadius: 8,
+                                                background: "rgba(255,255,255,0.02)",
+                                                border: "1px dashed rgba(255,255,255,0.12)",
+                                                fontSize: "0.82rem",
+                                                opacity: 0.65,
+                                              }}
+                                            >
+                                              <span style={{ textAlign: "right" }} className="muted">
+                                                Por definir
+                                              </span>
+                                              <span className="muted" style={{ fontSize: "0.75rem" }}>
+                                                Sin disputar
+                                              </span>
+                                              <span className="muted">Por definir</span>
+                                            </div>
+                                          ))}
                                       </div>
                                     </div>
                                   ))}
@@ -11469,6 +11738,60 @@ export function App() {
                   </button>
                 </div>
               </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 12,
+                  paddingTop: 10,
+                  borderTop: "1px solid var(--border)",
+                }}
+              >
+                <div>
+                  <strong>Simular ligas</strong>
+                  <small className="muted" style={{ display: "block", marginTop: 2 }}>
+                    Si está activado, Touchline FC simula de forma determinista las ligas extranjeras y estadísticas que EA FC 25 no tenga cargadas en RAM ni en el save.
+                  </small>
+                </div>
+                <div className="pill-select" role="group" aria-label="Simular ligas">
+                  <button
+                    type="button"
+                    className={enableLeagueSim ? "active" : ""}
+                    onClick={() => {
+                      setEnableLeagueSim(true);
+                      void saveCareerPref("enable_league_sim", "1");
+                      const cd = liveState?.career_date;
+                      const cdInt = cd ? cd.year * 10000 + cd.month * 100 + cd.day : undefined;
+                      invoke<LiveLeagueStanding[]>("sync_live_standings_cache", {
+                        seasonLabel: getCurrentSeasonLabel(),
+                        standings: [],
+                        currentDateInt: cdInt,
+                        userLeagueId: liveState?.user_league_id ?? undefined,
+                        enableSimulation: true,
+                      })
+                        .then((rows) => {
+                          if (rows.length > 0) setCachedStandings(rows);
+                        })
+                        .catch(() => {});
+                    }}
+                  >
+                    Activado
+                  </button>
+                  <button
+                    type="button"
+                    className={!enableLeagueSim ? "active" : ""}
+                    onClick={() => {
+                      setEnableLeagueSim(false);
+                      void saveCareerPref("enable_league_sim", "0");
+                    }}
+                  >
+                    Desactivado
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div className="card form-stack">
@@ -11800,6 +12123,26 @@ export function App() {
               >
                 Solicitar cesión
               </button>
+              {ctxMenu.marketPlayer.ea_player_id &&
+                (!liveState?.user_team_id ||
+                  ctxMenu.marketPlayer.ea_team_id !== liveState.user_team_id) &&
+                (() => {
+                  const inWl = watchlist.some(
+                    (w) => w.ea_player_id === ctxMenu.marketPlayer!.ea_player_id
+                  );
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const p = ctxMenu.marketPlayer!;
+                        setCtxMenu(null);
+                        toggleWatchlistPlayer(p);
+                      }}
+                    >
+                      {inWl ? "★ Quitar de lista de interés" : "☆ Añadir a lista de interés"}
+                    </button>
+                  );
+                })()}
               <button
                 type="button"
                 onClick={() => {

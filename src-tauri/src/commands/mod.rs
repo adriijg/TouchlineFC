@@ -8476,6 +8476,7 @@ pub async fn sync_live_standings_cache(
     standings: Vec<bridge::LiveLeagueStanding>,
     current_date_int: Option<i64>,
     user_league_id: Option<i64>,
+    enable_simulation: Option<bool>,
 ) -> Result<Vec<bridge::LiveLeagueStanding>, AppError> {
     let _perf = crate::logger::PerfGuard::new("cmd", "sync_live_standings_cache");
     let mut guard = lock_db(&state)?;
@@ -8652,9 +8653,10 @@ pub async fn sync_live_standings_cache(
         }
     }
 
+    let sim_enabled = enable_simulation.unwrap_or(true);
     // En arranque de solo lectura sin fecha en vivo aún, devolver la caché existente al instante.
     let skip_heavy_sim_on_boot =
-        standings.is_empty() && current_date_int.is_none() && !existing_rows.is_empty();
+        !sim_enabled || (standings.is_empty() && current_date_int.is_none() && !existing_rows.is_empty());
 
     // Simular todas las ligas masculinas extranjeras con >= 8 clubes cuando no tengan datos reales completos de EA
     let to_simulate: Vec<(i64, bridge::LiveLeagueStanding)> = if skip_heavy_sim_on_boot {
@@ -9390,7 +9392,7 @@ pub async fn sync_live_standings_cache(
         let ko_specs: &[(i64, &str, &[&str])] = &[
             (90226, "UEFA Super Cup", &["uefa super", "supercopa de europa", "super cup"]),
             (90055, "Copa del Rey", &["copa del rey", "copa de espa"]),
-            (90056, "Supercopa de España", &["supercopa de espa"]),
+            (90056, "Supercopa de España", &["supercopa de espa", "supercopa"]),
         ];
         let tx = conn.transaction()?;
         {
@@ -9413,6 +9415,9 @@ pub async fn sync_live_standings_cache(
                     .iter()
                     .filter(|fx| {
                         let low = fx.comp_name.to_lowercase();
+                        if klid == 90056 && (low.contains("europa") || low.contains("uefa") || low.contains("super cup")) {
+                            return false;
+                        }
                         pats.iter().any(|p| low.contains(p))
                     })
                     .collect();
