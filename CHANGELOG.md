@@ -4,6 +4,25 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 
+### Añadido / Mejorado (2026-12-26, rama `develop`)
+- **Editor de Equipaciones (`teamkits` + `competitionkits`) en Club → Equipaciones (`src/components/KitEditorPanel.tsx`, `src/App.tsx`, `src-tauri/src/bridge/mod.rs`, `src-tauri/src/commands/mod.rs`, `src/types/career.ts`, `bridge-lua/touchline_bridge.lua`):**
+  - Lectura y edición en vivo de metadatos en `teamkits` y `competitionkits` usando `teamtechid` + `teamkittypetechid` (slots `0..10`: Local, Visitante, Portero, Tercera, Cuarta, Quinta, Sexta) sin depender de RDBM 25.
+  - Vista previa 2D SVG en vivo (camiseta, pantalón, nombre y dorsal), tarjetas compactas alineadas a la izquierda con cabecera a ancho completo, códigos **hex editables** (`#rrggbb`), porcentajes RGB y casilla para aplicar simultáneamente en `competitionkits`.
+  - Lista blanca de comandos bridge ampliada con `set_teamkit` (`ALLOWED_ACTIONS`).
+- **Crear nueva equipación y gestor global de `player.lua` en Club → Crear nueva equipación (`src/components/KitEditorPanel.tsx`, `src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`):**
+  - Comandos Rust `list_player_lua_kit_overrides`, `save_player_lua_kit_override` y `delete_player_lua_kit_override` para gestionar redirecciones `if player.Kit == X and player.KitType == Y then ... end` en `C:\FC 25 Live Editor\mods\legacy\data\fifarna\lua\assets\player.lua` con copia de seguridad `player.lua.bak`.
+  - Nombres reales de clubes resueltos desde SQLite (`Nombre (ID)`) en lugar de IDs numéricos sueltos.
+  - Acceso directo **«Abrir FIFA Kit Creator»** mediante `open_external_url` (validado `http`/`https`).
+- **Lanzador de FIFA Mod Manager (`src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`, `src/App.tsx`):** botón **«Lanzar Mod Manager»** bajo **«Lanzar FC 25 + LE»** (autodetección de `FIFA Mod Manager.exe` con fallback UAC `Start-Process -Verb RunAs`).
+- **Lector `VT_B` de otras ligas en segundo plano (`src-tauri/src/bridge/fc25_mem.rs`, `src-tauri/src/commands/mod.rs`):** detección en la misma pasada de bloques contiguos `VT_B` (`RVA 0x0A11_F630`, *stride* `0xA0`), fusión parcial por `team_id` y `SCAN_COOLDOWN` reducido de `45 s` a `10 s`.
+- **Reestructuración del menú lateral (`src/App.tsx`):** nuevo orden `Inicio · HUB` → `Buzón` → `Noticias` → `Plantilla` → `Fichajes` → `Competiciones` → `Calendario` → `Club` → `Carrera`.
+
+### Corregido (2026-12-26, rama `develop`)
+- **Cálculo de `xG` estimado en porteros (`src-tauri/src/engine/valuation.rs`, `src/data/selectors.ts`, `src/data/selectors.test.ts`, `src/App.tsx`):** `estimate_xg` / `estimateXg` ahora considera `position_id` (`0.00` base/partido para porteros en lugar de `0.10`, eliminando el `≈2.00 xG` con 0 goles/asistencias; `0.02` defensas, `0.06` medios, `0.12` atacantes) y eliminadas las dos fórmulas duplicadas en `App.tsx`.
+- **Desvinculación de `team_kits` / `team_sheets` en eventos del bridge (`src/App.tsx`):** preservación de `team_kits` y `team_sheets` del mismo club (`user_team_id`) tanto en eventos parciales como completos cuando un volcado llega transitoriamente vacío.
+- **Simulación determinista de ligas extranjeras (`src-tauri/src/commands/mod.rs`):** ordenación de `sim_teams` por `ea_team_id` para que las ligas simuladas no cambien de líder en cada sincronización; `has_complete_real` ya no sobrescribe clasificaciones reales de RAM por carecer aún de `fixtures` o `scorers`.
+- **Tests unitarios Rust `E0063` (`src-tauri/src/commands/mod.rs`, `src-tauri/src/engine/inbox.rs`, `src-tauri/src/engine/injuries.rs`):** añadidos los campos de sanción (`game_suspended`, `game_suspension_games`, `game_suspension_comp`) en 3 inicializadores de `LiveSquadPlayer` (`73 passed; 0 failed`).
+
 ### Añadido / Mejorado (2026-12-25, rama `develop`)
 - **Acta de partido más visual con goles, asistencias, tarjetas y rivales (`src/App.tsx`, `src/App.css`, `src/types/career.ts`, `src-tauri/src/db/mod.rs`, `src-tauri/src/commands/mod.rs`, `bridge-lua/touchline_bridge.lua`):**
   - Cabecera del marcador rediseñada con goleadores (`⚽`), asistencias entre paréntesis (cuando la asignación es determinista; separadas en `Asist.: ...` en caso contrario), MVP centrado bajo el marcador y enlaces clicables a cada jugador.

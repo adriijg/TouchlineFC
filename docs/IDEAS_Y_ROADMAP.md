@@ -178,6 +178,8 @@ Sección dedicada al legado completo de tu partida:
 
 ## Próximas implementaciones (2026-12-26)
 
+- [x] **Editor de Equipaciones — Fase 1 (`Club → Equipaciones` y `Club → Crear nueva equipación`):** metadatos en vivo de `teamkits` y `competitionkits` (`teamtechid` + `teamkittypetechid`, slots `0..10`), hex editable, vista previa 2D SVG, gestor global de `player.lua` con nombres reales de clubes (`mods\legacy\data\fifarna\lua\assets\player.lua`), acceso directo a **FIFA Kit Creator** y botón **«Lanzar Mod Manager»**.
+- [ ] **Editor de Equipaciones — Fase 2 (texturas PNG y visor 2D avanzado):** importación y organización de packs PNG (FIFA Kit Creator), vista previa 2D frontal/trasera con medias y minikits locales (con silueta SVG de respaldo), más investigación de `player_kit.lua` y `ball.lua` en `mods\legacy\data\fifarna\lua\assets\`.
 - [~] **Lectura de otras ligas en segundo plano (`TournamentStage` + `VT_B`):** el barrido completo de los 7,6 GB RW de `FC25.exe` y la revisión de las librerías de Live Editor v25.4.1 confirmaron que EA aplica *lazy loading* real (las ligas no abiertas en *Otras ligas* no existen en RAM). De momento queda implementado el **modelo híbrido seguro**:
   - `LALIGA EA SPORTS`, `UEFA Champions League` y lesiones se leen automáticamente en segundo plano.
   - Cualquier liga abierta en *Otras ligas* se captura automáticamente vía `VT_B` (`RVA 0x0A11_F630`, *stride* `0xA0`, `SCAN_COOLDOWN = 10 s`), con fusión parcial por `team_id`, y se fija como real (`sim=False`) en SQLite.
