@@ -57,9 +57,22 @@ export function estimateMinutes(apps: number): number {
   return Math.max(0, apps) * ESTIMATED_MINUTES_PER_APP;
 }
 
-/** xG estimado desde producción: solo para mostrar con ≈, nunca como real. */
-export function estimateXg(goals: number, assists: number, apps: number): number {
-  return Math.max(0, goals) * 0.85 + Math.max(0, assists) * 0.22 + Math.max(0, apps) * 0.1;
+/** xG estimado desde producción y posición: solo para mostrar con ≈, nunca como real. */
+export function estimateXg(
+  goals: number,
+  assists: number,
+  apps: number,
+  positionId?: number | null
+): number {
+  const g = Math.max(0, goals);
+  const a = Math.max(0, assists);
+  const pj = Math.max(0, apps);
+  let basePerApp = 0.05;
+  if (positionId === 0) basePerApp = 0.0;
+  else if (typeof positionId === "number" && positionId >= 1 && positionId <= 8) basePerApp = 0.02;
+  else if (typeof positionId === "number" && positionId >= 9 && positionId <= 19) basePerApp = 0.06;
+  else if (typeof positionId === "number" && positionId >= 20 && positionId <= 27) basePerApp = 0.12;
+  return g * 0.85 + a * 0.22 + pj * basePerApp;
 }
 
 /** Espejo de valuation::estimate_market_value (con POT y edad). */

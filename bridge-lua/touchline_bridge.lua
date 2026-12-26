@@ -2346,6 +2346,97 @@ local function export_career_state(trigger_event, full_sync)
         end
     end
 
+    local TK_FIELDS = {
+        "jerseycollargeometrytype", "jerseycollarstyletype", "shortstyle",
+        "numberfonttype", "jerseynamefonttype",
+        "teamcolorprimr", "teamcolorprimg", "teamcolorprimb", "teamcolorprimpercent",
+        "teamcolorsecr", "teamcolorsecg", "teamcolorsecb", "teamcolorsecpercent",
+        "teamcolorterr", "teamcolorterg", "teamcolorterb", "teamcolortertpercent",
+        "jerseynamecolorr", "jerseynamecolorg", "jerseynamecolorb",
+        "jerseynameoutlinecolorr", "jerseynameoutlinecolorg", "jerseynameoutlinecolorb",
+        "jerseynumbercolorprimr", "jerseynumbercolorprimg", "jerseynumbercolorprimb",
+        "jerseynumbercolorsecr", "jerseynumbercolorsecg", "jerseynumbercolorsecb",
+        "jerseynumbercolorterr", "jerseynumbercolorterg", "jerseynumbercolorterb",
+        "shortsnumbercolorprimr", "shortsnumbercolorprimg", "shortsnumbercolorprimb",
+        "shortsnumbercolorsecr", "shortsnumbercolorsecg", "shortsnumbercolorsecb",
+        "shortsnumbercolorterr", "shortsnumbercolorterg", "shortsnumbercolorterb",
+    }
+
+    local function collect_team_kits(tid_target)
+        local kits = {}
+        local by_type = {}
+        local diag = { tid_target = tid_target, tbl_exists = false, written = 0, tid_col = nil, kt_col = nil, sample = nil, matched_any = false }
+        if not LE or not LE.db or not tid_target or tid_target <= 0 then return kits, diag end
+        local tk_tbl = LE.db:GetTable("teamkits")
+        if tk_tbl and tk_tbl.fields then
+            diag.tbl_exists = true
+            diag.written = tonumber(tk_tbl.written_records) or 0
+            local f = tk_tbl.fields
+            local tid_col = (f.teamtechid and "teamtechid") or (f.teamid and "teamid") or nil
+            local kt_col = (f.teamkittypetechid and "teamkittypetechid") or (f.teamkittypeid and "teamkittypeid") or (f.kittypeid and "kittypeid") or (f.kitid and "kitid") or nil
+            diag.tid_col = tid_col
+            diag.kt_col = kt_col
+            if not tid_col or not kt_col then
+                local names = {}
+                for k, _ in pairs(f) do
+                    local ks = tostring(k)
+                    if ks:find("kit") or ks:find("team") or ks:find("type") then
+                        table.insert(names, ks)
+                    end
+                end
+                table.sort(names)
+                diag.sample_fields = names
+            else
+                local r = safe_first_record(tk_tbl)
+                while r > 0 do
+                    local ok_t, tid_raw = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, tid_col)) end)
+                    local ok_k, kt_raw = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, kt_col)) end)
+                    if not diag.sample then
+                        diag.sample = { tid = ok_t and tid_raw or nil, kt = ok_k and kt_raw or nil }
+                    end
+                    if ok_t and ok_k and tid_raw == tid_target and kt_raw and kt_raw >= 0 and kt_raw <= 10 then
+                        diag.matched_any = true
+                        local fields = {}
+                        for _, fn in ipairs(TK_FIELDS) do
+                            if f[fn] then
+                                local ok_v, v = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, fn)) end)
+                                if ok_v and v ~= nil then fields[fn] = math.floor(v) end
+                            end
+                        end
+                        local item = {
+                            teamid = math.floor(tid_raw),
+                            teamkittypeid = math.floor(kt_raw),
+                            fields = fields,
+                            has_comp_override = false,
+                        }
+                        by_type[item.teamkittypeid] = item
+                        table.insert(kits, item)
+                    end
+                    r = tk_tbl:GetNextValidRecord()
+                end
+            end
+        end
+        local ck_tbl = LE.db:GetTable("competitionkits")
+        if ck_tbl and ck_tbl.fields then
+            local cf = ck_tbl.fields
+            local tid_col = (cf.teamtechid and "teamtechid") or (cf.teamid and "teamid") or nil
+            local kt_col = (cf.teamkittypetechid and "teamkittypetechid") or (cf.teamkittypeid and "teamkittypeid") or (cf.kittypeid and "kittypeid") or (cf.kitid and "kitid") or nil
+            if tid_col and kt_col then
+                local r = safe_first_record(ck_tbl)
+                while r > 0 do
+                    local ok_t, tid_raw = pcall(function() return tonumber(ck_tbl:GetRecordFieldValue(r, tid_col)) end)
+                    local ok_k, kt_raw = pcall(function() return tonumber(ck_tbl:GetRecordFieldValue(r, kt_col)) end)
+                    if ok_t and ok_k and tid_raw == tid_target and kt_raw and by_type[math.floor(kt_raw)] then
+                        by_type[math.floor(kt_raw)].has_comp_override = true
+                    end
+                    r = ck_tbl:GetNextValidRecord()
+                end
+            end
+        end
+        table.sort(kits, function(a, b) return a.teamkittypeid < b.teamkittypeid end)
+        return kits, diag
+    end
+
     local function collect_team_sheets()
         local sheets = {}
         if not LE or not LE.db then return sheets end
@@ -2458,6 +2549,9 @@ local function export_career_state(trigger_event, full_sync)
         payload.youth_missions = collect_youth_missions()
         payload.player_awards = collect_player_awards()
         payload.team_sheets = collect_team_sheets()
+        local tk_list, tk_diag = collect_team_kits(user_team_id)
+        payload.team_kits = tk_list
+        payload.team_kits_diag = tk_diag
     end
     local ok_w, err_w = write_json_atomic(STATE_FILE, payload)
 
@@ -3579,6 +3673,55 @@ local function execute_single_command(cmd)
             end
         else
             msg = "Falta ea_player_id o LE.db no está disponible"
+        end
+    elseif cmd.action == "set_teamkit" then
+        local tid = cmd.payload and tonumber(cmd.payload.teamid)
+        local ktype = cmd.payload and tonumber(cmd.payload.teamkittypeid)
+        local fields = cmd.payload and cmd.payload.fields
+        local apply_comp = not (cmd.payload and cmd.payload.apply_competitionkits == false)
+        if tid and tid > 0 and ktype ~= nil and ktype >= 0 and ktype <= 10 and type(fields) == "table" and LE and LE.db then
+            local tables = apply_comp and { "teamkits", "competitionkits" } or { "teamkits" }
+            local updated_rows = 0
+            local updated_fields = 0
+            for _, tbl_name in ipairs(tables) do
+                local tk_tbl = LE.db:GetTable(tbl_name)
+                if tk_tbl and tk_tbl.fields then
+                    local f = tk_tbl.fields
+                    local tid_col = (f.teamtechid and "teamtechid") or (f.teamid and "teamid") or nil
+                    local kt_col = (f.teamkittypetechid and "teamkittypetechid") or (f.teamkittypeid and "teamkittypeid") or (f.kittypeid and "kittypeid") or (f.kitid and "kitid") or nil
+                    if tid_col and kt_col then
+                        local r = safe_first_record(tk_tbl)
+                        while r > 0 do
+                            local ok_t, cur_tid = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, tid_col)) end)
+                            local ok_k, cur_kt = pcall(function() return tonumber(tk_tbl:GetRecordFieldValue(r, kt_col)) end)
+                            if ok_t and ok_k and cur_tid == math.floor(tid) and cur_kt == math.floor(ktype) then
+                                local row_touched = false
+                                for fn, val in pairs(fields) do
+                                    local n = tonumber(val)
+                                    if n and f[fn] then
+                                        local ok_s = pcall(function()
+                                            tk_tbl:SetRecordFieldValue(r, fn, math.floor(n))
+                                        end)
+                                        if ok_s then
+                                            updated_fields = updated_fields + 1
+                                            row_touched = true
+                                        end
+                                    end
+                                end
+                                if row_touched then updated_rows = updated_rows + 1 end
+                            end
+                            r = tk_tbl:GetNextValidRecord()
+                        end
+                    end
+                end
+            end
+            ok_exec = (updated_fields > 0)
+            msg = ok_exec
+                and string.format("Equipación %d actualizada (%d campos en %d filas)", math.floor(ktype), updated_fields, updated_rows)
+                or "No se encontraron registros de equipación para ese club/tipo"
+            if ok_exec then pcall(export_career_state, "set_teamkit") end
+        else
+            msg = "Parámetros de equipación inválidos o LE.db no disponible"
         end
     end
 

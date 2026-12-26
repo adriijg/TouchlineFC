@@ -12,10 +12,21 @@ pub fn estimate_minutes(apps: i64) -> i64 {
     apps.max(0).saturating_mul(ESTIMATED_MINUTES_PER_APP)
 }
 
-/// xG estimado a partir de producción. SOLO para mostrar marcado como ≈;
+/// xG estimado a partir de producción y posición. SOLO para mostrar marcado como ≈;
 /// no debe persistirse como xG real (ver columnas xg_estimated).
-pub fn estimate_xg(goals: i64, assists: i64, apps: i64) -> f64 {
-    (goals.max(0) as f64) * 0.85 + (assists.max(0) as f64) * 0.22 + (apps.max(0) as f64) * 0.1
+/// Un portero (`position_id == 0`) no acumula xG base por partido jugado.
+pub fn estimate_xg(goals: i64, assists: i64, apps: i64, position_id: Option<i64>) -> f64 {
+    let g = goals.max(0) as f64;
+    let a = assists.max(0) as f64;
+    let pj = apps.max(0) as f64;
+    let base_per_app = match position_id {
+        Some(0) => 0.0,
+        Some(1..=8) => 0.02,
+        Some(9..=19) => 0.06,
+        Some(20..=27) => 0.12,
+        _ => 0.05,
+    };
+    g * 0.85 + a * 0.22 + pj * base_per_app
 }
 
 pub fn estimate_market_value(ovr: i64, pot: i64, age: Option<i64>, is_free: bool) -> i64 {
@@ -76,6 +87,8 @@ mod tests {
         assert_eq!(estimate_weekly_wage(80, false), 89_000);
         assert_eq!(estimate_weekly_wage(70, false), 16_000);
         assert_eq!(estimate_minutes(10), 780);
-        assert!((estimate_xg(10, 5, 20) - 11.6).abs() < 1e-9);
+        assert!((estimate_xg(10, 5, 20, Some(25)) - 12.0).abs() < 1e-9);
+        assert!((estimate_xg(0, 0, 20, Some(0)) - 0.0).abs() < 1e-9);
+        assert!((estimate_xg(0, 0, 20, Some(5)) - 0.4).abs() < 1e-9);
     }
 }

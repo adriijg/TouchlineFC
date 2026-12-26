@@ -391,6 +391,18 @@ pub struct LiveTeamSheet {
     pub starters: Vec<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveTeamKit {
+    #[serde(default)]
+    pub teamid: i64,
+    #[serde(default)]
+    pub teamkittypeid: i64,
+    #[serde(default)]
+    pub fields: std::collections::HashMap<String, i64>,
+    #[serde(default)]
+    pub has_comp_override: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerStatePayload {
     pub schema_version: Option<i64>,
@@ -437,6 +449,8 @@ pub struct CareerStatePayload {
     pub manager_prestige: Option<i64>,
     #[serde(default)]
     pub team_sheets: std::collections::HashMap<String, LiveTeamSheet>,
+    #[serde(default)]
+    pub team_kits: Vec<LiveTeamKit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

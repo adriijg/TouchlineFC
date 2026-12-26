@@ -183,6 +183,11 @@ pub fn run() {
             commands::set_academy_training_focus,
             commands::sync_team_sheets_cache,
             commands::get_app_logs,
+            commands::list_player_lua_kit_overrides,
+            commands::save_player_lua_kit_override,
+            commands::delete_player_lua_kit_override,
+            commands::launch_fifa_mod_manager,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

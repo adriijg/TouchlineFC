@@ -67,6 +67,7 @@ import { PlayerConversation } from "./components/PlayerConversation";
 import { PressConference } from "./components/PressConference";
 import { ScoutingView } from "./components/ScoutingView";
 import { AcademyView } from "./components/AcademyView";
+import { CreateKitPanel, KitEditorPanel } from "./components/KitEditorPanel";
 import {
   effectiveMorale,
   estimateMinutes,
@@ -229,8 +230,8 @@ function getLiveXg(p: LiveSquadPlayer): string {
   if (apps === 0) return "0.00";
   const goals = p.goals ?? 0;
   const assists = p.assists ?? 0;
-  // xG estimado solo para mostrar (≈), misma fórmula que Rust.
-  return estimateXg(goals, assists, apps).toFixed(2);
+  // xG estimado solo para mostrar (≈), misma fórmula que Rust (0 base para porteros).
+  return estimateXg(goals, assists, apps, p.position_id).toFixed(2);
 }
 
 function livePlayerToFallbackRow(
@@ -358,6 +359,7 @@ export function App() {
   const [careers, setCareers] = useState<CareerFileInfo[]>([]);
   const [overview, setOverview] = useState<CareerOverview | null>(null);
   const [activeTab, setActiveTab] = useState<HubTab>("club");
+  const [clubInfoSubTab, setClubInfoSubTab] = useState<"summary" | "kits" | "create_kit">("summary");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const [newCareerName, setNewCareerName] = useState("Mi Carrera Realista");
@@ -2137,6 +2139,22 @@ export function App() {
         ) {
           return prev;
         }
+        // Preservar team_kits y team_sheets del mismo club incluso en eventos completos
+        // si el nuevo volcado llega transitoriamente vacío (p. ej. recarga o transición de menú).
+        const sameTeam = Boolean(prev && prev.user_team_id && prev.user_team_id === next.user_team_id);
+        const keptTeamSheets =
+          next.team_sheets && Object.keys(next.team_sheets).length > 0
+            ? next.team_sheets
+            : sameTeam
+              ? prev?.team_sheets
+              : next.team_sheets;
+        const keptTeamKits =
+          next.team_kits?.length
+            ? next.team_kits
+            : sameTeam
+              ? prev?.team_kits
+              : next.team_kits;
+
         if (next.partial && prev && prev.in_cm && next.in_cm) {
           return {
             ...prev,
@@ -2154,9 +2172,15 @@ export function App() {
               ? next.all_player_stats
               : prev.all_player_stats,
             player_links: next.player_links?.length ? next.player_links : prev.player_links,
+            team_sheets: keptTeamSheets,
+            team_kits: keptTeamKits,
           };
         }
-        return next;
+        return {
+          ...next,
+          team_sheets: keptTeamSheets,
+          team_kits: keptTeamKits,
+        };
       });
       setBridgeFeedback(
         next.in_cm
@@ -3554,6 +3578,18 @@ export function App() {
                 title: "HUB de Fichajes y Mercado",
               },
               {
+                id: "leagues",
+                short: "CP",
+                label: "Competiciones",
+                title: "Ligas, Clasificaciones y Estadísticas",
+              },
+              {
+                id: "calendar",
+                short: "AG",
+                label: "Calendario",
+                title: "Calendario y Próximos Partidos",
+              },
+              {
                 id: "club_info",
                 short: "CL",
                 label: "Club",
@@ -3564,18 +3600,6 @@ export function App() {
                 short: "CR",
                 label: "Carrera",
                 title: "Trayectoria Histórica",
-              },
-              {
-                id: "calendar",
-                short: "AG",
-                label: "Calendario",
-                title: "Calendario y Próximos Partidos",
-              },
-              {
-                id: "leagues",
-                short: "CP",
-                label: "Competiciones",
-                title: "Ligas, Clasificaciones y Estadísticas",
               },
             ] as Array<{
               id: HubTab;
@@ -3650,6 +3674,18 @@ export function App() {
                 disabled={leInfo ? !leInfo.launcher_exists && !leInstallDir : false}
               >
                 Lanzar FC 25 + LE
+              </button>
+              <button
+                type="button"
+                className="btn-secondary full-btn"
+                style={{ fontSize: "0.78rem", padding: "5px 8px" }}
+                onClick={() => {
+                  invoke<string>("launch_fifa_mod_manager", { exePath: null })
+                    .then((msg) => setBridgeFeedback(msg))
+                    .catch((err) => setBridgeFeedback(String(err)));
+                }}
+              >
+                Lanzar Mod Manager
               </button>
 
               <div className="bridge-mini-actions" role="toolbar" aria-label="Configuración y partida">
@@ -4264,7 +4300,7 @@ export function App() {
                             ? scoped.xg
                             : typeof c.xg === "number"
                               ? c.xg
-                              : c.goals * 0.85 + c.assists * 0.22 + c.apps * 0.1,
+                              : estimateXg(c.goals, c.assists, c.apps, liveDetail?.position_id),
                         },
                       ];
                     }
@@ -4295,7 +4331,7 @@ export function App() {
                         xg:
                           typeof c.xg === "number"
                             ? c.xg
-                            : c.goals * 0.85 + c.assists * 0.22 + c.apps * 0.1,
+                            : estimateXg(c.goals, c.assists, c.apps, liveDetail?.position_id),
                       };
                     });
                   })();
@@ -6476,6 +6512,59 @@ export function App() {
                 </div>
               </header>
 
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className={clubInfoSubTab === "summary" ? "" : "btn-secondary"}
+                  onClick={() => setClubInfoSubTab("summary")}
+                >
+                  Resumen del Club
+                </button>
+                <button
+                  type="button"
+                  className={clubInfoSubTab === "kits" ? "" : "btn-secondary"}
+                  onClick={() => setClubInfoSubTab("kits")}
+                >
+                  Equipaciones ({liveState?.team_kits?.length ?? 0})
+                </button>
+                <button
+                  type="button"
+                  className={clubInfoSubTab === "create_kit" ? "" : "btn-secondary"}
+                  onClick={() => setClubInfoSubTab("create_kit")}
+                >
+                  Crear nueva equipación
+                </button>
+              </div>
+
+              {clubInfoSubTab === "kits" ? (
+                <KitEditorPanel
+                  teamId={liveState?.user_team_id ?? null}
+                  teamName={liveState?.user_team_name ?? overview.career_name}
+                  teamKits={liveState?.team_kits ?? []}
+                  inCareerMode={Boolean(liveState?.in_cm)}
+                  onApplyKit={(teamId, teamKitTypeId, fields, applyCompetitionKits) => {
+                    sendBridgeAction("set_teamkit", {
+                      teamid: teamId,
+                      teamkittypeid: teamKitTypeId,
+                      fields,
+                      apply_competitionkits: applyCompetitionKits,
+                    });
+                  }}
+                />
+              ) : clubInfoSubTab === "create_kit" ? (
+                <CreateKitPanel
+                  teamId={liveState?.user_team_id ?? null}
+                  teamName={liveState?.user_team_name ?? overview.career_name}
+                  allTeams={teams}
+                  onLaunchModManager={() => {
+                    invoke<string>("launch_fifa_mod_manager", { exePath: null })
+                      .then((msg) => setBridgeFeedback(msg))
+                      .catch((err) => setBridgeFeedback(String(err)));
+                  }}
+                />
+              ) : (
+                <>
+
               <div className="kpi-grid">
                 <div className="card kpi">
                   <span>Presupuesto de fichajes</span>
@@ -6586,6 +6675,8 @@ export function App() {
                   </div>
                 )}
               </div>
+                </>
+              )}
             </section>
           );
         })()}

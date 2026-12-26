@@ -23,7 +23,9 @@ test("valor/salario espejo de valuation.rs", () => {
   assert.equal(estimateSalary(80), 89_000);
   assert.equal(estimateSalary(70), 16_000);
   assert.equal(estimateMinutes(10), 780);
-  assert.ok(Math.abs(estimateXg(10, 5, 20) - 11.6) < 1e-9);
+  assert.ok(Math.abs(estimateXg(10, 5, 20, 25) - 12.0) < 1e-9);
+  assert.ok(Math.abs(estimateXg(0, 0, 20, 0) - 0.0) < 1e-9);
+  assert.ok(Math.abs(estimateXg(0, 0, 20, 5) - 0.4) < 1e-9);
 });
 
 test("moral normalizada 0-5 y 0-100, sin inventar", () => {

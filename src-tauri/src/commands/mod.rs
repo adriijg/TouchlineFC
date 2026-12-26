@@ -332,11 +332,11 @@ pub fn send_bridge_command(
     action: String,
     payload: Option<serde_json::Value>,
 ) -> Result<BridgeCommand, AppError> {
-    const ALLOWED_ACTIONS: [&str; 16] = [
+    const ALLOWED_ACTIONS: [&str; 17] = [
         "sync_state", "set_budget", "set_fitness", "set_fitness_batch",
         "transfer_list", "loan_list", "release_player", "renew_contract",
         "move_to_b_team", "set_jersey_number", "transfer_player", "loan_player",
-        "sell_player", "capture_faces", "apply_injury_gameplay", "edit_player",
+        "sell_player", "capture_faces", "apply_injury_gameplay", "edit_player", "set_teamkit",
     ];
     let action = action.trim();
     if !ALLOWED_ACTIONS.contains(&action) {
@@ -2787,6 +2787,105 @@ pub fn launch_live_editor(le_install_dir: Option<String>) -> Result<String, AppE
         "Lanzando EA FC 25 con Live Editor desde '{}'.",
         le_dir.display()
     ))
+}
+
+fn find_fifa_mod_manager_exe() -> Option<PathBuf> {
+    let mut roots = vec![
+        PathBuf::from(r"F:\Programas"),
+        PathBuf::from(r"E:\Programas"),
+        PathBuf::from(r"C:\Program Files"),
+        PathBuf::from(r"C:\Program Files (x86)"),
+        PathBuf::from(r"C:\"),
+        PathBuf::from(r"D:\"),
+    ];
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        roots.push(PathBuf::from(up).join("Downloads"));
+    }
+    fn walk_limited(dir: &std::path::Path, depth: usize) -> Option<PathBuf> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.contains("fifa mod manager") && lower.ends_with(".exe") {
+                        return Some(p);
+                    }
+                }
+            } else if depth > 0 && p.is_dir() {
+                if let Some(dname) = p.file_name().and_then(|n| n.to_str()) {
+                    let dl = dname.to_ascii_lowercase();
+                    if depth == 0 || dl.contains("fifa") || dl.contains("mod") || dl.contains("program") {
+                        if let Some(hit) = walk_limited(&p, depth - 1) {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    for root in roots {
+        if root.exists() {
+            if let Some(hit) = walk_limited(&root, 2) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub fn launch_fifa_mod_manager(exe_path: Option<String>) -> Result<String, AppError> {
+    let exe = match exe_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => PathBuf::from(p),
+        None => find_fifa_mod_manager_exe().ok_or_else(|| {
+            AppError::Message(
+                "No se detectó FIFA Mod Manager.exe en el equipo.".to_string(),
+            )
+        })?,
+    };
+    if !exe.exists() {
+        return Err(AppError::Message(format!(
+            "No se encontró FIFA Mod Manager en '{}'.",
+            exe.display()
+        )));
+    }
+    let work_dir = exe
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(err) = std::process::Command::new(&exe)
+            .current_dir(&work_dir)
+            .spawn()
+        {
+            if err.raw_os_error() == Some(740) {
+                let exe_esc = exe.to_string_lossy().replace('\'', "''");
+                let dir_esc = work_dir.to_string_lossy().replace('\'', "''");
+                let ps_cmd = format!(
+                    "Start-Process -FilePath '{exe_esc}' -WorkingDirectory '{dir_esc}' -Verb RunAs"
+                );
+                let status = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .spawn()?;
+                drop(status);
+            } else {
+                return Err(err.into());
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(&exe)
+            .current_dir(&work_dir)
+            .spawn()?;
+    }
+    Ok(format!("Lanzando FIFA Mod Manager desde '{}'.", exe.display()))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -13600,4 +13699,246 @@ pub fn get_app_logs(lines: Option<usize>) -> serde_json::Value {
         "path": crate::logger::log_file_path().to_string_lossy(),
         "content": crate::logger::read_log_tail(lines.unwrap_or(200)),
     })
+}
+
+/// Regla de redirección de equipación extra en `data/fifarna/lua/assets/player.lua`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerLuaKitOverride {
+    pub target_team_id: i64,
+    pub target_kit_type: i64,
+    pub source_team_id: i64,
+    pub source_kit_type: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerLuaKitState {
+    pub path: String,
+    pub exists: bool,
+    pub overrides: Vec<PlayerLuaKitOverride>,
+}
+
+fn default_player_lua_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(r"C:\FC 25 Live Editor\mods\legacy\data\fifarna\lua\assets\player.lua")
+}
+
+fn parse_int_after_token(line: &str, token: &str) -> Option<i64> {
+    let idx = line.find(token)?;
+    let rest = line[idx + token.len()..].trim_start();
+    let num_str: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    if num_str.is_empty() || num_str == "-" {
+        return None;
+    }
+    num_str.parse::<i64>().ok()
+}
+
+/// Localiza bloques `if player.Kit == A and player.KitType == B ... player.Kit = C ... player.KitType = D ... end`
+/// devolviendo `(start_line, end_line_inclusive, regla)`.
+fn scan_player_lua_kit_blocks(lines: &[&str]) -> Vec<(usize, usize, PlayerLuaKitOverride)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("if ")
+            && trimmed.contains("player.Kit ==")
+            && trimmed.contains("player.KitType ==")
+        {
+            if let (Some(t_kit), Some(t_kt)) = (
+                parse_int_after_token(trimmed, "player.Kit =="),
+                parse_int_after_token(trimmed, "player.KitType =="),
+            ) {
+                let mut end_idx = None;
+                let mut s_kit = None;
+                let mut s_kt = None;
+                for j in (i + 1)..lines.len().min(i + 10) {
+                    let lt = lines[j].trim();
+                    if lt.starts_with("player.Kit =") && !lt.starts_with("player.Kit ==") {
+                        s_kit = parse_int_after_token(lt, "player.Kit =");
+                    } else if lt.starts_with("player.KitType =")
+                        && !lt.starts_with("player.KitType ==")
+                    {
+                        s_kt = parse_int_after_token(lt, "player.KitType =");
+                    } else if lt == "end" {
+                        end_idx = Some(j);
+                        break;
+                    }
+                }
+                if let (Some(e), Some(sk), Some(skt)) = (end_idx, s_kit, s_kt) {
+                    out.push((
+                        i,
+                        e,
+                        PlayerLuaKitOverride {
+                            target_team_id: t_kit,
+                            target_kit_type: t_kt,
+                            source_team_id: sk,
+                            source_kit_type: skt,
+                        },
+                    ));
+                    i = e + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn format_player_lua_block(r: &PlayerLuaKitOverride) -> Vec<String> {
+    vec![
+        format!(
+            "\tif player.Kit == {} and player.KitType == {} then",
+            r.target_team_id, r.target_kit_type
+        ),
+        format!("\t\tplayer.Kit = {}", r.source_team_id),
+        format!("\t\tplayer.KitType = {}", r.source_kit_type),
+        "\tend".to_string(),
+    ]
+}
+
+fn read_player_lua_state(path: &std::path::Path) -> PlayerLuaKitState {
+    let pstr = path.to_string_lossy().to_string();
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return PlayerLuaKitState {
+            path: pstr,
+            exists: false,
+            overrides: Vec::new(),
+        };
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let overrides = scan_player_lua_kit_blocks(&lines)
+        .into_iter()
+        .map(|(_, _, r)| r)
+        .collect();
+    PlayerLuaKitState {
+        path: pstr,
+        exists: true,
+        overrides,
+    }
+}
+
+fn write_player_lua_with_backup(path: &std::path::Path, content: &str) -> Result<(), AppError> {
+    let bak = path.with_extension("lua.bak");
+    if !bak.exists() && path.exists() {
+        let _ = std::fs::copy(path, &bak);
+    }
+    std::fs::write(path, content)
+        .map_err(|e| AppError::Message(format!("No se pudo escribir {}: {e}", path.display())))
+}
+
+#[tauri::command]
+pub fn list_player_lua_kit_overrides() -> Result<PlayerLuaKitState, AppError> {
+    Ok(read_player_lua_state(&default_player_lua_path()))
+}
+
+#[tauri::command]
+pub fn save_player_lua_kit_override(
+    rule: PlayerLuaKitOverride,
+) -> Result<PlayerLuaKitState, AppError> {
+    if rule.target_team_id <= 0
+        || rule.source_team_id <= 0
+        || !(0..=10).contains(&rule.target_kit_type)
+        || !(0..=10).contains(&rule.source_kit_type)
+    {
+        return Err(AppError::Message(
+            "IDs de club o tipo de equipación no válidos (usa slots 0–10).".to_string(),
+        ));
+    }
+    let path = default_player_lua_path();
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        AppError::Message(format!(
+            "No existe {}: {e}. Exporta player.lua desde Live Editor primero.",
+            path.display()
+        ))
+    })?;
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines_owned: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
+    let line_refs: Vec<&str> = lines_owned.iter().map(|s| s.as_str()).collect();
+    let blocks = scan_player_lua_kit_blocks(&line_refs);
+    let new_block = format_player_lua_block(&rule);
+
+    let mut out = lines_owned.clone();
+    if let Some((start, end, _)) = blocks.iter().find(|(_, _, r)| {
+        r.target_team_id == rule.target_team_id && r.target_kit_type == rule.target_kit_type
+    }) {
+        out.splice(*start..=*end, new_block);
+    } else if let Some((_, last_end, _)) = blocks.last() {
+        let insert_at = last_end + 1;
+        out.insert(insert_at, String::new());
+        for (offset, l) in new_block.into_iter().enumerate() {
+            out.insert(insert_at + 1 + offset, l);
+        }
+    } else if let Some(anchor) = out
+        .iter()
+        .position(|l| l.contains("Faceproxyheadclass"))
+    {
+        let mut chunk = new_block;
+        chunk.push(String::new());
+        out.splice(anchor..anchor, chunk);
+    } else {
+        return Err(AppError::Message(
+            "No se encontró el punto de inserción dentro de PlayerUpdate() en player.lua."
+                .to_string(),
+        ));
+    }
+
+    let mut next_content = out.join(eol);
+    if raw.ends_with('\n') {
+        next_content.push_str(eol);
+    }
+    write_player_lua_with_backup(&path, &next_content)?;
+    Ok(read_player_lua_state(&path))
+}
+
+#[tauri::command]
+pub fn delete_player_lua_kit_override(
+    target_team_id: i64,
+    target_kit_type: i64,
+) -> Result<PlayerLuaKitState, AppError> {
+    let path = default_player_lua_path();
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        AppError::Message(format!("No se pudo leer {}: {e}", path.display()))
+    })?;
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines_owned: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
+    let line_refs: Vec<&str> = lines_owned.iter().map(|s| s.as_str()).collect();
+    let blocks = scan_player_lua_kit_blocks(&line_refs);
+    if let Some((start, end, _)) = blocks
+        .iter()
+        .find(|(_, _, r)| r.target_team_id == target_team_id && r.target_kit_type == target_kit_type)
+    {
+        let mut out = lines_owned;
+        let mut del_end = *end;
+        if del_end + 1 < out.len() && out[del_end + 1].trim().is_empty() {
+            del_end += 1;
+        }
+        out.drain(*start..=del_end);
+        let mut next_content = out.join(eol);
+        if raw.ends_with('\n') {
+            next_content.push_str(eol);
+        }
+        write_player_lua_with_backup(&path, &next_content)?;
+    }
+    Ok(read_player_lua_state(&path))
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), AppError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(AppError::Message("URL no permitida (solo http/https).".to_string()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new("xdg-open").arg(trimmed).spawn()?;
+    }
+    Ok(())
 }

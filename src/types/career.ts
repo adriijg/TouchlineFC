@@ -558,6 +558,13 @@ export interface LivePlayerAward {
   count: number;
 }
 
+export interface LiveTeamKit {
+  teamid: number;
+  teamkittypeid: number;
+  fields: Record<string, number>;
+  has_comp_override?: boolean;
+}
+
 export interface CareerStatePayload {
   schema_version: number | null;
   in_cm: boolean;
@@ -585,6 +592,7 @@ export interface CareerStatePayload {
   board_confidence?: number | null;
   manager_prestige?: number | null;
   team_sheets?: Record<string, { formation_id?: number | null; starters: number[] }>;
+  team_kits?: LiveTeamKit[];
 }
 
 export interface LivePlayerLink {
