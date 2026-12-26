@@ -468,6 +468,8 @@ export function App() {
     "scorers" | "assisters" | "clean_sheets" | "yellows" | "reds" | "ratings"
   >("scorers");
   const [selectedMatchday, setSelectedMatchday] = useState<number | null>(null);
+  const [standingsSplit, setStandingsSplit] = useState<"all" | "home" | "away">("all");
+  const [uefaPhase, setUefaPhase] = useState<"league" | "knockout">("league");
   const [historySeasons, setHistorySeasons] = useState<string[]>([]);
   const [selectedHistorySeason, setSelectedHistorySeason] = useState<string>("");
   const [compSeason, setCompSeason] = useState<string>("");
@@ -9728,28 +9730,92 @@ export function App() {
                           const koFixtures = [...(activeStanding.fixtures ?? [])].sort(
                             (a, b) => a.date_int - b.date_int
                           );
-                          const roundGroups: Array<{ label: string; items: typeof koFixtures }> = [];
-                          const byDate = new Map<string, typeof koFixtures>();
-                          for (const fx of koFixtures) {
-                            const key = `${fx.day}/${fx.month}/${fx.year}`;
-                            const arr = byDate.get(key) ?? [];
-                            arr.push(fx);
-                            byDate.set(key, arr);
-                          }
-                          const dateEntries = Array.from(byDate.entries());
-                          dateEntries.forEach(([dateStr, items], idx) => {
-                            let label = `Ronda ${idx + 1} · ${dateStr}`;
-                            if (dateEntries.length === 1 && items.length === 1) {
-                              label = `Final · ${dateStr}`;
-                            } else if (idx === dateEntries.length - 1 && items.length === 1) {
-                              label = `Final · ${dateStr}`;
-                            } else if (items.length === 2 && idx >= dateEntries.length - 2) {
-                              label = `Semifinales · ${dateStr}`;
-                            } else if (items.length === 4) {
-                              label = `Cuartos de final · ${dateStr}`;
+                          const isCopaDelRey =
+                            activeStanding.league_id === 90055 ||
+                            activeStanding.league_id === 208 ||
+                            activeStanding.league_name.toLowerCase().includes("copa del rey") ||
+                            activeStanding.league_name.toLowerCase().includes("copa de espa");
+
+                          type KoRoundGroup = {
+                            label: string;
+                            items: typeof koFixtures;
+                            placeholders: number;
+                          };
+                          const roundGroups: KoRoundGroup[] = [];
+
+                          if (isCopaDelRey) {
+                            const phases: Array<{
+                              label: string;
+                              expected: number;
+                              match: (fx: (typeof koFixtures)[number]) => boolean;
+                            }> = [
+                              {
+                                label: "Ronda 1",
+                                expected: 10,
+                                match: (fx) => fx.month === 10 || fx.month === 11 || fx.month === 12,
+                              },
+                              {
+                                label: "Dieciseisavos de final",
+                                expected: 16,
+                                match: (fx) => fx.month === 1 && fx.day <= 12,
+                              },
+                              {
+                                label: "Octavos de final",
+                                expected: 8,
+                                match: (fx) => fx.month === 1 && fx.day > 12,
+                              },
+                              {
+                                label: "Cuartos de final",
+                                expected: 4,
+                                match: (fx) => fx.month === 2 && fx.day <= 14,
+                              },
+                              {
+                                label: "Semifinales",
+                                expected: 2,
+                                match: (fx) => (fx.month === 2 && fx.day > 14) || fx.month === 3,
+                              },
+                              {
+                                label: "Final",
+                                expected: 1,
+                                match: (fx) => fx.month >= 4 && fx.month <= 6,
+                              },
+                            ];
+                            for (const ph of phases) {
+                              const items = koFixtures.filter(ph.match);
+                              const placeholders =
+                                items.length === 0 ? Math.min(ph.expected, 4) : 0;
+                              roundGroups.push({ label: ph.label, items, placeholders });
                             }
-                            roundGroups.push({ label, items });
-                          });
+                          } else {
+                            const byDate = new Map<string, typeof koFixtures>();
+                            for (const fx of koFixtures) {
+                              const key = `${fx.day}/${fx.month}/${fx.year}`;
+                              const arr = byDate.get(key) ?? [];
+                              arr.push(fx);
+                              byDate.set(key, arr);
+                            }
+                            const dateEntries = Array.from(byDate.entries());
+                            const isSingleMatchCup =
+                              activeStanding.league_id === 90226 ||
+                              koCat === "uefa_supercup";
+                            dateEntries.forEach(([dateStr, items], idx) => {
+                              let label = `Ronda ${idx + 1} · ${dateStr}`;
+                              if (isSingleMatchCup) {
+                                label = `Final · ${dateStr}`;
+                              } else if (items.length === 4) {
+                                label = `Cuartos de final · ${dateStr}`;
+                              } else if (items.length === 2) {
+                                label = `Semifinales · ${dateStr}`;
+                              } else if (
+                                activeStanding.league_id === 90056 &&
+                                idx === dateEntries.length - 1 &&
+                                items.length === 1
+                              ) {
+                                label = `Final · ${dateStr}`;
+                              }
+                              roundGroups.push({ label, items, placeholders: 0 });
+                            });
+                          }
                           return (
                             <div className="card form-stack" style={{ gap: 14 }}>
                               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
@@ -9802,7 +9868,7 @@ export function App() {
                                   </button>
                                 </div>
                               )}
-                              {koFixtures.length === 0 ? (
+                              {koFixtures.length === 0 && !isCopaDelRey ? (
                                 <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
                                   Esta competición del KO aún no ha comenzado en tu calendario actual. En cuanto se disputen o programen sus eliminatorias aparecerán aquí.
                                 </p>
@@ -9822,6 +9888,32 @@ export function App() {
                                         {grp.label}
                                       </div>
                                       <div className="league-round-list" style={{ gap: 8 }}>
+                                        {grp.items.length === 0 &&
+                                          Array.from({ length: grp.placeholders }).map((_, pi) => (
+                                            <div
+                                              key={`${grp.label}-tbd-${pi}`}
+                                              style={{
+                                                display: "grid",
+                                                gridTemplateColumns: "1fr auto 1fr",
+                                                alignItems: "center",
+                                                gap: 10,
+                                                padding: "8px 12px",
+                                                borderRadius: 8,
+                                                background: "rgba(255,255,255,0.02)",
+                                                border: "1px dashed rgba(255,255,255,0.12)",
+                                                fontSize: "0.82rem",
+                                                opacity: 0.65,
+                                              }}
+                                            >
+                                              <span style={{ textAlign: "right" }} className="muted">
+                                                Por definir
+                                              </span>
+                                              <span className="muted" style={{ fontSize: "0.75rem" }}>
+                                                Sin disputar
+                                              </span>
+                                              <span className="muted">Por definir</span>
+                                            </div>
+                                          ))}
                                         {grp.items.map((fx, fi) => {
                                           const hc = getCrestUrl(assets, fx.home_team_id);
                                           const ac = getCrestUrl(assets, fx.away_team_id);
@@ -9986,8 +10078,22 @@ export function App() {
                         const isHistoricalMd =
                           allMds.length > 0 && latestPlayedMd > 0 && currentMd < latestPlayedMd;
 
+                        const hasPlayedFixtures = lgFixtures.some(
+                          (fx) =>
+                            fx.played &&
+                            fx.home_goals !== null &&
+                            fx.home_goals !== undefined &&
+                            fx.away_goals !== null &&
+                            fx.away_goals !== undefined
+                        );
+                        const splitActive = standingsSplit !== "all" && hasPlayedFixtures;
+
                         const displayTeams = (() => {
-                          if (!isHistoricalMd) return [...activeStanding.teams].sort((a, b) => (a.pos || 999) - (b.pos || 999) || b.pts - a.pts);
+                          if (!isHistoricalMd && !splitActive) {
+                            return [...activeStanding.teams].sort(
+                              (a, b) => (a.pos || 999) - (b.pos || 999) || b.pts - a.pts
+                            );
+                          }
                           const map = new Map<
                             number,
                             {
@@ -10032,25 +10138,39 @@ export function App() {
                               const ht = map.get(fx.home_team_id);
                               const at = map.get(fx.away_team_id);
                               if (ht && at) {
-                                ht.played += 1;
-                                at.played += 1;
-                                ht.gf += fx.home_goals;
-                                ht.ga += fx.away_goals;
-                                at.gf += fx.away_goals;
-                                at.ga += fx.home_goals;
+                                const includeHome = standingsSplit !== "away";
+                                const includeAway = standingsSplit !== "home";
+                                if (includeHome) {
+                                  ht.played += 1;
+                                  ht.gf += fx.home_goals;
+                                  ht.ga += fx.away_goals;
+                                }
+                                if (includeAway) {
+                                  at.played += 1;
+                                  at.gf += fx.away_goals;
+                                  at.ga += fx.home_goals;
+                                }
                                 if (fx.home_goals > fx.away_goals) {
-                                  ht.won += 1;
-                                  ht.pts += 3;
-                                  at.lost += 1;
+                                  if (includeHome) {
+                                    ht.won += 1;
+                                    ht.pts += 3;
+                                  }
+                                  if (includeAway) at.lost += 1;
                                 } else if (fx.away_goals > fx.home_goals) {
-                                  at.won += 1;
-                                  at.pts += 3;
-                                  ht.lost += 1;
+                                  if (includeAway) {
+                                    at.won += 1;
+                                    at.pts += 3;
+                                  }
+                                  if (includeHome) ht.lost += 1;
                                 } else {
-                                  ht.drawn += 1;
-                                  at.drawn += 1;
-                                  ht.pts += 1;
-                                  at.pts += 1;
+                                  if (includeHome) {
+                                    ht.drawn += 1;
+                                    ht.pts += 1;
+                                  }
+                                  if (includeAway) {
+                                    at.drawn += 1;
+                                    at.pts += 1;
+                                  }
                                 }
                               }
                             }
@@ -10069,12 +10189,77 @@ export function App() {
                           return arr;
                         })();
 
+                        const isUefaLeague =
+                          activeStanding.league_id === 223 ||
+                          activeStanding.league_id === 224 ||
+                          activeStanding.league_id === 225;
+
+                        const uefaKoPhases = isUefaLeague
+                          ? [
+                              {
+                                label: "Play-offs (9.º–24.º)",
+                                expected: 8,
+                                match: (fx: (typeof lgFixtures)[number]) =>
+                                  fx.month === 2 && fx.day <= 26,
+                              },
+                              {
+                                label: "Octavos de final",
+                                expected: 8,
+                                match: (fx: (typeof lgFixtures)[number]) => fx.month === 3,
+                              },
+                              {
+                                label: "Cuartos de final",
+                                expected: 4,
+                                match: (fx: (typeof lgFixtures)[number]) =>
+                                  fx.month === 4 && fx.day <= 24,
+                              },
+                              {
+                                label: "Semifinales",
+                                expected: 2,
+                                match: (fx: (typeof lgFixtures)[number]) =>
+                                  (fx.month === 4 && fx.day > 24) ||
+                                  (fx.month === 5 && fx.day <= 15),
+                              },
+                              {
+                                label: "Final",
+                                expected: 1,
+                                match: (fx: (typeof lgFixtures)[number]) =>
+                                  (fx.month === 5 && fx.day > 15) || fx.month === 6,
+                              },
+                            ]
+                          : [];
+
                         return (
                       <>
                       <div className="card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "10px 14px", flexWrap: "wrap" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                           {renderLeagueIcon(activeStanding.league_id, activeStanding.league_name)}
                           <strong style={{ fontSize: "0.95rem" }}>{activeStanding.league_name}</strong>
+                          {isUefaLeague && (
+                            <div style={{ display: "inline-flex", gap: 6, marginLeft: 4 }} role="tablist" aria-label="Fase UEFA">
+                              {(
+                                [
+                                  { id: "league", label: "Fase Liga" },
+                                  { id: "knockout", label: "Fase Eliminatoria" },
+                                ] as const
+                              ).map((ph) => (
+                                <button
+                                  key={ph.id}
+                                  type="button"
+                                  className={uefaPhase === ph.id ? "" : "btn-secondary"}
+                                  style={{
+                                    padding: "4px 12px",
+                                    fontSize: "0.8rem",
+                                    fontWeight: uefaPhase === ph.id ? 700 : 500,
+                                    borderRadius: 8,
+                                  }}
+                                  onClick={() => setUefaPhase(ph.id)}
+                                >
+                                  {ph.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                           {seasonChampion && (
                             <span
                               style={{
@@ -10102,10 +10287,129 @@ export function App() {
                             </span>
                           )}
                         </div>
-                        {renderSeasonPager()}
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <div style={{ display: "inline-flex", gap: 4 }} role="tablist" aria-label="Filtro de clasificación">
+                            {(
+                              [
+                                { id: "all", label: "General" },
+                                { id: "home", label: "Casa" },
+                                { id: "away", label: "Fuera" },
+                              ] as const
+                            ).map((sp) => (
+                              <button
+                                key={sp.id}
+                                type="button"
+                                className={standingsSplit === sp.id ? "btn-tiny active" : "btn-tiny"}
+                                style={{
+                                  background:
+                                    standingsSplit === sp.id
+                                      ? "rgba(34, 197, 94, 0.22)"
+                                      : undefined,
+                                  borderColor:
+                                    standingsSplit === sp.id
+                                      ? "rgba(34, 197, 94, 0.55)"
+                                      : undefined,
+                                  fontWeight: standingsSplit === sp.id ? 700 : 500,
+                                }}
+                                onClick={() => setStandingsSplit(sp.id)}
+                              >
+                                {sp.label}
+                              </button>
+                            ))}
+                          </div>
+                          {renderSeasonPager()}
+                        </div>
                       </div>
+                      {isUefaLeague && uefaPhase === "knockout" ? (
+                        <div className="card form-stack" style={{ gap: 14 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                            <strong style={{ fontSize: "0.92rem" }}>
+                              Cuadro eliminatorio · {activeStanding.league_name}
+                            </strong>
+                            <span className="badge-soft">Play-offs → Final</span>
+                          </div>
+                          {uefaKoPhases.map((ph) => {
+                            const items = lgFixtures
+                              .filter(ph.match)
+                              .sort((a, b) => a.date_int - b.date_int);
+                            const placeholders = items.length === 0 ? Math.min(ph.expected, 4) : 0;
+                            return (
+                              <div key={ph.label} className="form-stack" style={{ gap: 8 }}>
+                                <div
+                                  style={{
+                                    fontSize: "0.78rem",
+                                    fontWeight: 700,
+                                    textTransform: "uppercase",
+                                    letterSpacing: "0.04em",
+                                    color: "var(--muted)",
+                                  }}
+                                >
+                                  {ph.label}
+                                </div>
+                                <div className="league-round-list" style={{ gap: 8 }}>
+                                  {items.length === 0 &&
+                                    Array.from({ length: placeholders }).map((_, pi) => (
+                                      <div
+                                        key={`${ph.label}-tbd-${pi}`}
+                                        style={{
+                                          display: "grid",
+                                          gridTemplateColumns: "1fr auto 1fr",
+                                          alignItems: "center",
+                                          gap: 10,
+                                          padding: "8px 12px",
+                                          borderRadius: 8,
+                                          background: "rgba(255,255,255,0.02)",
+                                          border: "1px dashed rgba(255,255,255,0.12)",
+                                          fontSize: "0.82rem",
+                                          opacity: 0.65,
+                                        }}
+                                      >
+                                        <span style={{ textAlign: "right" }} className="muted">
+                                          Por definir
+                                        </span>
+                                        <span className="muted" style={{ fontSize: "0.75rem" }}>
+                                          Sin disputar
+                                        </span>
+                                        <span className="muted">Por definir</span>
+                                      </div>
+                                    ))}
+                                  {items.map((fx, fi) => {
+                                    const hCrest = getCrestUrl(assets, fx.home_team_id);
+                                    const aCrest = getCrestUrl(assets, fx.away_team_id);
+                                    return (
+                                      <div
+                                        key={`${ph.label}-${fx.date_int}-${fx.home_team_id}-${fx.away_team_id}-${fi}`}
+                                        className="league-round-row"
+                                      >
+                                        <span className="team-cell home">
+                                          <strong>{fx.home_name}</strong>
+                                          {hCrest && <img src={hCrest} alt="" className="club-crest-xs" />}
+                                        </span>
+                                        <span className="score-pill">
+                                          {fx.played && fx.home_goals != null && fx.away_goals != null
+                                            ? `${fx.home_goals} - ${fx.away_goals}`
+                                            : `${fx.day}/${fx.month}`}
+                                        </span>
+                                        <span className="team-cell away">
+                                          {aCrest && <img src={aCrest} alt="" className="club-crest-xs" />}
+                                          <strong>{fx.away_name}</strong>
+                                        </span>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
                       <div className="league-hub-grid">
                       <div className="table-wrap">
+                        {standingsSplit !== "all" && !hasPlayedFixtures && (
+                          <div style={{ padding: "6px 10px", background: "rgba(234, 179, 8, 0.1)", borderBottom: "1px solid var(--border)", fontSize: "0.78rem" }}>
+                            Esta competición aún no tiene partidos detallados guardados para desglosar <strong>{standingsSplit === "home" ? "Casa" : "Fuera"}</strong>; mostrando la tabla general.
+                          </div>
+                        )}
                         {isHistoricalMd && (
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 10px", background: "rgba(16, 185, 129, 0.1)", borderBottom: "1px solid var(--border)", fontSize: "0.78rem" }}>
                             <span>
@@ -10446,6 +10750,7 @@ export function App() {
                         </div>
                       </div>
                     </div>
+                      )}
                       </>
                         );
                       })()}
