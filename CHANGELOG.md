@@ -4,6 +4,15 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-26
+
+### Corregido
+- **Desglose estricto de estadísticas por `(temporada, jugador, club, competición)` en traspasos dentro de la misma liga (`src-tauri/src/commands/mod.rs`, `src/App.tsx`):**
+  - En `sync_live_standings_cache`, antes de guardar acumulados globales de `leaders` de una liga real de EA, se restan los partidos/goles/asistencias/tarjetas ya registrados por ese jugador en la misma competición con clubes anteriores (ej. `UD Almería → Atlético de Madrid` en enero) y se recalcula limpio `player_season_history` de los jugadores traspasados; normalizada también la escala `×10` de notas medias (`55.5 → 5.55`).
+  - En `src/App.tsx`, la tabla superior de competiciones del club resta el club previo también cuando hay `2+` competiciones activas, y `Desglose por Competición` (`mergedCompStats`) usa clave `${season_label}:${ea_team_id}:${ea_league_id}` para no sobrescribir el club anterior.
+- **Supercopa de España (`C225 → 90056`) y UEFA Super Cup (`C232 → 90226`) leídas completas desde el save sin mezclarse con Copa del Rey (`src-tauri/src/bridge/fc25_save.rs`, `src-tauri/src/commands/mod.rs`):** extracción de ambas semifinales reales y final de `C225`, y exclusión explícita de `"supercopa"` en el filtro de `90055` (**Copa del Rey**) para evitar colisiones por la subcadena `"copa de espa"`.
+- **Blindaje anti-crash al salir de un partido hacia el menú (`bridge-lua/touchline_autorun.lua`):** margen de seguridad de `15 s` tras `ABOUT_TO_ENTER_PREMATCH` / `USER_MATCH_COMPLETED*` / `POST_MATCH_REPORTS_DISPLAYED` que usa `fast_sync` ligero y pospone volcados completos de `2.3 MB` y comandos pendientes mientras Frostbite descarga la escena 3D.
+
 ## [0.9.0] - 2026-12-26
 
 ### Añadido / Mejorado (2026-12-26, rama `develop`)
@@ -36,11 +45,6 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 - **Reestructuración del menú lateral (`src/App.tsx`):** nuevo orden `Inicio · HUB` → `Buzón` → `Noticias` → `Plantilla` → `Fichajes` → `Competiciones` → `Calendario` → `Club` → `Carrera`.
 
 ### Corregido (2026-12-26, rama `develop`)
-- **Desglose estricto de estadísticas por `(temporada, jugador, club, competición)` en traspasos dentro de la misma liga (`src-tauri/src/commands/mod.rs`, `src/App.tsx`):**
-  - En `sync_live_standings_cache`, antes de guardar acumulados globales de `leaders` de una liga real de EA, se restan los partidos/goles/asistencias/tarjetas ya registrados por ese jugador en la misma competición con clubes anteriores (ej. `UD Almería → Atlético de Madrid` en enero) y se recalcula limpio `player_season_history` de los jugadores traspasados; normalizada también la escala `×10` de notas medias (`55.5 → 5.55`).
-  - En `src/App.tsx`, la tabla superior de competiciones del club resta el club previo también cuando hay `2+` competiciones activas, y `Desglose por Competición` (`mergedCompStats`) usa clave `${season_label}:${ea_team_id}:${ea_league_id}` para no sobrescribir el club anterior.
-- **Supercopa de España (`C225 → 90056`) y UEFA Super Cup (`C232 → 90226`) leídas completas desde el save sin mezclarse con Copa del Rey (`src-tauri/src/bridge/fc25_save.rs`, `src-tauri/src/commands/mod.rs`):** extracción de ambas semifinales reales y final de `C225`, y exclusión explícita de `"supercopa"` en el filtro de `90055` (**Copa del Rey**) para evitar colisiones por la subcadena `"copa de espa"`.
-- **Blindaje anti-crash al salir de un partido hacia el menú (`bridge-lua/touchline_autorun.lua`):** margen de seguridad de `15 s` tras `ABOUT_TO_ENTER_PREMATCH` / `USER_MATCH_COMPLETED*` / `POST_MATCH_REPORTS_DISPLAYED` que usa `fast_sync` ligero y pospone volcados completos de `2.3 MB` y comandos pendientes mientras Frostbite descarga la escena 3D.
 - **Estadísticas simuladas de fichajes de invierno (`src-tauri/src/engine/league_sim.rs`, `src-tauri/src/commands/mod.rs`):** añadido `joined_date_int` en `SimPlayerInput` alimentado desde `club_transfer_history` (acuerdos cerrados sep–dic efectivos el `01/01/(año+1)`) y limpieza de filas obsoletas en ligas simuladas, evitando que un jugador traspasado en invierno (p. ej. Jon Aguilar al Chelsea) acumule partidos de la primera vuelta; cubierto por el test `winter_transfer_only_plays_matches_after_arrival_date`.
 - **Filas duplicadas en `Histórico en Clubes` de jugadores traspasados (`src/App.tsx`):** evita inyectar una fila sintética desde `cachedStandings` cuando `detailSeasonHistory` ya contiene estadísticas reales (`apps > 0`) para la misma pareja `(season_label, ea_team_id)`.
 - **Cálculo de `xG` estimado en porteros (`src-tauri/src/engine/valuation.rs`, `src/data/selectors.ts`, `src/data/selectors.test.ts`, `src/App.tsx`):** `estimate_xg` / `estimateXg` ahora considera `position_id` (`0.00` base/partido para porteros en lugar de `0.10`, eliminando el `≈2.00 xG` con 0 goles/asistencias; `0.02` defensas, `0.06` medios, `0.12` atacantes) y eliminadas las dos fórmulas duplicadas en `App.tsx`.
