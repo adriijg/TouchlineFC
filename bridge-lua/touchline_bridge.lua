@@ -9,6 +9,8 @@ local COMMAND_FILE = BRIDGE_DIR .. "\\command.json"
 local COMMAND_ACK_FILE = BRIDGE_DIR .. "\\command_ack.json"
 local ACTIVE_INJURIES_FILE = BRIDGE_DIR .. "\\active_injuries.json"
 local KIT_OVERRIDES_FILE = BRIDGE_DIR .. "\\kit_overrides.json"
+local GAMEPLAY_MOD_FILE = BRIDGE_DIR .. "\\gameplay_mod_active.json"
+local GAMEPLAY_CATALOG_FILE = BRIDGE_DIR .. "\\probes\\gameplay_attrib_catalog.json"
 
 local ok_json, json = pcall(require, 'imports/external/json')
 pcall(require, 'imports/other/helpers')
@@ -2951,6 +2953,156 @@ local function apply_injury_gameplay_params(freq_scale, sev_scale)
     return false, "No se encontraron rutas de lesiones en GameplayAttribulator"
 end
 
+-- Aplica el perfil activo del Touchline Engine & Gameplay Mod (`gameplay_mod_active.json`)
+-- sobre `GameplayAttribulator` en caliente (IA rival contextual, física de balón, ritmo y porteros),
+-- cacheando siempre los valores de fábrica de EA FC 25 para poder restaurar Vanilla al 100 %.
+local function apply_touchline_gameplay_mod(allow_dump)
+    if not (GameplayAttribulatorSetFloat and GameplayAttribulatorGetVarType and ok_json and json) then
+        return false, "GameplayAttribulator no disponible"
+    end
+    local raw_prof = read_file(GAMEPLAY_MOD_FILE)
+    if not raw_prof or raw_prof == "" then
+        return false, "Sin perfil gameplay_mod_active.json"
+    end
+    local ok_p, prof = pcall(json.decode, raw_prof)
+    if not ok_p or type(prof) ~= "table" then
+        return false, "gameplay_mod_active.json inválido"
+    end
+
+    local catalog = nil
+    local raw_cat = read_file(GAMEPLAY_CATALOG_FILE)
+    if raw_cat and raw_cat ~= "" then
+        local ok_c, parsed_c = pcall(json.decode, raw_cat)
+        if ok_c and type(parsed_c) == "table" and #parsed_c > 0 then
+            catalog = parsed_c
+        end
+    end
+
+    if not catalog and allow_dump and GameplayAttribulatorSaveToFile then
+        local attrib_dump = BRIDGE_DIR .. "\\probes\\gameplayattribdb.json"
+        local raw_db = read_file(attrib_dump)
+        if not raw_db or raw_db == "" then
+            pcall(GameplayAttribulatorSaveToFile, attrib_dump)
+            raw_db = read_file(attrib_dump)
+        end
+        if raw_db and raw_db ~= "" then
+            local ok_db, parsed_db = pcall(json.decode, raw_db)
+            if ok_db and type(parsed_db) == "table" then
+                catalog = {}
+                local TARGET_GROUPS = {
+                    "gp_cpuai", "gp_defense", "gp_goalkeeper",
+                    "gp_actor_movement", "gp_physics_soccerball", "gp_kickcommon",
+                }
+                local function matches_target_group(low_path)
+                    for _, g in ipairs(TARGET_GROUPS) do
+                        if string.find(low_path, g, 1, true) then return true end
+                    end
+                    return false
+                end
+                local function walk_gp(node, prefix)
+                    if type(node) ~= "table" then return end
+                    for k, v in pairs(node) do
+                        local key_s = tostring(k)
+                        local full = (prefix == "" and key_s) or (prefix .. "/" .. key_s)
+                        if type(v) == "table" then
+                            walk_gp(v, full)
+                        elseif type(v) == "number" and v > 0 then
+                            local low = string.lower(full)
+                            if matches_target_group(low) then
+                                local ok_vt, vt = pcall(GameplayAttribulatorGetVarType, full)
+                                if ok_vt and (vt == "float" or vt == "__int32" or vt == "int") then
+                                    table.insert(catalog, {
+                                        path = full,
+                                        low_path = low,
+                                        vtype = tostring(vt),
+                                        default_val = v,
+                                    })
+                                end
+                            end
+                        end
+                    end
+                end
+                walk_gp(parsed_db, "")
+                if #catalog > 0 then
+                    write_json_atomic(GAMEPLAY_CATALOG_FILE, catalog)
+                end
+            end
+        end
+    end
+
+    if not catalog or #catalog == 0 then
+        return false, "Catálogo GameplayAttribulator pendiente de volcar"
+    end
+
+    -- Si el usuario desactivó el mod o eligió Vanilla, restaurar todos los valores de fábrica
+    if prof.restore_vanilla == true or prof.enabled == false then
+        local restored = 0
+        for _, item in ipairs(catalog) do
+            if type(item) == "table" and item.path and type(item.default_val) == "number" then
+                if item.vtype == "float" then
+                    if pcall(GameplayAttribulatorSetFloat, item.path, item.default_val) then
+                        restored = restored + 1
+                    end
+                elseif GameplayAttribulatorSetInt then
+                    if pcall(GameplayAttribulatorSetInt, item.path, math.floor(item.default_val + 0.5)) then
+                        restored = restored + 1
+                    end
+                end
+            end
+        end
+        return true, string.format("Gameplay restaurado a EA Original (%d variables)", restored)
+    end
+
+    local rules = type(prof.attribulator_rules) == "table" and prof.attribulator_rules or {}
+    if #rules == 0 then
+        return false, "Sin reglas activas en el perfil de gameplay"
+    end
+
+    local touched = 0
+    for _, item in ipairs(catalog) do
+        if type(item) == "table" and item.path and type(item.default_val) == "number" then
+            local lp = item.low_path or string.lower(item.path)
+            local mult = nil
+            local lo_c, hi_c = 0.001, 1000.0
+            for _, rule in ipairs(rules) do
+                if type(rule) == "table" and type(rule.group_contains) == "string" and string.find(lp, rule.group_contains, 1, true) then
+                    if type(rule.key_any_of) == "table" then
+                        for _, kw in ipairs(rule.key_any_of) do
+                            if type(kw) == "string" and string.find(lp, kw, 1, true) then
+                                mult = tonumber(rule.multiplier)
+                                lo_c = tonumber(rule.min_clamp) or lo_c
+                                hi_c = tonumber(rule.max_clamp) or hi_c
+                                break
+                            end
+                        end
+                    end
+                end
+                if mult then break end
+            end
+            if mult and mult > 0 then
+                local target = clamp_num(item.default_val * mult, lo_c, hi_c)
+                if target then
+                    if item.vtype == "float" then
+                        if pcall(GameplayAttribulatorSetFloat, item.path, target) then
+                            touched = touched + 1
+                        end
+                    elseif GameplayAttribulatorSetInt then
+                        if pcall(GameplayAttribulatorSetInt, item.path, math.floor(target + 0.5)) then
+                            touched = touched + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return true, string.format(
+        "Gameplay Mod aplicado (%s · %d variables ajustadas en caliente)",
+        tostring(prof.preset_label or "Touchline"),
+        touched
+    )
+end
+
 local function execute_single_command(cmd)
     if type(cmd) ~= "table" or not cmd.action then return end
 
@@ -3796,6 +3948,10 @@ local function execute_single_command(cmd)
         else
             msg = "Parámetros de equipación inválidos o LE.db no disponible"
         end
+    elseif cmd.action == "apply_gameplay_mod" then
+        local ok_gp, gp_msg = apply_touchline_gameplay_mod(true)
+        ok_exec = (ok_gp == true)
+        msg = tostring(gp_msg or "Error aplicando Gameplay Mod")
     end
 
     -- Ack compatible con el lector Rust (un objeto); incluye los ids ya
@@ -3924,6 +4080,9 @@ function TOUCHLINE_RUN(mode, ev_name)
         process_pending_command()
     elseif mode == "fitness_only" then
         apply_active_injuries_fitness()
+        if ev_name == "ABOUT_TO_ENTER_PREMATCH" then
+            pcall(apply_touchline_gameplay_mod, false)
+        end
     elseif mode == "match_completed" then
         export_match_result(ev_name)
         export_career_state(ev_name, false)
@@ -3946,6 +4105,7 @@ function TOUCHLINE_RUN(mode, ev_name)
             if ok_tune and tuned then
                 TOUCHLINE_INJURY_TUNED = true
             end
+            pcall(apply_touchline_gameplay_mod, true)
         end
         if ev_name == "DAY_PASSED" or ev_name == "ABOUT_TO_ENTER_PREMATCH" then
             apply_active_injuries_fitness()

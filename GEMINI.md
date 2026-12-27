@@ -42,3 +42,9 @@
 ## Lectura externa segura de memoria RAM (sin crashes)
 - Nunca ejecutar sondas Lua ciegas con `MEMORY:ReadQword` / `MEMORY:ReadInt` sobre punteros no verificados dentro de `FC25.exe` (un Access Violation nativo tumba el juego).
 - Usar siempre `tools/mem_scan.py` (Python + `ctypes` + `VirtualQueryEx` / `ReadProcessMemory` sobre `FC25.exe`), que lee la memoria desde fuera del proceso con 0 % riesgo de crash para localizar offsets/structs antes de integrarlos en `touchline_bridge.lua`.
+
+## Versionado Semántico estricto (`MAJOR.MINOR.PATCH`)
+- `MAJOR` (`0.x.x`): se mantiene en `0` mientras la aplicación no salga a producción (`1.0.0` = primera release de producción).
+- `MINOR` (`0.MINOR.0`): sube en cada bloque de funcionalidades o motores nuevos y reinicia `PATCH` a `0` (ej. `0.9.1` -> `0.10.0`).
+- `PATCH` (`0.MINOR.PATCH`): sube exclusivamente en correcciones de bugs / hotfixes sin funcionalidades nuevas (ej. `0.10.0` -> `0.10.1`).
+- Sincronizar siempre la versión en `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` (`version` y `title`), `index.html`, badge de `src/App.tsx`, `README.md` y `CHANGELOG.md`.

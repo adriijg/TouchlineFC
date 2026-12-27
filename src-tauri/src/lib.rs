@@ -196,6 +196,11 @@ pub fn run() {
             commands::list_club_kit_slots,
             commands::clear_club_kit_slot,
             commands::build_club_fifamod_from_slots,
+            commands::get_engine_mod_config,
+            commands::save_and_resolve_engine_mod,
+            commands::get_career_rules_mod_status,
+            commands::install_career_rules_mod_cmd,
+            commands::uninstall_career_rules_mod_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");

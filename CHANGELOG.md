@@ -4,6 +4,17 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-27
+
+### Añadido / Mejorado
+- **Touchline Engine & Gameplay Mod — Motor de IA Rival Contextual y Laboratorio de Gameplay en caliente (`src-tauri/src/engine/gameplay_mod.rs`, `src-tauri/src/commands/mod.rs`, `bridge-lua/touchline_bridge.lua`, `src/components/GameplayModPanel.tsx`, `src/App.tsx`):**
+  - Arquitectura desacoplada por adaptadores declarativos (`fc25_attribulator_v1`, preparada para migrar a futuras entregas FC 26 / FC 27 sin acoplarse a offsets de RAM).
+  - Nueva pestaña **`Club → Motor & Gameplay Mod`** con presets (`Simulación FM Realista`, `Duelo Táctico Intenso`, `Noche Europea`, `Personalizado` y `EA Original Vanilla`), 9 sliders maestros (`game_pace`, `ball_weight`, `cpu_decision_speed`, `cpu_pressing`, `cpu_pass_risk`, `cpu_shot_aggression`, `gk_reflex_scale`, `human_error_scale`, `physicality_fouls`) e inyección en caliente vía `GameplayAttribulator` tanto bajo demanda (`apply_gameplay_mod`) como automáticamente antes de cada partido (`ABOUT_TO_ENTER_PREMATCH`), guardando copia de los valores de fábrica de EA FC 25 para restaurar `Vanilla` al 100 %.
+  - **IA Contextual del Próximo Rival:** calcula automáticamente el arquetipo táctico de la CPU (*Presión Alta y Dominio*, *Bloque Bajo y Contraataque*, *Duelo Competitivo*) según el OVR del rival frente al tuyo, localía, tensión de la competición (Champions/Copa/Supercopa) y moral del vestuario.
+- **Generador reversible de Reglas de Simulación y Modo Carrera (`dlc_FootballCompEng` en `mods\legacy\dlc\`):**
+  - Instala y restaura en 1 clic `simsettings.ini`, `matchimportance.ini`, `playergrowth.ini`, `playerretirement.ini` y `Transfers/transfers.ini` en `C:\FC 25 Live Editor\mods\legacy\dlc\dlc_FootballCompEng\dlc\FootballCompEng\data\` (con copia `.touchline.bak` si existían archivos previos).
+- **Limpieza de `probes\gameplayattribdb.json`:** eliminada la carpeta vacía que impedía a Live Editor volcar `gameplayattribdb.json`.
+
 ## [0.9.1] - 2026-12-26
 
 ### Corregido

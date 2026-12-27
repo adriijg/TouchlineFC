@@ -190,3 +190,12 @@ Sección dedicada al legado completo de tu partida:
   - **Prioridad activa por competición:** `RAM (VT_B / TournamentStage) > Save > Simulación determinista` (comparando `maxPJ`, `played_fixtures` y `total_fixtures`).
   - `[ ]` **Experimento pendiente para otro día:** abrir Premier League en *Otras ligas*, guardar, avanzar 1 jornada sin volver a abrirla y volver a guardar para comprobar si se actualiza sola en el save o si queda congelada.
 - [ ] **Cuadros eliminatorios UEFA (UCL / UEL / UECL):** generar cuadros de Play-offs (9.º–24.º), Octavos, Cuartos, Semifinales y Final a partir de febrero cuando avance la fecha de la partida, con registro automático del campeón en `league_champions`.
+
+
+---
+
+## Touchline Engine & Gameplay Mod (2026-12-27 · `v0.10.0`)
+
+- [x] **Fase 1 — IA Rival Contextual + Laboratorio de Gameplay en caliente (`GameplayAttribulator`):** presets, 9 sliders maestros, adaptación automática al próximo rival (OVR, localía, competición, moral) y restauración 100 % reversible a EA Original (`Club → Motor & Gameplay Mod`).
+- [x] **Fase 2 — Generador reversible de Reglas de Simulación y Modo Carrera (`dlc_FootballCompEng`):** instalación/desinstalación en 1 clic de `simsettings.ini`, `matchimportance.ini`, `transfers.ini`, `playergrowth.ini` y `playerretirement.ini` en `mods\legacy\dlc\`.
+- [ ] **Fase 3 — Empaquetador `.fifamod` de Gameplay + IPC v2 por deltas (`< 1 ms`) + Adaptador FC 27:** exportar perfiles personalizados de gameplay como `.fifamod` independiente y aislar adaptadores de versión para futuras entregas de EA Sports FC.

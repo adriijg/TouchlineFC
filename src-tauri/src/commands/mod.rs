@@ -332,11 +332,12 @@ pub fn send_bridge_command(
     action: String,
     payload: Option<serde_json::Value>,
 ) -> Result<BridgeCommand, AppError> {
-    const ALLOWED_ACTIONS: [&str; 17] = [
+    const ALLOWED_ACTIONS: [&str; 18] = [
         "sync_state", "set_budget", "set_fitness", "set_fitness_batch",
         "transfer_list", "loan_list", "release_player", "renew_contract",
         "move_to_b_team", "set_jersey_number", "transfer_player", "loan_player",
         "sell_player", "capture_faces", "apply_injury_gameplay", "edit_player", "set_teamkit",
+        "apply_gameplay_mod",
     ];
     let action = action.trim();
     if !ALLOWED_ACTIONS.contains(&action) {
@@ -14699,6 +14700,82 @@ pub fn build_club_fifamod_from_slots(
         &touchline_kits_library_dir(),
         activate_in_mod_manager.unwrap_or(true),
         Some(&mm_json),
+    )
+    .map_err(AppError::Message)
+}
+
+// ---------------------------------------------------------------------------
+// Touchline Engine & Gameplay Mod (GameplayAttribulator + dlc_FootballCompEng)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_engine_mod_config(
+    state: State<'_, AppState>,
+) -> Result<crate::engine::gameplay_mod::TouchlineEngineModConfig, AppError> {
+    let guard = lock_db(&state)?;
+    if let Some(conn) = guard.as_ref() {
+        if let Ok(raw) = conn.query_row::<String, _, _>(
+            "SELECT value FROM meta WHERE key = 'ui_pref:engine_mod_config'",
+            [],
+            |r| r.get(0),
+        ) {
+            if let Ok(cfg) = serde_json::from_str(&raw) {
+                return Ok(cfg);
+            }
+        }
+    }
+    Ok(crate::engine::gameplay_mod::TouchlineEngineModConfig::default())
+}
+
+#[tauri::command]
+pub fn save_and_resolve_engine_mod(
+    state: State<'_, AppState>,
+    config: crate::engine::gameplay_mod::TouchlineEngineModConfig,
+    context: Option<crate::engine::gameplay_mod::MatchAiContext>,
+) -> Result<crate::engine::gameplay_mod::ResolvedMatchGameplayProfile, AppError> {
+    {
+        let guard = lock_db(&state)?;
+        if let Some(conn) = guard.as_ref() {
+            if let Ok(json_cfg) = serde_json::to_string(&config) {
+                let _ = conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('ui_pref:engine_mod_config', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![json_cfg],
+                );
+            }
+        }
+    }
+    let resolved = crate::engine::gameplay_mod::resolve_match_gameplay_profile(&config, context.as_ref());
+    let bridge_dir = default_bridge_dir();
+    let _ = std::fs::create_dir_all(&bridge_dir);
+    if let Ok(payload) = serde_json::to_string_pretty(&resolved) {
+        let _ = std::fs::write(bridge_dir.join("gameplay_mod_active.json"), payload);
+    }
+    Ok(resolved)
+}
+
+#[tauri::command]
+pub fn get_career_rules_mod_status() -> Result<crate::engine::gameplay_mod::CareerRulesInstallStatus, AppError> {
+    Ok(crate::engine::gameplay_mod::check_career_rules_status(
+        &bridge::fifamod::default_le_legacy_root(),
+    ))
+}
+
+#[tauri::command]
+pub fn install_career_rules_mod_cmd(
+    rules: crate::engine::gameplay_mod::CareerSimRulesConfig,
+) -> Result<crate::engine::gameplay_mod::CareerRulesInstallStatus, AppError> {
+    crate::engine::gameplay_mod::install_career_rules_mod(
+        &bridge::fifamod::default_le_legacy_root(),
+        &rules,
+    )
+    .map_err(AppError::Message)
+}
+
+#[tauri::command]
+pub fn uninstall_career_rules_mod_cmd() -> Result<crate::engine::gameplay_mod::CareerRulesInstallStatus, AppError> {
+    crate::engine::gameplay_mod::uninstall_career_rules_mod(
+        &bridge::fifamod::default_le_legacy_root(),
     )
     .map_err(AppError::Message)
 }
