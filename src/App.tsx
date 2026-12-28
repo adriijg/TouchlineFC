@@ -10104,14 +10104,15 @@ export function App() {
                           const koFixtures = [...(activeStanding.fixtures ?? [])].sort(
                             (a, b) => a.date_int - b.date_int
                           );
-                          const isCopaDelRey =
-                            activeStanding.league_id === 90055 ||
-                            activeStanding.league_id === 208 ||
-                            activeStanding.league_name.toLowerCase().includes("copa del rey") ||
-                            activeStanding.league_name.toLowerCase().includes("copa de espa");
                           const isSupercopaDeEspana =
                             activeStanding.league_id === 90056 ||
                             activeStanding.league_name.toLowerCase().includes("supercopa de espa");
+                          const isCopaDelRey =
+                            !isSupercopaDeEspana &&
+                            (activeStanding.league_id === 90055 ||
+                              activeStanding.league_id === 208 ||
+                              activeStanding.league_name.toLowerCase().includes("copa del rey") ||
+                              activeStanding.league_name.toLowerCase().includes("copa de espa"));
 
                           type KoRoundGroup = {
                             label: string;
