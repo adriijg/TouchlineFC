@@ -10296,6 +10296,15 @@ export function App() {
                                             fx.played &&
                                             ((fx.away_goals ?? 0) > (fx.home_goals ?? 0) ||
                                               (hasPens && (fx.pen_away ?? 0) > (fx.pen_home ?? 0)));
+                                          const uTid = liveState?.user_team_id ?? 0;
+                                          const uNameLow = (liveState?.user_team_name ?? "").toLowerCase();
+                                          const isHomeUser =
+                                            (uTid > 0 && fx.home_team_id === uTid) ||
+                                            (uNameLow !== "" && fx.home_name.toLowerCase() === uNameLow);
+                                          const isAwayUser =
+                                            (uTid > 0 && fx.away_team_id === uTid) ||
+                                            (uNameLow !== "" && fx.away_name.toLowerCase() === uNameLow);
+                                          const isUserMatch = isHomeUser || isAwayUser;
                                           return (
                                             <div
                                               key={`ko-${fx.date_int}-${fi}`}
@@ -10306,6 +10315,13 @@ export function App() {
                                                 gridTemplateColumns: "1fr auto 1fr",
                                                 alignItems: "center",
                                                 gap: 14,
+                                                ...(isUserMatch
+                                                  ? {
+                                                      background: "rgba(16, 185, 129, 0.12)",
+                                                      border: "1px solid rgba(16, 185, 129, 0.45)",
+                                                      boxShadow: "inset 3px 0 0 #22c55e",
+                                                    }
+                                                  : {}),
                                               }}
                                             >
                                               <div
@@ -10321,9 +10337,10 @@ export function App() {
                                                   type="button"
                                                   className="entity-link"
                                                   style={{
-                                                    fontWeight: hWon ? 800 : 600,
+                                                    fontWeight: hWon || isHomeUser ? 800 : 600,
                                                     fontSize: "0.98rem",
                                                     textAlign: "right",
+                                                    color: isHomeUser ? "#4ade80" : undefined,
                                                   }}
                                                   onClick={() => void openClubProfile(fx.home_team_id, fx.home_name)}
                                                 >
@@ -10388,9 +10405,10 @@ export function App() {
                                                   type="button"
                                                   className="entity-link"
                                                   style={{
-                                                    fontWeight: aWon ? 800 : 600,
+                                                    fontWeight: aWon || isAwayUser ? 800 : 600,
                                                     fontSize: "0.98rem",
                                                     textAlign: "left",
+                                                    color: isAwayUser ? "#4ade80" : undefined,
                                                   }}
                                                   onClick={() => void openClubProfile(fx.away_team_id, fx.away_name)}
                                                 >
