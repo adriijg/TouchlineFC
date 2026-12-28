@@ -102,7 +102,11 @@ export interface PlayerRow {
   height: number;
   weight: number;
   market_value_est: number;
+  market_value_real?: boolean;
+  market_value_source?: "real_save" | "clause_ref" | "estimated" | string;
   wage_est: number;
+  release_clause?: number;
+  squad_role?: number;
   jersey_number: number | null;
   contract_until: number;
   attributes_json: string;
@@ -137,6 +141,9 @@ export interface LiveFixture {
   is_home: boolean;
   home_goals?: number | null;
   away_goals?: number | null;
+  pen_home?: number | null;
+  pen_away?: number | null;
+  winner_team_id?: number | null;
   played: boolean;
 }
 
@@ -185,6 +192,9 @@ export interface LiveLeagueFixture {
   away_name: string;
   home_goals?: number | null;
   away_goals?: number | null;
+  pen_home?: number | null;
+  pen_away?: number | null;
+  winner_team_id?: number | null;
   played: boolean;
 }
 

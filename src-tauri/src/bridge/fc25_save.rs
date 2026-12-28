@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
 const COMPAVG_STRIDE: usize = 50;
@@ -68,28 +68,129 @@ pub struct SaveFixture {
     pub away_team_id: i64,
     pub home_goals: Option<i64>,
     pub away_goals: Option<i64>,
+    pub pen_home: Option<i64>,
+    pub pen_away: Option<i64>,
+    pub winner_team_id: Option<i64>,
     pub played: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct SaveLeagueStanding {
     pub ea_league_id: i64,
+    #[allow(dead_code)]
     pub comp_code: String,
+    #[allow(dead_code)]
     pub comp_obj_id: u16,
+    #[allow(dead_code)]
     pub group_id: u16,
     pub max_played: i64,
     pub teams: Vec<SaveStandingRow>,
     pub fixtures: Vec<SaveFixture>,
 }
 
+/// Cláusula de rescisión real persistida por EA FC 25 en la sección `mclp` del save
+/// (registro de 14 B: `01 01 | player_id i32 | team_id i32 | importe i32`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveReleaseClause {
+    pub player_id: i64,
+    pub team_id: i64,
+    pub amount: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedCareerSave {
+    #[allow(dead_code)]
     pub path: PathBuf,
+    #[allow(dead_code)]
     pub size_bytes: u64,
+    #[allow(dead_code)]
     pub mtime_unix: u64,
     pub content_hash: String,
     pub leagues: Vec<SaveLeagueStanding>,
     pub rejected_reasons: Vec<String>,
+    /// Cláusulas reales de TODOS los clubes (sección `mclp`). Vacío si el formato no cuadra.
+    pub release_clauses: Vec<SaveReleaseClause>,
+    /// Valores de mercado reales `(player_id, valor)` que EA persiste (sección `mlvp`, solo jugadores monitorizados).
+    pub player_values: Vec<(i64, i64)>,
+}
+
+const CLAUSE_REC: usize = 14;
+
+fn clause_rec_at(bytes: &[u8], o: usize) -> Option<SaveReleaseClause> {
+    if o + CLAUSE_REC > bytes.len() || bytes[o] != 0x01 || bytes[o + 1] != 0x01 {
+        return None;
+    }
+    let pid = i32::from_le_bytes(bytes[o + 2..o + 6].try_into().ok()?) as i64;
+    let tid = i32::from_le_bytes(bytes[o + 6..o + 10].try_into().ok()?) as i64;
+    let amt = i32::from_le_bytes(bytes[o + 10..o + 14].try_into().ok()?) as i64;
+    if (1..=700_000).contains(&pid) && (1..=300_000).contains(&tid) && (50_000..=2_000_000_000).contains(&amt) {
+        Some(SaveReleaseClause { player_id: pid, team_id: tid, amount: amt })
+    } else {
+        None
+    }
+}
+
+/// Lee el array de cláusulas tras la etiqueta `mclp`. Defensivo: exige una racha de >=20 registros
+/// válidos consecutivos; si no, devuelve vacío (no importar nada).
+pub fn parse_release_clauses(bytes: &[u8]) -> Vec<SaveReleaseClause> {
+    let tag = b"\x04\x00\x00\x00mclp";
+    let Some(tag_pos) = bytes.windows(tag.len()).position(|w| w == tag) else {
+        return Vec::new();
+    };
+    let scan_end = (tag_pos + 4096).min(bytes.len());
+    let mut start = None;
+    let mut o = tag_pos + tag.len();
+    while o < scan_end && o + CLAUSE_REC * 20 <= bytes.len() {
+        if (0..20).all(|i| clause_rec_at(bytes, o + i * CLAUSE_REC).is_some()) {
+            start = Some(o);
+            break;
+        }
+        o += 1;
+    }
+    let Some(mut pos) = start else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(rec) = clause_rec_at(bytes, pos) {
+        if seen.insert(rec.player_id) {
+            out.push(rec);
+        }
+        pos += CLAUSE_REC;
+        if out.len() > 30_000 {
+            break;
+        }
+    }
+    out
+}
+
+/// Lee los valores de mercado persistidos (`mlvp`): `01 01 01 <count u32>` + `count × (01 | pid i32 | valor i32)`.
+pub fn parse_player_values(bytes: &[u8]) -> Vec<(i64, i64)> {
+    let tag = b"\x04\x00\x00\x00mlvp";
+    let Some(tag_pos) = bytes.windows(tag.len()).position(|w| w == tag) else {
+        return Vec::new();
+    };
+    let base = tag_pos + tag.len();
+    if base + 7 > bytes.len() || bytes[base..base + 3] != [0x01, 0x01, 0x01] {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(bytes[base + 3..base + 7].try_into().unwrap()) as usize;
+    if count == 0 || count > 5_000 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut o = base + 7;
+    for _ in 0..count {
+        if o + 9 > bytes.len() || bytes[o] != 0x01 {
+            return Vec::new(); // fail-closed
+        }
+        let pid = i32::from_le_bytes(bytes[o + 1..o + 5].try_into().unwrap()) as i64;
+        let val = i32::from_le_bytes(bytes[o + 5..o + 9].try_into().unwrap()) as i64;
+        if !(1..=700_000).contains(&pid) || !(10_000..=1_000_000_000).contains(&val) {
+            return Vec::new();
+        }
+        out.push((pid, val));
+        o += 9;
+    }
+    out
 }
 
 /// Fuente de verdad para decidir qué datos sobrescriben a cuáles por competición.
@@ -308,8 +409,10 @@ fn parse_fixtures(
         let Some(time_raw) = u16_le(bytes, o + 12) else { break };
         let Some(h_idx) = u16_le(bytes, o + 14) else { break };
         let hg_raw = bytes[o + 16];
+        let ph_raw = bytes[o + 17];
         let Some(a_idx) = u16_le(bytes, o + 18) else { break };
         let ag_raw = bytes[o + 20];
+        let pa_raw = bytes[o + 21];
         let dec_code = bytes[o + 22];
 
         let date_int = date_raw as i64;
@@ -327,6 +430,22 @@ fn parse_fixtures(
             let a_row = standings_by_idx.get(&a_idx);
             if let (Some(hr), Some(ar)) = (h_row, a_row) {
                 let played = dec_code > 0 && hg_raw != 0xff && ag_raw != 0xff && hg_raw <= 25 && ag_raw <= 25;
+                let has_pens = played && dec_code == 3 && ph_raw != 0xff && pa_raw != 0xff && ph_raw <= 30 && pa_raw <= 30;
+                let pen_home = has_pens.then_some(ph_raw as i64);
+                let pen_away = has_pens.then_some(pa_raw as i64);
+                let winner_team_id = if !played {
+                    None
+                } else if hg_raw > ag_raw {
+                    Some(hr.team_id)
+                } else if ag_raw > hg_raw {
+                    Some(ar.team_id)
+                } else if has_pens && ph_raw > pa_raw {
+                    Some(hr.team_id)
+                } else if has_pens && pa_raw > ph_raw {
+                    Some(ar.team_id)
+                } else {
+                    None
+                };
                 out.push(SaveFixture {
                     comp_obj_id,
                     group_id: Some(hr.group_id),
@@ -340,6 +459,9 @@ fn parse_fixtures(
                     away_team_id: ar.team_id,
                     home_goals: played.then_some(hg_raw as i64),
                     away_goals: played.then_some(ag_raw as i64),
+                    pen_home,
+                    pen_away,
+                    winner_team_id,
                     played,
                 });
             }
@@ -500,6 +622,8 @@ pub fn parse_career_save_bytes(bytes: &[u8], path: PathBuf, size_bytes: u64, mti
         content_hash: fnv1a_64_hex(bytes),
         leagues: final_leagues,
         rejected_reasons,
+        release_clauses: parse_release_clauses(bytes),
+        player_values: parse_player_values(bytes),
     })
 }
 
@@ -851,5 +975,77 @@ mod tests {
             .collect();
         assert_eq!(copa.fixtures.len(), 17);
         assert_eq!(jan_r32.len(), 16);
+    }
+
+    #[test]
+    fn parses_release_clauses_and_player_values_defensively() {
+        let mut buf = vec![0u8; 64];
+        buf.extend_from_slice(b"\x04\x00\x00\x00mclp");
+        buf.extend_from_slice(&[0x01, 0x01, 0x01, 0x0a, 0, 0, 0]); // cabecera ruidosa previa
+        for i in 0..25i32 {
+            buf.extend_from_slice(&[0x01, 0x01]);
+            buf.extend_from_slice(&(463_590 + i).to_le_bytes());
+            buf.extend_from_slice(&240i32.to_le_bytes());
+            buf.extend_from_slice(&(119_900_000 + i * 1000).to_le_bytes());
+        }
+        buf.extend_from_slice(&[0x01, 0x01, 0, 0, 0, 0]); // fin de racha
+        buf.extend_from_slice(b"\x04\x00\x00\x00mlvp\x01\x01\x01");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        for (pid, val) in [(463_590i32, 65_000_000i32), (30_001, 124_000_000)] {
+            buf.push(0x01);
+            buf.extend_from_slice(&pid.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        let clauses = parse_release_clauses(&buf);
+        assert_eq!(clauses.len(), 25);
+        assert_eq!(clauses[0], SaveReleaseClause { player_id: 463_590, team_id: 240, amount: 119_900_000 });
+        assert_eq!(parse_player_values(&buf), vec![(463_590, 65_000_000), (30_001, 124_000_000)]);
+        // Datos corruptos/truncados: vacío, sin panics
+        assert!(parse_release_clauses(&buf[..90]).is_empty());
+        assert!(parse_player_values(&buf[..buf.len() - 4]).is_empty());
+        assert!(parse_release_clauses(&[]).is_empty());
+    }
+
+    #[test]
+    fn parses_penalty_shootout_supercopa_final_dec_code_3() {
+        let mut buf = Vec::new();
+        push_section_hdr(&mut buf, "compavg");
+        push_comp_rec(&mut buf, 0, 1225, 3, 0xffff, "C225");
+        push_comp_rec(&mut buf, 1, 1226, 5, 1225, "G1");
+
+        push_section_hdr(&mut buf, "stagadv");
+        push_standing_rec(&mut buf, 0, 1226, 240, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 1);
+        push_standing_rec(&mut buf, 1, 1226, 243, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1);
+
+        push_section_hdr(&mut buf, "teams");
+        // Final Supercopa 12/01/2042: Atlético (240) 1-1 Real Madrid (243), penaltis 3-4 (dec_code = 3)
+        let mut rec = [0u8; FIXTURE_STRIDE];
+        rec[0] = 0x01;
+        rec[1] = 0x01;
+        rec[2..4].copy_from_slice(&0u16.to_le_bytes());
+        rec[4] = 0xff;
+        rec[5..7].copy_from_slice(&1225u16.to_le_bytes());
+        rec[7] = 1;
+        rec[8..12].copy_from_slice(&20420112u32.to_le_bytes());
+        rec[12..14].copy_from_slice(&2100u16.to_le_bytes());
+        rec[14..16].copy_from_slice(&0u16.to_le_bytes());
+        rec[16] = 1; // home_goals = 1
+        rec[17] = 3; // pen_home = 3
+        rec[18..20].copy_from_slice(&1u16.to_le_bytes());
+        rec[20] = 1; // away_goals = 1
+        rec[21] = 4; // pen_away = 4
+        rec[22] = 3; // dec_code = 3 (penalties)
+        buf.extend_from_slice(&rec);
+
+        let parsed = parse_career_save_bytes(&buf, PathBuf::from("synthetic_supercopa"), buf.len() as u64, 300)
+            .expect("should parse supercopa shootout");
+        let sc = parsed.leagues.iter().find(|l| l.ea_league_id == 225).expect("C225 present");
+        assert_eq!(sc.fixtures.len(), 1);
+        let fx = &sc.fixtures[0];
+        assert_eq!(fx.home_goals, Some(1));
+        assert_eq!(fx.away_goals, Some(1));
+        assert_eq!(fx.pen_home, Some(3));
+        assert_eq!(fx.pen_away, Some(4));
+        assert_eq!(fx.winner_team_id, Some(243));
     }
 }

@@ -41,6 +41,7 @@ pub struct BgTournamentStage {
 pub struct BgPlayerInjury {
     pub player_id: i64,
     pub return_date_int: i64,
+    #[allow(dead_code)]
     pub training_date_int: i64,
     pub severity_raw: u8,
     pub injury_type: u8,

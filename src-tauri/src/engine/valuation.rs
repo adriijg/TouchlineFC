@@ -46,6 +46,50 @@ pub fn estimate_market_value(ovr: i64, pot: i64, age: Option<i64>, is_free: bool
     val.clamp(50_000, 350_000_000)
 }
 
+/// Mediana real `cláusula / valor` medida sobre jugadores de EA FC 25 con `mclp` y `mlvp`.
+pub const EA_MEDIAN_CLAUSE_RATIO: f64 = 1.84;
+
+/// Valoración calibrada con años de contrato y referencia de cláusula real (`mclp`).
+/// Devuelve `(valor_euros, fuente)` donde `fuente` es `"clause_ref"` o `"estimated"`.
+pub fn estimate_market_value_calibrated(
+    ovr: i64,
+    pot: i64,
+    age: Option<i64>,
+    is_free: bool,
+    release_clause: i64,
+    contract_until: i64,
+    ref_year: i64,
+) -> (i64, &'static str) {
+    let base = estimate_market_value(ovr, pot, age, is_free);
+    if base <= 0 {
+        return (0, "estimated");
+    }
+    let years_left = if contract_until > 2000 && ref_year > 2000 {
+        (contract_until - ref_year).clamp(0, 6)
+    } else {
+        2
+    };
+    let contract_adj = match years_left {
+        0 => 0.62,
+        1 => 0.85,
+        _ => 1.0,
+    };
+    let adjusted = (((base as f64) * contract_adj) / 100_000.0).round() as i64 * 100_000;
+    let adjusted = adjusted.clamp(50_000, 350_000_000);
+
+    if release_clause > 0 {
+        let ratio = (release_clause as f64) / (base as f64);
+        // Solo usar la cláusula como ancla si cae dentro del rango habitual de EA (evita outliers 5x).
+        if (1.15..=3.20).contains(&ratio) {
+            let implied = (release_clause as f64) / EA_MEDIAN_CLAUSE_RATIO;
+            let blended = (implied * 0.55 + (adjusted as f64) * 0.45) / 100_000.0;
+            let val = (blended.round() as i64 * 100_000).clamp(50_000, 350_000_000);
+            return (val, "clause_ref");
+        }
+    }
+    (adjusted, "estimated")
+}
+
 pub fn estimate_weekly_wage(ovr: i64, is_free: bool) -> i64 {
     if is_free || ovr < 45 {
         return 0;
@@ -90,5 +134,26 @@ mod tests {
         assert!((estimate_xg(10, 5, 20, Some(25)) - 12.0).abs() < 1e-9);
         assert!((estimate_xg(0, 0, 20, Some(0)) - 0.0).abs() < 1e-9);
         assert!((estimate_xg(0, 0, 20, Some(5)) - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn calibrated_value_applies_contract_expiry_and_clause_band() {
+        // Último año de contrato reduce sensiblemente el valor (caso tipo Semm Renders).
+        let (v_exp, src_exp) = estimate_market_value_calibrated(87, 87, Some(34), false, 0, 2042, 2042);
+        let (v_ok, _) = estimate_market_value_calibrated(87, 87, Some(34), false, 0, 2045, 2042);
+        assert_eq!(src_exp, "estimated");
+        assert!(v_exp < v_ok);
+
+        // Cláusula normal (~1.84x) ancla y etiqueta como clause_ref.
+        let (v_rc, src_rc) =
+            estimate_market_value_calibrated(88, 90, Some(26), false, 190_000_000, 2046, 2042);
+        assert_eq!(src_rc, "clause_ref");
+        assert!(v_rc >= 95_000_000 && v_rc <= 110_000_000);
+
+        // Cláusula extrema (> 3.2x) se ignora para no inflar el valor.
+        let (v_out, src_out) =
+            estimate_market_value_calibrated(88, 91, Some(26), false, 583_800_000, 2046, 2042);
+        assert_eq!(src_out, "estimated");
+        assert!(v_out < 130_000_000);
     }
 }

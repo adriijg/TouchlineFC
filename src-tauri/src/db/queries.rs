@@ -92,7 +92,11 @@ pub struct PlayerRow {
     pub height: i64,
     pub weight: i64,
     pub market_value_est: i64,
+    pub market_value_real: bool,
+    pub market_value_source: String,
     pub wage_est: i64,
+    pub release_clause: i64,
+    pub squad_role: i64,
     pub jersey_number: Option<i64>,
     pub contract_until: i64,
     pub attributes_json: String,
@@ -320,7 +324,9 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
                 p.skill_moves, p.weak_foot, p.preferred_foot, p.height, p.weight,
                 p.jersey_number, p.contract_until, p.attributes_json,
                 p.market_value, p.wage,
-                p.first_name, p.last_name, p.common_name, p.jersey_name
+                p.first_name, p.last_name, p.common_name, p.jersey_name,
+                COALESCE(p.release_clause, 0), COALESCE(p.squad_role, 0),
+                COALESCE(p.market_value_real, 0)
          FROM players p
          LEFT JOIN teams t ON t.id = p.team_id
          LEFT JOIN leagues l ON l.id = t.league_id
@@ -472,11 +478,25 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
         let age = calc_age_from_iso(&birth_date, ref_year);
         let stored_value: i64 = r.get(20)?;
         let stored_wage: i64 = r.get(21)?;
-        let market_value_est = if !is_free && stored_value > 0 {
-            stored_value
-        } else {
-            crate::engine::valuation::estimate_market_value(ovr, pot, age, is_free)
-        };
+        let release_clause = r.get::<_, i64>(26).unwrap_or(0);
+        let is_real_value = r.get::<_, i64>(28).unwrap_or(0) == 1;
+        let contract_until: i64 = r.get(18)?;
+        let (market_value_est, market_value_real, market_value_source) =
+            if !is_free && is_real_value && stored_value > 0 {
+                (stored_value, true, "real_save".to_string())
+            } else if !is_free && release_clause > 0 {
+                let (v, src) = crate::engine::valuation::estimate_market_value_calibrated(
+                    ovr, pot, age, is_free, release_clause, contract_until, ref_year,
+                );
+                (v, false, src.to_string())
+            } else if !is_free && stored_value > 0 {
+                (stored_value, false, "estimated".to_string())
+            } else {
+                let (v, src) = crate::engine::valuation::estimate_market_value_calibrated(
+                    ovr, pot, age, is_free, release_clause, contract_until, ref_year,
+                );
+                (v, false, src.to_string())
+            };
         let wage_est = if !is_free && stored_wage > 0 {
             stored_wage
         } else {
@@ -506,9 +526,13 @@ pub fn list_players(conn: &Connection, filter: PlayerFilter) -> Result<Vec<Playe
             height: r.get(15)?,
             weight: r.get(16)?,
             market_value_est,
+            market_value_real,
+            market_value_source,
             wage_est,
+            release_clause,
+            squad_role: r.get::<_, i64>(27).unwrap_or(0),
             jersey_number: r.get(17)?,
-            contract_until: r.get(18)?,
+            contract_until,
             attributes_json: r.get(19)?,
         })
     })?;
@@ -536,7 +560,9 @@ pub fn get_player_by_ea_id(
                 p.ovr, p.pot, p.skill_moves, p.weak_foot, p.preferred_foot, p.height, p.weight,
                 p.jersey_number, p.contract_until, p.attributes_json,
                 p.market_value, p.wage,
-                p.first_name, p.last_name, p.common_name, p.jersey_name
+                p.first_name, p.last_name, p.common_name, p.jersey_name,
+                COALESCE(p.release_clause, 0), COALESCE(p.squad_role, 0),
+                COALESCE(p.market_value_real, 0)
          FROM players p
          LEFT JOIN teams t ON t.id = p.team_id
          LEFT JOIN leagues l ON l.id = t.league_id
@@ -553,11 +579,25 @@ pub fn get_player_by_ea_id(
         let age = calc_age_from_iso(&birth_date, ref_year);
         let stored_value: i64 = r.get(20)?;
         let stored_wage: i64 = r.get(21)?;
-        let market_value_est = if !is_free && stored_value > 0 {
-            stored_value
-        } else {
-            crate::engine::valuation::estimate_market_value(ovr, pot, age, is_free)
-        };
+        let release_clause = r.get::<_, i64>(26).unwrap_or(0);
+        let is_real_value = r.get::<_, i64>(28).unwrap_or(0) == 1;
+        let contract_until: i64 = r.get(18)?;
+        let (market_value_est, market_value_real, market_value_source) =
+            if !is_free && is_real_value && stored_value > 0 {
+                (stored_value, true, "real_save".to_string())
+            } else if !is_free && release_clause > 0 {
+                let (v, src) = crate::engine::valuation::estimate_market_value_calibrated(
+                    ovr, pot, age, is_free, release_clause, contract_until, ref_year,
+                );
+                (v, false, src.to_string())
+            } else if !is_free && stored_value > 0 {
+                (stored_value, false, "estimated".to_string())
+            } else {
+                let (v, src) = crate::engine::valuation::estimate_market_value_calibrated(
+                    ovr, pot, age, is_free, release_clause, contract_until, ref_year,
+                );
+                (v, false, src.to_string())
+            };
         let wage_est = if !is_free && stored_wage > 0 {
             stored_wage
         } else {
@@ -587,9 +627,13 @@ pub fn get_player_by_ea_id(
             height: r.get(15)?,
             weight: r.get(16)?,
             market_value_est,
+            market_value_real,
+            market_value_source,
             wage_est,
+            release_clause,
+            squad_role: r.get::<_, i64>(27).unwrap_or(0),
             jersey_number: r.get(17)?,
-            contract_until: r.get(18)?,
+            contract_until,
             attributes_json: r.get(19)?,
         })
     })?;
