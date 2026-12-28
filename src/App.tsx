@@ -3462,7 +3462,7 @@ export function App() {
           </div>
         )}
         <header className="launcher-header">
-          <span className="badge">v0.10.0 · Modo Carrera Simulador</span>
+          <span className="badge">v0.11.0 · Modo Carrera Simulador</span>
           <h1>Touchline FC</h1>
           <p>HUB externo y simulador realista para EA FC 25</p>
         </header>

@@ -282,37 +282,38 @@ pub fn evaluate_global_dynamic_ovr(inp: &GlobalDynamicOvrInput) -> GlobalDynamic
     };
     let new_morale = (inp.current_morale + morale_shift).clamp(8, 99);
 
-    // 5. Declive / progresión por edad (frena veteranos de 36-40 años en élite)
-    let age_score = if inp.age <= 21 && nineties >= 6.0 {
-        1.05 * (nineties / 20.0).clamp(0.35, 1.0)
-    } else if inp.age <= 24 && nineties >= 6.0 {
-        0.55 * (nineties / 20.0).clamp(0.35, 1.0)
+    // 5. Declive / progresión por edad gradual (evita caídas masivas en una sola pasada)
+    let age_score = if inp.age <= 21 && nineties >= 8.0 {
+        0.75 * (nineties / 20.0).clamp(0.35, 1.0)
+    } else if inp.age <= 24 && nineties >= 8.0 {
+        0.40 * (nineties / 20.0).clamp(0.35, 1.0)
     } else if inp.age >= 38 {
-        let d = if rating >= 7.50 && nineties >= 18.0 { -1.6 } else { -3.2 };
-        reasons.push(format!("declive físico severo ({} años)", inp.age));
+        let d = if rating >= 7.50 && nineties >= 18.0 { -1.0 } else { -2.0 };
+        reasons.push(format!("declive físico veterano ({} años)", inp.age));
         d
     } else if inp.age >= 35 {
-        let d = if rating >= 7.45 && nineties >= 18.0 { -0.9 } else { -2.1 };
+        let d = if rating >= 7.40 && nineties >= 16.0 { -0.4 } else { -1.2 };
         reasons.push(format!("declive veterano ({} años)", inp.age));
         d
     } else if inp.age >= 32 {
-        if rating >= 7.35 && nineties >= 16.0 { -0.2 } else { -1.0 }
+        if rating >= 7.25 && nineties >= 14.0 { 0.0 } else { -0.45 }
     } else {
         0.0
     };
 
-    // 6. Impacto de la confianza en el OVR efectivo
-    let conf_ovr_bonus = if new_confidence <= 35 {
-        -0.95 * sens.clamp(0.55, 1.25)
-    } else if new_confidence >= 88 && prod_score > 0.5 {
-        0.75
+    // 6. Impacto gradual de la confianza en el OVR efectivo
+    let conf_ovr_bonus = if new_confidence <= 32 {
+        -0.55 * sens.clamp(0.55, 1.25)
+    } else if new_confidence >= 88 && prod_score > 0.7 {
+        0.45
     } else {
         0.0
     };
 
-    let mut raw_delta = prod_score * 0.65 + rating_score * 0.55 + age_score + conf_ovr_bonus;
+    let mut raw_delta =
+        prod_score * 0.45 + rating_score * 0.35 + age_score * 0.90 + conf_ovr_bonus;
     if lost_starter_spot && inp.minutes < 360 {
-        raw_delta -= 0.75 * sens;
+        raw_delta -= 0.45 * sens;
     }
 
     // Freno en 90+ para subidas, pero permite bajadas reales si una estrella fracasa
@@ -322,7 +323,12 @@ pub fn evaluate_global_dynamic_ovr(inp: &GlobalDynamicOvrInput) -> GlobalDynamic
         raw_delta *= 0.60;
     }
 
-    let ovr_delta = raw_delta.round().clamp(-4.0, 4.0) as i64;
+    // Evolución gradual: zona muerta (<0.70 no cambia) y tope realista de -2..=+2 por pasada.
+    let ovr_delta = if raw_delta.abs() < 0.70 {
+        0
+    } else {
+        raw_delta.round().clamp(-2.0, 2.0) as i64
+    };
     let new_ovr = (ovr + ovr_delta).clamp(45, 97);
 
     // Estrella emergente de mitad de tabla / club modesto

@@ -160,10 +160,9 @@ pub fn estimate_dynamic_ea_value(
     }
     let base = valuation::estimate_market_value(ovr, pot, Some(age), false) as f64;
 
-    // Si EA tiene cláusula real (>0 y razonable, no cláusulas españolas simbólicas de 1.000M€),
-    // en EA FC las cláusulas automáticas suelen rondar ~1.85x..2.35x del valor real.
+    // En EA FC 25 la mediana real `cláusula / valor` medida es ~1.84x.
     let ea_anchor = if let Some(rc) = ea_release_clause.filter(|c| *c >= 500_000) {
-        let implied = (rc as f64) / 2.05;
+        let implied = (rc as f64) / valuation::EA_MEDIAN_CLAUSE_RATIO;
         if implied >= base * 0.55 && implied <= base * 1.85 {
             Some(implied)
         } else {
@@ -246,23 +245,28 @@ pub fn evaluate_club_season_finances(inp: &ClubFinancialInput) -> ClubFinancialR
     let (outcome, operational_delta, mut must_sell, reason) = match tier {
         ClubTier::WorldGiant => {
             if inp.qualified_europe != EuropeanQualification::ChampionsLeague {
+                let severe_debt = prev < (sustainable as f64 * 0.85) as i64;
                 (
                     FinancialOutcome::Loss,
-                    -58_000_000,
-                    true,
-                    "Desastre económico: quedarse fuera de la Champions con masa salarial de coloso genera pérdidas graves.",
+                    -36_000_000,
+                    severe_debt,
+                    if severe_debt {
+                        "Varias malas campañas sin Champions agotan el salvavidas del coloso: pérdidas graves y obligación de vender."
+                    } else {
+                        "Pérdidas por quedarse fuera de Champions. El salvavidas de coloso absorbe parte del golpe este año, pero repetirlo obligará a vender."
+                    },
                 )
             } else if !inp.won_major_trophy && inp.league_pos > 2 {
                 (
                     FinancialOutcome::Loss,
-                    -28_000_000,
+                    -15_000_000,
                     false,
-                    "Ejercicio en pérdidas: temporada sin títulos y lejos del liderato para un gigante mundial.",
+                    "Temporada discreta sin títulos ni liderato: leve ajuste en pérdidas sin desmantelar la plantilla.",
                 )
             } else if inp.won_major_trophy && inp.league_pos == 1 {
                 (
                     FinancialOutcome::Profit,
-                    24_000_000,
+                    22_000_000,
                     false,
                     "Superávit por títulos y premios UEFA: margen extra para rejuvenecer la plantilla.",
                 )
@@ -397,9 +401,13 @@ pub fn evaluate_club_season_finances(inp: &ClubFinancialInput) -> ClubFinancialR
         }
     };
 
-    // Regresión suave hacia el presupuesto sostenible del escalón + resultado operativo + parte de ventas netas.
-    // Esto garantiza que en la temporada 7 un club de media tabla NO haya acumulado 100M€ de la nada.
-    let base_anchor = ((prev as f64) * 0.45 + (sustainable as f64) * 0.55).round() as i64;
+    // Regresión gradual (sin confiscaciones bruscas): 1 mala temporada de un coloso no borra 300M€;
+    // 2-3 malas campañas seguidas sí lo acercan al suelo sostenible.
+    let base_anchor = if prev > sustainable && outcome == FinancialOutcome::BreakEven {
+        prev
+    } else {
+        ((prev as f64) * 0.80 + (sustainable as f64) * 0.20).round() as i64
+    };
     let net_sales_reinvest = if inp.net_transfer_balance > 0 {
         (inp.net_transfer_balance as f64 * 0.55).round() as i64
     } else {
@@ -407,16 +415,32 @@ pub fn evaluate_club_season_finances(inp: &ClubFinancialInput) -> ClubFinancialR
     };
 
     let raw_new = (base_anchor + operational_delta + net_sales_reinvest).max(500_000);
-    // Tope duro anti-inflación por escalón (solo permite un pequeño margen extra si acaba de vender por mucho dinero)
+    // Tope anti-inflación suave: si el club ya superaba el techo (ej. ahorro previo en EA),
+    // recorta como máximo un 15% por ejercicio en vez de confiscar cientos de millones de golpe.
     let effective_ceiling = if inp.net_transfer_balance > 20_000_000 {
         ceiling + (inp.net_transfer_balance / 3).min(25_000_000)
     } else {
         ceiling
     };
-    let new_budget = raw_new.clamp(500_000, effective_ceiling);
+    let capped_budget = if raw_new > effective_ceiling {
+        if prev > effective_ceiling {
+            let max_drop = (prev as f64 * 0.85).round() as i64;
+            raw_new.min(max_drop.max(effective_ceiling))
+        } else {
+            effective_ceiling
+        }
+    } else {
+        raw_new
+    };
+    let new_budget = capped_budget.max(500_000);
     if outcome == FinancialOutcome::Loss && new_budget < sustainable / 2 {
         must_sell = true;
     }
+    let summary = if prev > effective_ceiling && new_budget < prev && outcome == FinancialOutcome::BreakEven {
+        format!("{reason} (ajuste gradual de tesorería hacia el techo sostenible de {} M€).", effective_ceiling / 1_000_000)
+    } else {
+        reason.to_string()
+    };
 
     ClubFinancialReport {
         ea_team_id: inp.ea_team_id,
@@ -429,7 +453,7 @@ pub fn evaluate_club_season_finances(inp: &ClubFinancialInput) -> ClubFinancialR
         delta_budget: new_budget - prev,
         new_budget,
         must_sell,
-        summary: reason.to_string(),
+        summary,
     }
 }
 
@@ -652,13 +676,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn giant_missing_champions_suffers_heavy_losses_and_must_sell() {
-        let rep = evaluate_club_season_finances(&ClubFinancialInput {
+    fn giant_missing_champions_uses_safety_net_first_then_must_sell() {
+        let base = ClubFinancialInput {
             ea_team_id: 243,
             team_name: "Real Madrid".to_string(),
             team_ovr: 86,
             reputation: 90,
-            current_budget: 120_000_000,
+            current_budget: 140_000_000,
             annual_wage_bill: 240_000_000,
             league_pos: 5,
             total_league_teams: 20,
@@ -666,11 +690,20 @@ mod tests {
             qualified_europe: EuropeanQualification::EuropaLeague,
             played_europe_this_year: true,
             net_transfer_balance: 0,
-        });
-        assert_eq!(rep.tier, ClubTier::WorldGiant);
-        assert_eq!(rep.outcome, FinancialOutcome::Loss);
-        assert!(rep.new_budget < rep.prev_budget);
-        assert!(rep.must_sell);
+        };
+        // 1ª mala temporada con caja saneada: pérdidas, pero el salvavidas evita venta forzada.
+        let rep1 = evaluate_club_season_finances(&base);
+        assert_eq!(rep1.tier, ClubTier::WorldGiant);
+        assert_eq!(rep1.outcome, FinancialOutcome::Loss);
+        assert!(rep1.new_budget < rep1.prev_budget);
+        assert!(!rep1.must_sell);
+
+        // Varias malas temporadas con caja tocada: ahora sí obligación de vender.
+        let mut strained = base;
+        strained.current_budget = 85_000_000;
+        let rep2 = evaluate_club_season_finances(&strained);
+        assert_eq!(rep2.outcome, FinancialOutcome::Loss);
+        assert!(rep2.must_sell);
     }
 
     #[test]
