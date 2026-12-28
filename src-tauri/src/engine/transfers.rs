@@ -5,7 +5,9 @@ use crate::engine::valuation;
 
 #[derive(Debug, Deserialize)]
 pub struct ClubOfferInput {
+    #[allow(dead_code)]
     pub player_ovr: i64,
+    #[allow(dead_code)]
     pub player_pot: i64,
     pub player_age: i64,
     pub contract_until: i64,
@@ -36,7 +38,9 @@ pub struct ClubNegotiationReply {
 #[derive(Debug, Deserialize)]
 pub struct ContractOfferInput {
     pub player_name: String,
+    #[allow(dead_code)]
     pub player_ovr: i64,
+    #[allow(dead_code)]
     pub player_pot: i64,
     pub player_age: i64,
     pub base_wage_est: i64,

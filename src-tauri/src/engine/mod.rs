@@ -11,3 +11,5 @@ pub mod press;
 pub mod scouting;
 pub mod league_sim;
 pub mod gameplay_mod;
+pub mod squad_dynamics;
+pub mod economy;

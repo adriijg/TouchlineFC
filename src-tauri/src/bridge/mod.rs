@@ -12,6 +12,7 @@ use crate::error::AppError;
 pub mod fc25_mem;
 pub mod fc25_save;
 pub mod fifamod;
+pub mod spike1_http;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CareerDate {
@@ -41,6 +42,12 @@ pub struct LiveFixture {
     pub home_goals: Option<i64>,
     #[serde(default)]
     pub away_goals: Option<i64>,
+    #[serde(default)]
+    pub pen_home: Option<i64>,
+    #[serde(default)]
+    pub pen_away: Option<i64>,
+    #[serde(default)]
+    pub winner_team_id: Option<i64>,
     #[serde(default)]
     pub played: bool,
 }
@@ -105,6 +112,12 @@ pub struct LiveLeagueFixture {
     pub home_goals: Option<i64>,
     #[serde(default)]
     pub away_goals: Option<i64>,
+    #[serde(default)]
+    pub pen_home: Option<i64>,
+    #[serde(default)]
+    pub pen_away: Option<i64>,
+    #[serde(default)]
+    pub winner_team_id: Option<i64>,
     #[serde(default)]
     pub played: bool,
 }

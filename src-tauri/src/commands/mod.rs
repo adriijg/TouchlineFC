@@ -332,12 +332,12 @@ pub fn send_bridge_command(
     action: String,
     payload: Option<serde_json::Value>,
 ) -> Result<BridgeCommand, AppError> {
-    const ALLOWED_ACTIONS: [&str; 18] = [
+    const ALLOWED_ACTIONS: [&str; 20] = [
         "sync_state", "set_budget", "set_fitness", "set_fitness_batch",
         "transfer_list", "loan_list", "release_player", "renew_contract",
         "move_to_b_team", "set_jersey_number", "transfer_player", "loan_player",
         "sell_player", "capture_faces", "apply_injury_gameplay", "edit_player", "set_teamkit",
-        "apply_gameplay_mod",
+        "apply_gameplay_mod", "apply_ovr_batch", "ai_transfer_batch",
     ];
     let action = action.trim();
     if !ALLOWED_ACTIONS.contains(&action) {
@@ -4965,8 +4965,10 @@ pub async fn sync_live_world_to_db(
                  pot = COALESCE(?3, pot),
                  jersey_number = CASE WHEN ?4 > 0 THEN ?4 ELSE jersey_number END,
                  wage = CASE WHEN ?5 > 0 THEN ?5 ELSE wage END,
-                 contract_until = CASE WHEN ?6 > 0 THEN ?6 ELSE contract_until END
-             WHERE ea_player_id = ?7",
+                 contract_until = CASE WHEN ?6 > 0 THEN ?6 ELSE contract_until END,
+                 release_clause = CASE WHEN ?7 >= 0 THEN ?7 ELSE release_clause END,
+                 squad_role = CASE WHEN ?8 > 0 THEN ?8 ELSE squad_role END
+             WHERE ea_player_id = ?9",
         )?;
         for p in &squad {
             updated += stmt_sq.execute(rusqlite::params![
@@ -4976,6 +4978,8 @@ pub async fn sync_live_world_to_db(
                 p.jersey.unwrap_or(0),
                 p.wage.unwrap_or(0),
                 p.contract_until.unwrap_or(0),
+                p.release_clause.unwrap_or(-1),
+                p.squad_role.unwrap_or(0),
                 p.playerid,
             ])?;
         }
@@ -6918,86 +6922,10 @@ pub async fn sync_career_fixtures_cache(
     validate_season_label(&season_label)?;
     let mut guard = lock_db(&state)?;
     let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
-    if !fixtures.is_empty() {
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO career_fixtures_cache (
-                    season_label, date_int, home_team_id, away_team_id,
-                    day, month, year, match_time, home_name, away_name,
-                    comp_name, is_home, home_goals, away_goals, played
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                 ON CONFLICT(season_label, date_int, home_team_id, away_team_id) DO UPDATE SET
-                    match_time = COALESCE(excluded.match_time, career_fixtures_cache.match_time),
-                    home_name = excluded.home_name,
-                    away_name = excluded.away_name,
-                    comp_name = CASE WHEN excluded.comp_name <> '' AND excluded.comp_name <> 'Competición' THEN excluded.comp_name ELSE career_fixtures_cache.comp_name END,
-                    home_goals = CASE WHEN excluded.played = 1 AND excluded.home_goals IS NOT NULL THEN excluded.home_goals ELSE career_fixtures_cache.home_goals END,
-                    away_goals = CASE WHEN excluded.played = 1 AND excluded.away_goals IS NOT NULL THEN excluded.away_goals ELSE career_fixtures_cache.away_goals END,
-                    played = MAX(career_fixtures_cache.played, excluded.played)",
-            )?;
-            for fx in &fixtures {
-                let d_int = fx.year * 10000 + fx.month * 100 + fx.day;
-                if d_int <= 0 || fx.home_team_id <= 0 || fx.away_team_id <= 0 {
-                    continue;
-                }
-                let _ = stmt.execute(rusqlite::params![
-                    season_label,
-                    d_int,
-                    fx.home_team_id,
-                    fx.away_team_id,
-                    fx.day,
-                    fx.month,
-                    fx.year,
-                    fx.match_time,
-                    fx.home_name,
-                    fx.away_name,
-                    fx.comp_name,
-                    if fx.is_home { 1 } else { 0 },
-                    fx.home_goals,
-                    fx.away_goals,
-                    if fx.played { 1 } else { 0 },
-                ]);
-            }
-        }
-        // Nunca borrar partidos ya guardados de otras competiciones ni partidos jugados:
-        // cada lectura de memoria solo añade o actualiza (modo acumulativo persistente).
-        tx.commit()?;
-    }
-
-    // Consolidar en career_fixtures_cache todos los partidos del club desde live_standings_cache
-    // y reconciliar marcadores con played_matches (sin escanear RAM aquí para lectura rápida).
+    upsert_and_reconcile_calendar_fixtures(conn, &season_label, &fixtures)?;
     let _ = sync_bg_mem_and_reconcile_db(conn, &season_label, false);
-
-    let mut q = conn.prepare(
-        "SELECT day, month, year, match_time, home_team_id, away_team_id,
-                home_name, away_name, comp_name, is_home, home_goals, away_goals, played
-         FROM career_fixtures_cache
-         WHERE season_label = ?1
-         ORDER BY date_int ASC, home_team_id ASC",
-    )?;
-    let rows = q.query_map(rusqlite::params![season_label], |r| {
-        Ok(bridge::LiveFixture {
-            day: r.get(0)?,
-            month: r.get(1)?,
-            year: r.get(2)?,
-            match_time: r.get(3)?,
-            home_team_id: r.get(4)?,
-            away_team_id: r.get(5)?,
-            home_name: r.get(6)?,
-            away_name: r.get(7)?,
-            comp_name: r.get(8)?,
-            is_home: r.get::<_, i64>(9)? != 0,
-            home_goals: r.get(10)?,
-            away_goals: r.get(11)?,
-            played: r.get::<_, i64>(12)? != 0,
-        })
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item?);
-    }
-    Ok(out)
+    let _ = reconcile_calendar_reschedules_and_aliases(conn, &season_label, None);
+    query_career_fixtures_cache(conn, &season_label)
 }
 
 #[tauri::command]
@@ -7071,35 +6999,7 @@ pub fn update_calendar_fixture(
         );
     }
 
-    let mut q = conn.prepare(
-        "SELECT day, month, year, match_time, home_team_id, away_team_id,
-                home_name, away_name, comp_name, is_home, home_goals, away_goals, played
-         FROM career_fixtures_cache
-         WHERE season_label = ?1
-         ORDER BY date_int ASC, home_team_id ASC",
-    )?;
-    let rows = q.query_map(rusqlite::params![season_label], |r| {
-        Ok(bridge::LiveFixture {
-            day: r.get(0)?,
-            month: r.get(1)?,
-            year: r.get(2)?,
-            match_time: r.get(3)?,
-            home_team_id: r.get(4)?,
-            away_team_id: r.get(5)?,
-            home_name: r.get(6)?,
-            away_name: r.get(7)?,
-            comp_name: r.get(8)?,
-            is_home: r.get::<_, i64>(9)? != 0,
-            home_goals: r.get(10)?,
-            away_goals: r.get(11)?,
-            played: r.get::<_, i64>(12)? != 0,
-        })
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item?);
-    }
-    Ok(out)
+    query_career_fixtures_cache(conn, &season_label)
 }
 
 #[derive(Debug, Deserialize)]
@@ -7260,39 +7160,11 @@ pub fn add_manual_calendar_fixture(
         }
     }
 
-    let mut q = conn.prepare(
-        "SELECT day, month, year, match_time, home_team_id, away_team_id,
-                home_name, away_name, comp_name, is_home, home_goals, away_goals, played
-         FROM career_fixtures_cache
-         WHERE season_label = ?1
-         ORDER BY date_int ASC, home_team_id ASC",
-    )?;
-    let rows = q.query_map(rusqlite::params![season_label], |r| {
-        Ok(bridge::LiveFixture {
-            day: r.get(0)?,
-            month: r.get(1)?,
-            year: r.get(2)?,
-            match_time: r.get(3)?,
-            home_team_id: r.get(4)?,
-            away_team_id: r.get(5)?,
-            home_name: r.get(6)?,
-            away_name: r.get(7)?,
-            comp_name: r.get(8)?,
-            is_home: r.get::<_, i64>(9)? != 0,
-            home_goals: r.get(10)?,
-            away_goals: r.get(11)?,
-            played: r.get::<_, i64>(12)? != 0,
-        })
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        out.push(item?);
-    }
-    Ok(out)
+    query_career_fixtures_cache(conn, &season_label)
 }
 
 fn sanitize_euro_league_phase(lg: &mut bridge::LiveLeagueStanding) {
-    if !matches!(lg.league_id, 223 | 224 | 225) || lg.fixtures.is_empty() {
+    if !matches!(lg.league_id, 223 | 224 | 226) || lg.fixtures.is_empty() {
         return;
     }
     let phase_fixtures: Vec<bridge::LiveLeagueFixture> = lg
@@ -7711,6 +7583,7 @@ fn refresh_player_stats_from_matches(
         return Ok(0);
     }
     repair_wrong_season_labels(conn)?;
+    let _ = consolidate_supercopa_stats(conn, season_label);
     let _ = repair_misattributed_euro_matches(conn, season_label);
     struct Agg {
         pid: i64,
@@ -7733,7 +7606,7 @@ fn refresh_player_stats_from_matches(
         // Agrupamos por team_side para sumar también goles/asistencias/tarjetas de los rivales
         // a sus propias estadísticas en player_competition_stats y player_season_history.
         let mut stmt = conn.prepare(
-            "SELECT pmp.ea_player_id, MAX(pmp.player_name), pm.comp_id, pm.comp_name,
+            "SELECT pmp.ea_player_id, MAX(pmp.player_name), pm.comp_id, MAX(pm.comp_name),
                     COALESCE((SELECT t.ea_team_id FROM teams t
                               WHERE t.name = (CASE WHEN COALESCE(pmp.team_side, 'user') = 'opp'
                                                    THEN (CASE WHEN COALESCE(pm.is_home, 1) = 1 THEN pm.away_team_name ELSE pm.home_team_name END)
@@ -7749,7 +7622,7 @@ fn refresh_player_stats_from_matches(
              FROM played_match_players pmp
              JOIN played_matches pm ON pm.id = pmp.match_id
              WHERE pm.season_label = ?1 AND pm.comp_id > 0
-             GROUP BY pmp.ea_player_id, pm.comp_id, pm.comp_name, resolved_team",
+             GROUP BY pmp.ea_player_id, pm.comp_id, resolved_team",
         )?;
         let it = stmt.query_map([season_label], |r| {
             Ok(Agg {
@@ -7818,10 +7691,20 @@ fn refresh_player_stats_from_matches(
             if a.team_ea <= 0 {
                 continue;
             }
-            let lid = league_by_name.get(&a.comp_name).copied().unwrap_or(a.comp_id);
+            // Supercopa de España: un único id (90056) aunque EA la llame `Supercopa` (comp 1225) en partidos/RAM.
+            let is_es_supercup = {
+                let low = a.comp_name.to_lowercase();
+                low.contains("supercopa") && !low.contains("europa") && !low.contains("uefa")
+            };
+            let lid = if is_es_supercup {
+                90056
+            } else {
+                league_by_name.get(&a.comp_name).copied().unwrap_or(a.comp_id)
+            };
+            let comp_label: &str = if is_es_supercup { "Supercopa de España" } else { &a.comp_name };
             let xg = ((a.goals as f64 * 0.88 + a.assists as f64 * 0.14) * 100.0).round() / 100.0;
             up_c.execute(rusqlite::params![
-                season_label, a.pid, a.name, a.team_ea, a.team_name, lid, a.comp_name,
+                season_label, a.pid, a.name, a.team_ea, a.team_name, lid, comp_label,
                 a.apps, a.mins, a.goals, a.assists, xg, a.rating, a.yc, a.rc, a.cs,
             ])?;
             touched += 1;
@@ -7870,8 +7753,208 @@ fn refresh_player_stats_from_matches(
         }
     }
     tx.commit()?;
+    let _ = consolidate_supercopa_stats(conn, season_label);
     crate::logger::info("stats", format!("Stats de jugadores reconstruidas desde partidos: {touched} filas"));
     Ok(touched)
+}
+
+/// Unifica la Supercopa de España en `player_competition_stats` y arregla la contaminación histórica:
+/// - `ea_league_id = 225` con jugadores de clubes ajenos a la Supercopa era la Conference League mal mapeada → `226`.
+/// - `225` de los 4 equipos de la Supercopa y `1225` (id de competición de EA) → `90056` con MAX por campo.
+pub fn consolidate_supercopa_stats(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+) -> Result<(), AppError> {
+    use std::collections::HashSet;
+    let tx = conn.transaction()?;
+    // Equipos que realmente juegan la Supercopa de España (clasificación 90056).
+    // El payload de EA puede traer IDs duplicados/creados (116325-116328) para
+    // Barça/Madrid/Atlético/Athletic; resolvemos también por nombre al club canónico.
+    let mut sc_teams: HashSet<i64> = HashSet::new();
+    let mut candidate_names: Vec<String> = Vec::new();
+    if let Ok(raw) = tx.query_row::<String, _, _>(
+        "SELECT payload_json FROM live_standings_cache WHERE season_label = ?1 AND league_id = 90056",
+        [season_label],
+        |r| r.get(0),
+    ) {
+        if let Ok(lg) = serde_json::from_str::<bridge::LiveLeagueStanding>(&raw) {
+            sc_teams.extend(lg.teams.iter().map(|t| t.team_id));
+            sc_teams.extend(lg.fixtures.iter().flat_map(|f| [f.home_team_id, f.away_team_id]));
+            candidate_names.extend(lg.teams.iter().map(|t| t.name.clone()));
+            for f in &lg.fixtures {
+                candidate_names.push(f.home_name.clone());
+                candidate_names.push(f.away_name.clone());
+            }
+        }
+    }
+    if let Ok(mut st) = tx.prepare(
+        "SELECT ea_team_id FROM player_competition_stats
+         WHERE season_label = ?1 AND ea_league_id = 90056 AND ea_team_id > 0",
+    ) {
+        if let Ok(rows) = st.query_map([season_label], |r| r.get::<_, i64>(0)) {
+            sc_teams.extend(rows.flatten());
+        }
+    }
+    if let Ok(mut st) = tx.prepare(
+        "SELECT home_team_name, away_team_name, user_team_name
+         FROM played_matches
+         WHERE season_label = ?1
+           AND (comp_id IN (225, 1225, 90056) OR LOWER(comp_name) LIKE '%supercopa%')",
+    ) {
+        if let Ok(rows) = st.query_map([season_label], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (h, a, u) in rows.flatten() {
+                candidate_names.push(h);
+                candidate_names.push(a);
+                candidate_names.push(u);
+            }
+        }
+    }
+    for name in candidate_names {
+        if name.trim().is_empty() {
+            continue;
+        }
+        if let Ok(Some(tid)) = tx.query_row(
+            "SELECT ea_team_id FROM teams
+             WHERE LOWER(TRIM(name)) = LOWER(TRIM(?1))
+               AND is_national_team = 0 AND COALESCE(gender, 0) = 0
+               AND ea_team_id IS NOT NULL AND ea_team_id > 0
+             ORDER BY ea_team_id ASC LIMIT 1",
+            [&name],
+            |r| r.get::<_, Option<i64>>(0),
+        ) {
+            sc_teams.insert(tid);
+        }
+    }
+    // 225 ajeno a la Supercopa -> Conference League (226), fusionando con MAX
+    // para no perder filas cuando el jugador ya existía en 226.
+    {
+        let ids: Vec<i64> = sc_teams.iter().copied().collect();
+        let ph = if ids.is_empty() {
+            "-1".to_string()
+        } else {
+            ids.iter().map(|_| "?").collect::<Vec<_>>().join(",")
+        };
+        let mut params: Vec<rusqlite::types::Value> = vec![season_label.to_string().into()];
+        params.extend(ids.iter().map(|i| rusqlite::types::Value::Integer(*i)));
+        let sql_move = format!(
+            "INSERT INTO player_competition_stats (
+                season_label, ea_player_id, player_name, ea_team_id, team_name, ea_league_id, league_name,
+                apps, minutes_played, goals, assists, xg, avg_rating, yellow_cards, red_cards, clean_sheets, saved_at
+             )
+             SELECT season_label, ea_player_id, player_name, ea_team_id, team_name, 226, 'UEFA Conference League',
+                    apps, minutes_played, goals, assists, xg, avg_rating, yellow_cards, red_cards, clean_sheets, datetime('now')
+             FROM player_competition_stats
+             WHERE season_label = ?1 AND ea_league_id = 225 AND ea_team_id NOT IN ({ph})
+             ON CONFLICT(season_label, ea_player_id, ea_team_id, ea_league_id) DO UPDATE SET
+                league_name = 'UEFA Conference League',
+                apps = MAX(player_competition_stats.apps, excluded.apps),
+                minutes_played = MAX(player_competition_stats.minutes_played, excluded.minutes_played),
+                goals = MAX(player_competition_stats.goals, excluded.goals),
+                assists = MAX(player_competition_stats.assists, excluded.assists),
+                xg = MAX(player_competition_stats.xg, excluded.xg),
+                avg_rating = CASE WHEN excluded.avg_rating > 0 THEN excluded.avg_rating ELSE player_competition_stats.avg_rating END,
+                yellow_cards = MAX(player_competition_stats.yellow_cards, excluded.yellow_cards),
+                red_cards = MAX(player_competition_stats.red_cards, excluded.red_cards),
+                clean_sheets = MAX(player_competition_stats.clean_sheets, excluded.clean_sheets),
+                saved_at = datetime('now')"
+        );
+        tx.execute(&sql_move, rusqlite::params_from_iter(params.iter()))?;
+        let sql_del = format!(
+            "DELETE FROM player_competition_stats
+             WHERE season_label = ?1 AND ea_league_id = 225 AND ea_team_id NOT IN ({ph})"
+        );
+        tx.execute(&sql_del, rusqlite::params_from_iter(params.iter()))?;
+    }
+    // Resto de 225 (equipos de la Supercopa) y todo 1225 -> 90056 (MAX por campo, sin duplicar)
+    tx.execute(
+        "INSERT INTO player_competition_stats (
+            season_label, ea_player_id, player_name, ea_team_id, team_name, ea_league_id, league_name,
+            apps, minutes_played, goals, assists, xg, avg_rating, yellow_cards, red_cards, clean_sheets, saved_at
+         )
+         SELECT season_label, ea_player_id, player_name, ea_team_id, team_name, 90056, 'Supercopa de España',
+                apps, minutes_played, goals, assists, xg, avg_rating, yellow_cards, red_cards, clean_sheets, datetime('now')
+         FROM player_competition_stats
+         WHERE season_label = ?1 AND ea_league_id IN (225, 1225)
+         ON CONFLICT(season_label, ea_player_id, ea_team_id, ea_league_id) DO UPDATE SET
+            league_name = 'Supercopa de España',
+            player_name = CASE WHEN excluded.player_name != '' THEN excluded.player_name ELSE player_competition_stats.player_name END,
+            team_name = CASE WHEN excluded.team_name != '' THEN excluded.team_name ELSE player_competition_stats.team_name END,
+            apps = MAX(player_competition_stats.apps, excluded.apps),
+            minutes_played = MAX(player_competition_stats.minutes_played, excluded.minutes_played),
+            goals = MAX(player_competition_stats.goals, excluded.goals),
+            assists = MAX(player_competition_stats.assists, excluded.assists),
+            xg = MAX(player_competition_stats.xg, excluded.xg),
+            avg_rating = CASE WHEN excluded.avg_rating > 0 THEN excluded.avg_rating ELSE player_competition_stats.avg_rating END,
+            yellow_cards = MAX(player_competition_stats.yellow_cards, excluded.yellow_cards),
+            red_cards = MAX(player_competition_stats.red_cards, excluded.red_cards),
+            clean_sheets = MAX(player_competition_stats.clean_sheets, excluded.clean_sheets),
+            saved_at = datetime('now')",
+        [season_label],
+    )?;
+    tx.execute(
+        "DELETE FROM player_competition_stats WHERE season_label = ?1 AND ea_league_id IN (225, 1225)",
+        [season_label],
+    )?;
+    tx.execute(
+        "UPDATE played_matches SET comp_id = 90056, comp_name = 'Supercopa de España'
+         WHERE season_label = ?1
+           AND (comp_id IN (225, 1225, 90056) OR LOWER(comp_name) IN ('supercopa', 'supercopa de españa', 'supercopa de espana'))",
+        [season_label],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Aplica al SQLite las cláusulas y valores REALES leídos del save (`mclp`/`mlvp`).
+/// Solo si el save cambió (hash) y la lectura es coherente; escribe en una transacción.
+pub fn apply_save_contract_data(
+    conn: &mut rusqlite::Connection,
+    parsed: &bridge::fc25_save::ParsedCareerSave,
+) -> Result<(usize, usize), AppError> {
+    if parsed.release_clauses.len() < 200 && parsed.player_values.is_empty() {
+        return Ok((0, 0)); // formato dudoso: fail-closed
+    }
+    let prev: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'save_contract_hash'", [], |r| r.get(0))
+        .ok();
+    if prev.as_deref() == Some(parsed.content_hash.as_str()) {
+        return Ok((0, 0));
+    }
+    let tx = conn.transaction()?;
+    let mut n_clause = 0usize;
+    let mut n_value = 0usize;
+    if parsed.release_clauses.len() >= 200 {
+        tx.execute("UPDATE players SET release_clause = 0", [])?;
+        let mut up = tx.prepare("UPDATE players SET release_clause = ?1 WHERE ea_player_id = ?2")?;
+        for c in &parsed.release_clauses {
+            n_clause += up.execute(rusqlite::params![c.amount, c.player_id])?;
+        }
+    }
+    {
+        let mut up = tx.prepare(
+            "UPDATE players SET market_value = ?1, market_value_real = 1 WHERE ea_player_id = ?2",
+        )?;
+        for (pid, val) in &parsed.player_values {
+            n_value += up.execute(rusqlite::params![val, pid])?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('save_contract_hash', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [&parsed.content_hash],
+    )?;
+    tx.commit()?;
+    crate::logger::info(
+        "save",
+        format!("Contratos del save: {n_clause} cláusulas y {n_value} valores reales aplicados (hash {})", parsed.content_hash),
+    );
+    Ok((n_clause, n_value))
 }
 /// Consolida SQLite como única fuente de verdad para clasificaciones y calendario:
 /// 1) Si `read_external_mem` es `true` y `FC25.exe` está abierto, lee en segundo plano
@@ -7925,20 +8008,26 @@ fn sync_bg_mem_and_reconcile_db(
     // Prioridad por competición: RAM (VT_B / TournamentStage) > Save > Simulación determinista.
     if read_external_mem {
         if let Some(save_data) = bridge::fc25_save::read_latest_career_save_cached() {
+            if let Err(e) = apply_save_contract_data(conn, &save_data) {
+                crate::logger::warn(
+                    "save",
+                    format!("No se pudieron aplicar cláusulas/valores del save: {e:?}"),
+                );
+            }
             for sl in save_data.leagues {
                 // Mapeo de códigos internos del save de FC 25 a los IDs de Touchline:
-                // - C226 -> 225 (UEFA Conference League)
+                // - C226 -> 226 (UEFA Conference League; NO usar 225 porque en EA 225 es Supercopa)
                 // - C225 -> 90056 (Supercopa de España: 2 semis + final)
                 // - C232 -> 90226 (UEFA Super Cup)
                 let lid = match sl.ea_league_id {
-                    226 => 225,
+                    226 => 226,
                     225 => 90056,
                     232 => 90226,
                     other => other,
                 };
                 // Ignorar ligas no mapeadas a nuestro catálogo de competiciones (p. ej. C900/C901 internacionales)
                 let is_known_target = cached_leagues.contains_key(&lid)
-                    || matches!(lid, 53 | 208 | 223 | 224 | 225 | 90056 | 90226);
+                    || matches!(lid, 53 | 208 | 223 | 224 | 226 | 90056 | 90226);
                 if !is_known_target {
                     continue;
                 }
@@ -7977,7 +8066,7 @@ fn sync_bg_mem_and_reconcile_db(
                         208 => "Copa de Espana".to_string(),
                         223 => "UEFA Champions League".to_string(),
                         224 => "UEFA Europa League".to_string(),
-                        225 => "UEFA Conference League".to_string(),
+                        226 => "UEFA Conference League".to_string(),
                         53 => "LALIGA EA SPORTS".to_string(),
                         90056 => "Supercopa de España".to_string(),
                         90226 => "UEFA Super Cup".to_string(),
@@ -8038,6 +8127,9 @@ fn sync_bg_mem_and_reconcile_db(
                         .fixtures
                         .iter()
                         .map(|fx| bridge::LiveLeagueFixture {
+                            pen_home: fx.pen_home,
+                            pen_away: fx.pen_away,
+                            winner_team_id: fx.winner_team_id,
                             matchday: fx.matchday,
                             day: fx.day,
                             month: fx.month,
@@ -8080,7 +8172,7 @@ fn sync_bg_mem_and_reconcile_db(
         for st in bg_stages {
             let st_tids: HashSet<i64> = st.teams.iter().map(|t| t.team_id).collect();
             let mut target_lid = st.league_id_hint.filter(|lid| {
-                if matches!(lid, 223 | 224 | 225) {
+                if matches!(lid, 223 | 224 | 226) {
                     return true;
                 }
                 cached_leagues
@@ -8118,7 +8210,7 @@ fn sync_bg_mem_and_reconcile_db(
                 let lname = match lid {
                     223 => "UEFA Champions League".to_string(),
                     224 => "UEFA Europa League".to_string(),
-                    225 => "UEFA Conference League".to_string(),
+                    226 => "UEFA Conference League".to_string(),
                     53 => "LALIGA EA SPORTS".to_string(),
                     _ => format!("Competición #{lid}"),
                 };
@@ -8228,19 +8320,29 @@ fn sync_bg_mem_and_reconcile_db(
                 "INSERT INTO career_fixtures_cache (
                     season_label, date_int, home_team_id, away_team_id,
                     day, month, year, match_time, home_name, away_name,
-                    comp_name, is_home, home_goals, away_goals, played
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    comp_name, is_home, home_goals, away_goals, pen_home, pen_away, winner_team_id, played
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(season_label, date_int, home_team_id, away_team_id) DO UPDATE SET
                     match_time = COALESCE(NULLIF(excluded.match_time, ''), career_fixtures_cache.match_time),
                     comp_name = CASE WHEN excluded.comp_name <> '' AND excluded.comp_name <> 'Competición' THEN excluded.comp_name ELSE career_fixtures_cache.comp_name END,
-                    home_goals = CASE WHEN excluded.played = 1 AND excluded.home_goals IS NOT NULL THEN excluded.home_goals ELSE career_fixtures_cache.home_goals END,
-                    away_goals = CASE WHEN excluded.played = 1 AND excluded.away_goals IS NOT NULL THEN excluded.away_goals ELSE career_fixtures_cache.away_goals END,
+                    home_goals = CASE
+                        WHEN excluded.pen_home IS NOT NULL AND excluded.home_goals IS NOT NULL THEN excluded.home_goals
+                        WHEN excluded.played = 1 AND excluded.home_goals IS NOT NULL THEN excluded.home_goals
+                        ELSE career_fixtures_cache.home_goals END,
+                    away_goals = CASE
+                        WHEN excluded.pen_away IS NOT NULL AND excluded.away_goals IS NOT NULL THEN excluded.away_goals
+                        WHEN excluded.played = 1 AND excluded.away_goals IS NOT NULL THEN excluded.away_goals
+                        ELSE career_fixtures_cache.away_goals END,
+                    pen_home = COALESCE(excluded.pen_home, career_fixtures_cache.pen_home),
+                    pen_away = COALESCE(excluded.pen_away, career_fixtures_cache.pen_away),
+                    winner_team_id = COALESCE(excluded.winner_team_id, career_fixtures_cache.winner_team_id),
                     played = MAX(career_fixtures_cache.played, excluded.played)",
             )?;
             for (has_real, lg) in cached_leagues.values() {
                 if lg.is_simulated || *has_real == 0 || lg.is_women {
                     continue;
                 }
+                let canon_comp = canonicalize_comp_name(&lg.league_name);
                 for fx in &lg.fixtures {
                     if fx.home_team_id != utid && fx.away_team_id != utid {
                         continue;
@@ -8264,16 +8366,20 @@ fn sync_bg_mem_and_reconcile_db(
                         fx.match_time,
                         fx.home_name,
                         fx.away_name,
-                        lg.league_name,
+                        canon_comp,
                         if fx.home_team_id == utid { 1 } else { 0 },
                         fx.home_goals,
                         fx.away_goals,
+                        fx.pen_home,
+                        fx.pen_away,
+                        fx.winner_team_id,
                         if fx.played { 1 } else { 0 },
                     ]);
                 }
             }
         }
         tx.commit()?;
+        let _ = reconcile_calendar_reschedules_and_aliases(conn, season_label, None);
     }
 
     // 3) Cruzar played_matches con career_fixtures_cache y live_standings_cache
@@ -8543,6 +8649,14 @@ pub async fn sync_live_standings_cache(
         }
     }
 
+    // Limpiar cualquier residuo antiguo de lid=225 contaminado con UECL/Supercopa
+    let _ = conn.execute(
+        "DELETE FROM live_standings_cache
+         WHERE season_label = ?1 AND league_id = 225
+           AND (LOWER(league_name) LIKE '%supercopa%' OR LOWER(league_name) LIKE '%uecl%' OR length(payload_json) > 5000)",
+        rusqlite::params![season_label],
+    );
+
     if !standings.is_empty() {
         let mut prev_real_map: std::collections::HashMap<i64, bridge::LiveLeagueStanding> =
             std::collections::HashMap::new();
@@ -8673,14 +8787,16 @@ pub async fn sync_live_standings_cache(
         existing_rows
             .iter()
             .filter(|(lid, has_real, lg)| {
-                // Basta con tener puntos reales de EA (sin exigir fixtures/goleadores) para no pisar
-                // nunca una clasificación capturada en memoria con una simulación.
+                // Una liga extranjera solo se considera completa si tiene puntos Y partidos reales;
+                // si se abrió una vez en RAM (0 fixtures, congelada como Bundesliga en J16), dejamos
+                // que el motor la simule para que siga avanzando con jornadas y estadísticas completas.
                 let has_complete_real = !lg.is_simulated
                     && *has_real == 1
-                    && lg.teams.iter().any(|t| t.pts > 0);
+                    && lg.teams.iter().any(|t| t.pts > 0)
+                    && !lg.fixtures.is_empty();
                 !lg.is_women
                     && Some(*lid) != user_league_id
-                    && !matches!(*lid, 223 | 224 | 225 | 1003 | 1014)
+                    && !matches!(*lid, 223 | 224 | 225 | 226 | 1003 | 1014)
                     && (!has_complete_real || lg.is_simulated)
                     && lg.teams.len() >= 8
                     && effective_date_int > 20000101
@@ -8910,7 +9026,7 @@ pub async fn sync_live_standings_cache(
             let mut to_advance: Vec<bridge::LiveLeagueStanding> = existing_rows
                 .iter()
                 .filter(|(lid, _, lg)| {
-                    (*lid == 224 || *lid == 225)
+                    (*lid == 224 || *lid == 226)
                         && lg.fixtures.iter().any(|f| !f.played && f.date_int > 0 && f.date_int <= effective_date_int)
                 })
                 .map(|(_, _, lg)| lg.clone())
@@ -9100,7 +9216,7 @@ pub async fn sync_live_standings_cache(
             })
         };
         let need_uel = !has_real_euro(224);
-        let need_uecl = !has_real_euro(225);
+        let need_uecl = !has_real_euro(226);
 
         if need_uel || need_uecl {
             let mut ucl_tids: HashSet<i64> = HashSet::new();
@@ -9290,7 +9406,7 @@ pub async fn sync_live_standings_cache(
 
                     for (need, lid, lname, slice) in [
                         (need_uel, 224_i64, "UEFA Europa League", uel_slice),
-                        (need_uecl, 225_i64, "UEFA Conference League", uecl_slice),
+                        (need_uecl, 226_i64, "UEFA Conference League", uecl_slice),
                     ] {
                         if !need || slice.len() < 8 {
                             continue;
@@ -9533,6 +9649,9 @@ pub async fn sync_live_standings_cache(
                 for (idx, fx) in matched.iter().enumerate() {
                     if fx.played { any_played = true; }
                     fixtures.push(bridge::LiveLeagueFixture {
+                        pen_home: None,
+                        pen_away: None,
+                        winner_team_id: None,
                         matchday: (idx + 1) as i64,
                         day: fx.day, month: fx.month, year: fx.year, date_int: fx.date_int,
                         match_time: fx.match_time.clone(),
@@ -9974,6 +10093,7 @@ pub async fn sync_live_standings_cache(
         tx_hist.commit()?;
     }
 
+    let _ = consolidate_supercopa_stats(conn, &season_label);
     Ok(out)
 }
 
@@ -14170,6 +14290,81 @@ mod tests {
     }
 
     #[test]
+    fn calendar_reconciler_cleans_supercopa_reschedules_and_keeps_penalties() {
+        let dir = std::env::temp_dir().join(format!(
+            "touchline_cal_reconcile_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dir);
+        let mut conn = db::open_connection(&dir).expect("open temp db");
+        db::run_migrations(&conn).expect("run migrations");
+
+        // Simula el caso real de 12/01/2042:
+        // 1) Atlético vs Valencia en LALIGA EA SPORTS estaba el 12/01 y EA lo reprogramó al 21/05 por la Supercopa.
+        // 2) Final de Supercopa Atlético 1-1 Real Madrid (3-4 penaltis) el 12/01.
+        // 3) Octavos de Copa Betis vs Atlético duplicado el 14/01 ('Copa de Espana') y el 15/01 ('Copa del Rey').
+        let seed = vec![
+            bridge::LiveFixture {
+                day: 12, month: 1, year: 2042, match_time: Some("18:00".to_string()),
+                home_team_id: 240, away_team_id: 461,
+                home_name: "Atlético de Madrid".to_string(), away_name: "Valencia CF".to_string(),
+                comp_name: "LALIGA EA SPORTS".to_string(), is_home: true,
+                home_goals: Some(3), away_goals: Some(4),
+                pen_home: None, pen_away: None, winner_team_id: None, played: true,
+            },
+            bridge::LiveFixture {
+                day: 12, month: 1, year: 2042, match_time: Some("21:00".to_string()),
+                home_team_id: 240, away_team_id: 243,
+                home_name: "Atlético de Madrid".to_string(), away_name: "Real Madrid".to_string(),
+                comp_name: "Supercopa".to_string(), is_home: true,
+                home_goals: Some(1), away_goals: Some(1),
+                pen_home: Some(3), pen_away: Some(4), winner_team_id: Some(243), played: true,
+            },
+            bridge::LiveFixture {
+                day: 14, month: 1, year: 2042, match_time: Some("21:00".to_string()),
+                home_team_id: 449, away_team_id: 240,
+                home_name: "Real Betis".to_string(), away_name: "Atlético de Madrid".to_string(),
+                comp_name: "Copa de Espana".to_string(), is_home: false,
+                home_goals: None, away_goals: None,
+                pen_home: None, pen_away: None, winner_team_id: None, played: false,
+            },
+            bridge::LiveFixture {
+                day: 15, month: 1, year: 2042, match_time: Some("21:00".to_string()),
+                home_team_id: 449, away_team_id: 240,
+                home_name: "Real Betis".to_string(), away_name: "Atlético de Madrid".to_string(),
+                comp_name: "Copa del Rey".to_string(), is_home: false,
+                home_goals: None, away_goals: None,
+                pen_home: None, pen_away: None, winner_team_id: None, played: false,
+            },
+            bridge::LiveFixture {
+                day: 21, month: 5, year: 2042, match_time: Some("20:00".to_string()),
+                home_team_id: 240, away_team_id: 461,
+                home_name: "Atlético de Madrid".to_string(), away_name: "Valencia CF".to_string(),
+                comp_name: "LALIGA EA SPORTS".to_string(), is_home: true,
+                home_goals: None, away_goals: None,
+                pen_home: None, pen_away: None, winner_team_id: None, played: false,
+            },
+        ];
+
+        upsert_and_reconcile_calendar_fixtures(&mut conn, "2041/42", &seed).unwrap();
+        let out = query_career_fixtures_cache(&conn, "2041/42").unwrap();
+
+        // Deben quedar exactamente 3 partidos: Supercopa 12/01 (con penaltis 3-4), Copa 15/01 y Liga 21/05
+        assert_eq!(out.len(), 3, "Partidos tras reconciliar: {:?}", out);
+        assert_eq!(out[0].comp_name, "Supercopa de España");
+        assert_eq!(out[0].pen_home, Some(3));
+        assert_eq!(out[0].pen_away, Some(4));
+        assert_eq!(out[0].winner_team_id, Some(243));
+        assert_eq!(out[1].day, 15);
+        assert_eq!(out[1].comp_name, "Copa del Rey");
+        assert_eq!(out[2].month, 5);
+        assert_eq!(out[2].away_team_id, 461);
+
+        drop(conn);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[test]
     fn copa_del_rey_dedupe_prevents_duplicate_fixtures() {
         let prev = bridge::LiveLeagueStanding {
             league_id: 208,
@@ -14179,6 +14374,9 @@ mod tests {
             teams: Vec::new(),
             leaders: bridge::LiveLeagueLeaders::default(),
             fixtures: vec![bridge::LiveLeagueFixture {
+                        pen_home: None,
+                        pen_away: None,
+                        winner_team_id: None,
                 matchday: 1,
                 day: 5,
                 month: 1,
@@ -14196,6 +14394,9 @@ mod tests {
         };
         let mut next = prev.clone();
         next.fixtures.push(bridge::LiveLeagueFixture {
+                        pen_home: None,
+                        pen_away: None,
+                        winner_team_id: None,
             matchday: 1,
             day: 4,
             month: 1,
@@ -14778,4 +14979,1096 @@ pub fn uninstall_career_rules_mod_cmd() -> Result<crate::engine::gameplay_mod::C
         &bridge::fifamod::default_le_legacy_root(),
     )
     .map_err(AppError::Message)
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliador de Calendario (Reprogramaciones, Alias, Penaltis y HTTP Sync)
+// ---------------------------------------------------------------------------
+
+pub fn canonicalize_comp_name(raw: &str) -> String {
+    let t = raw.trim();
+    let low = t.to_lowercase();
+    if low == "copa de espana" || low == "copa de españa" {
+        "Copa del Rey".to_string()
+    } else if low == "supercopa" || low == "supercopa de espana" {
+        "Supercopa de España".to_string()
+    } else if low == "uecl" {
+        "UEFA Conference League".to_string()
+    } else if low == "uel" {
+        "UEFA Europa League".to_string()
+    } else if low == "ucl" {
+        "UEFA Champions League".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn is_cup_or_knockout_comp(comp_name: &str) -> bool {
+    let low = comp_name.to_lowercase();
+    low.contains("copa")
+        || low.contains("cup")
+        || low.contains("pokal")
+        || low.contains("coupe")
+        || low.contains("coppa")
+        || low.contains("taça")
+        || low.contains("supercopa")
+        || low.contains("champions")
+        || low.contains("europa")
+        || low.contains("conference")
+        || low.contains("libertadores")
+        || low.contains("sudamericana")
+}
+
+pub fn query_career_fixtures_cache(
+    conn: &rusqlite::Connection,
+    season_label: &str,
+) -> Result<Vec<bridge::LiveFixture>, AppError> {
+    let mut q = conn.prepare(
+        "SELECT day, month, year, match_time, home_team_id, away_team_id,
+                home_name, away_name, comp_name, is_home, home_goals, away_goals,
+                pen_home, pen_away, winner_team_id, played
+         FROM career_fixtures_cache
+         WHERE season_label = ?1
+         ORDER BY date_int ASC, home_team_id ASC",
+    )?;
+    let rows = q.query_map(rusqlite::params![season_label], |r| {
+        let hid: i64 = r.get(4)?;
+        let aid: i64 = r.get(5)?;
+        let hg: Option<i64> = r.get(10)?;
+        let ag: Option<i64> = r.get(11)?;
+        let ph: Option<i64> = r.get(12)?;
+        let pa: Option<i64> = r.get(13)?;
+        let w_db: Option<i64> = r.get(14)?;
+        let played = r.get::<_, i64>(15)? != 0;
+        let winner_team_id = w_db.or_else(|| {
+            if !played {
+                return None;
+            }
+            if let (Some(h), Some(a)) = (hg, ag) {
+                if h > a {
+                    return Some(hid);
+                } else if a > h {
+                    return Some(aid);
+                }
+            }
+            if let (Some(p1), Some(p2)) = (ph, pa) {
+                if p1 > p2 {
+                    return Some(hid);
+                } else if p2 > p1 {
+                    return Some(aid);
+                }
+            }
+            None
+        });
+        Ok(bridge::LiveFixture {
+            day: r.get(0)?,
+            month: r.get(1)?,
+            year: r.get(2)?,
+            match_time: r.get(3)?,
+            home_team_id: hid,
+            away_team_id: aid,
+            home_name: r.get(6)?,
+            away_name: r.get(7)?,
+            comp_name: canonicalize_comp_name(&r.get::<_, String>(8)?),
+            is_home: r.get::<_, i64>(9)? != 0,
+            home_goals: hg,
+            away_goals: ag,
+            pen_home: ph,
+            pen_away: pa,
+            winner_team_id,
+            played,
+        })
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_and_reconcile_calendar_fixtures(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+    fixtures: &[bridge::LiveFixture],
+) -> Result<(), AppError> {
+    if !fixtures.is_empty() {
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO career_fixtures_cache (
+                    season_label, date_int, home_team_id, away_team_id,
+                    day, month, year, match_time, home_name, away_name,
+                    comp_name, is_home, home_goals, away_goals, pen_home, pen_away, winner_team_id, played
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ON CONFLICT(season_label, date_int, home_team_id, away_team_id) DO UPDATE SET
+                    match_time = COALESCE(excluded.match_time, career_fixtures_cache.match_time),
+                    home_name = excluded.home_name,
+                    away_name = excluded.away_name,
+                    comp_name = CASE WHEN excluded.comp_name <> '' AND excluded.comp_name <> 'Competición' AND excluded.comp_name <> 'Partido'
+                                     THEN excluded.comp_name ELSE career_fixtures_cache.comp_name END,
+                    home_goals = CASE WHEN excluded.played = 1 AND excluded.home_goals IS NOT NULL THEN excluded.home_goals ELSE career_fixtures_cache.home_goals END,
+                    away_goals = CASE WHEN excluded.played = 1 AND excluded.away_goals IS NOT NULL THEN excluded.away_goals ELSE career_fixtures_cache.away_goals END,
+                    pen_home = COALESCE(excluded.pen_home, career_fixtures_cache.pen_home),
+                    pen_away = COALESCE(excluded.pen_away, career_fixtures_cache.pen_away),
+                    winner_team_id = COALESCE(excluded.winner_team_id, career_fixtures_cache.winner_team_id),
+                    played = MAX(career_fixtures_cache.played, excluded.played)",
+            )?;
+            for fx in fixtures {
+                let d_int = fx.year * 10000 + fx.month * 100 + fx.day;
+                if d_int <= 0 || fx.home_team_id <= 0 || fx.away_team_id <= 0 {
+                    continue;
+                }
+                let canon_comp = canonicalize_comp_name(&fx.comp_name);
+                let _ = stmt.execute(rusqlite::params![
+                    season_label,
+                    d_int,
+                    fx.home_team_id,
+                    fx.away_team_id,
+                    fx.day,
+                    fx.month,
+                    fx.year,
+                    fx.match_time,
+                    fx.home_name,
+                    fx.away_name,
+                    canon_comp,
+                    if fx.is_home { 1 } else { 0 },
+                    fx.home_goals,
+                    fx.away_goals,
+                    fx.pen_home,
+                    fx.pen_away,
+                    fx.winner_team_id,
+                    if fx.played { 1 } else { 0 },
+                ]);
+            }
+        }
+        tx.commit()?;
+    }
+    reconcile_calendar_reschedules_and_aliases(
+        conn,
+        season_label,
+        if fixtures.is_empty() { None } else { Some(fixtures) },
+    )
+}
+
+/// Limpia duplicados por alias de competición (`Copa de Espana` vs `Copa del Rey`, `Supercopa` vs `Supercopa de España`)
+/// y elimina partidos aplazados/reprogramados por otras competiciones (ej. jornada de Liga del 12/01 movida a mayo por Supercopa).
+pub fn reconcile_calendar_reschedules_and_aliases(
+    conn: &mut rusqlite::Connection,
+    season_label: &str,
+    authoritative_snapshot: Option<&[bridge::LiveFixture]>,
+) -> Result<(), AppError> {
+    #[derive(Clone)]
+    struct Row {
+        date_int: i64,
+        home_id: i64,
+        away_id: i64,
+        comp_name: String,
+        played: bool,
+        is_manual: bool,
+    }
+
+    // 1) Normalizar alias de competición existentes en la tabla
+    let _ = conn.execute(
+        "UPDATE career_fixtures_cache
+         SET comp_name = CASE
+            WHEN LOWER(TRIM(comp_name)) IN ('copa de espana', 'copa de españa') THEN 'Copa del Rey'
+            WHEN LOWER(TRIM(comp_name)) IN ('supercopa', 'supercopa de espana') THEN 'Supercopa de España'
+            WHEN LOWER(TRIM(comp_name)) = 'uecl' THEN 'UEFA Conference League'
+            ELSE comp_name
+         END
+         WHERE season_label = ?1",
+        rusqlite::params![season_label],
+    );
+
+    // 2) Si llega un snapshot vivo de EA con partidos pendientes reprogramados, retirar la fecha vieja no jugada
+    //    (agrupando primero el propio snapshot para quedarnos con la fecha más reciente si vinieran dos alias juntos).
+    if let Some(snap) = authoritative_snapshot {
+        let mut latest_in_snap: std::collections::HashMap<(String, i64, i64), i64> =
+            std::collections::HashMap::new();
+        for fx in snap {
+            if fx.played || fx.home_team_id <= 0 || fx.away_team_id <= 0 {
+                continue;
+            }
+            let new_d = fx.year * 10000 + fx.month * 100 + fx.day;
+            if new_d <= 0 {
+                continue;
+            }
+            let canon = canonicalize_comp_name(&fx.comp_name);
+            if canon.is_empty() || canon == "Competición" || canon == "Partido" {
+                continue;
+            }
+            let e = latest_in_snap
+                .entry((canon, fx.home_team_id, fx.away_team_id))
+                .or_insert(new_d);
+            if new_d > *e {
+                *e = new_d;
+            }
+        }
+        for ((canon, hid, aid), auth_d) in latest_in_snap {
+            if is_cup_or_knockout_comp(&canon) {
+                // En copa (ej. Betis-Atleti movido del 14/01 al 15/01), borrar no jugados cercanos distintos de auth_d
+                let _ = conn.execute(
+                    "DELETE FROM career_fixtures_cache
+                     WHERE season_label = ?1 AND home_team_id = ?2 AND away_team_id = ?3
+                       AND comp_name = ?4 AND played = 0 AND is_manual = 0
+                       AND date_int <> ?5 AND ABS(date_int - ?5) <= 100",
+                    rusqlite::params![season_label, hid, aid, canon, auth_d],
+                );
+            } else {
+                // En liga doméstica solo existe 1 partido (home, away) por temporada: borrar cualquier fecha vieja no jugada
+                let _ = conn.execute(
+                    "DELETE FROM career_fixtures_cache
+                     WHERE season_label = ?1 AND home_team_id = ?2 AND away_team_id = ?3
+                       AND comp_name = ?4 AND played = 0 AND is_manual = 0
+                       AND date_int <> ?5",
+                    rusqlite::params![season_label, hid, aid, canon, auth_d],
+                );
+            }
+        }
+    }
+
+    // 3) Reconciliación interna de la tabla:
+    //    - Partidos de Copa duplicados sin jugar en días contiguos (ej. 14/01 Copa de Espana y 15/01 Copa del Rey)
+    //    - Partidos de Liga duplicados donde la fecha vieja coincidía con otro partido real jugado (ej. Supercopa 12/01)
+    //      y existe el partido reprogramado pendiente más adelante (ej. 21/05).
+    let rows: Vec<Row> = {
+        let mut st = conn.prepare(
+            "SELECT date_int, home_team_id, away_team_id, comp_name, played, COALESCE(is_manual, 0)
+             FROM career_fixtures_cache
+             WHERE season_label = ?1
+             ORDER BY date_int ASC",
+        )?;
+        let mapped = st.query_map(rusqlite::params![season_label], |r| {
+            Ok(Row {
+                date_int: r.get(0)?,
+                home_id: r.get(1)?,
+                away_id: r.get(2)?,
+                comp_name: r.get(3)?,
+                played: r.get::<_, i64>(4)? != 0,
+                is_manual: r.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        mapped.flatten().collect()
+    };
+
+    // Fechas en las que ya hay un partido de copa/supercopa/Europa disputado
+    let mut cup_dates: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for r in &rows {
+        if is_cup_or_knockout_comp(&r.comp_name) {
+            cup_dates.insert(r.date_int);
+        }
+    }
+
+    let mut by_matchup: std::collections::HashMap<(String, i64, i64), Vec<Row>> =
+        std::collections::HashMap::new();
+    for r in rows {
+        by_matchup
+            .entry((r.comp_name.clone(), r.home_id, r.away_id))
+            .or_default()
+            .push(r);
+    }
+
+    for ((comp, hid, aid), mut grp) in by_matchup {
+        if grp.len() < 2 {
+            continue;
+        }
+        grp.sort_by_key(|r| r.date_int);
+        if is_cup_or_knockout_comp(&comp) {
+            // Fusionar duplicados no jugados separados por pocos días (ej. 20420114 vs 20420115 -> quedarse con el más reciente)
+            for win in grp.windows(2) {
+                let a = &win[0];
+                let b = &win[1];
+                let days_apart = date_int_days_diff(a.date_int, b.date_int).abs();
+                if days_apart <= 6 && !a.played && !a.is_manual {
+                    let _ = conn.execute(
+                        "DELETE FROM career_fixtures_cache
+                         WHERE season_label = ?1 AND date_int = ?2 AND home_team_id = ?3 AND away_team_id = ?4 AND played = 0",
+                        rusqlite::params![season_label, a.date_int, hid, aid],
+                    );
+                }
+            }
+        } else if !comp.is_empty() && comp != "Competición" && comp != "Partido" {
+            // En liga regular solo se juega una vez (hid vs aid).
+            // Si hay un partido pendiente reprogramado al futuro (ej. 21/05) y otro anterior:
+            // - Si el anterior no se jugó -> borrar el anterior aplazado.
+            // - Si el anterior cae exactamente el mismo día que un partido de Copa/Supercopa/Champions -> era el aplazado que colisionó, borrarlo.
+            let has_future_unplayed = grp.iter().rev().find(|r| !r.played).map(|r| r.date_int);
+            if let Some(rescheduled_date) = has_future_unplayed {
+                for r in &grp {
+                    if r.date_int == rescheduled_date {
+                        continue;
+                    }
+                    if (!r.played && !r.is_manual) || cup_dates.contains(&r.date_int) {
+                        let _ = conn.execute(
+                            "DELETE FROM career_fixtures_cache
+                             WHERE season_label = ?1 AND date_int = ?2 AND home_team_id = ?3 AND away_team_id = ?4 AND comp_name = ?5",
+                            rusqlite::params![season_label, r.date_int, hid, aid, comp],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn date_int_days_diff(a: i64, b: i64) -> i64 {
+    let to_serial = |d: i64| -> i64 {
+        let y = d / 10000;
+        let m = (d / 100) % 100;
+        let day = d % 100;
+        y * 365 + m * 30 + day
+    };
+    to_serial(b) - to_serial(a)
+}
+
+/// Aplica en segundo plano un tick HTTP de `/touchline/calendar_sync` enviado por Lua en `DAY_PASSED`.
+pub fn apply_http_calendar_sync(
+    app: &tauri::AppHandle,
+    payload: bridge::spike1_http::Spike1CalendarSyncPayload,
+) {
+    use tauri::{Emitter, Manager};
+    if payload.fixtures.is_empty() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let Ok(mut guard) = lock_db(&state) else {
+        return;
+    };
+    let Some(conn) = guard.as_mut() else {
+        return;
+    };
+    let season_label = payload
+        .season_label
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            payload.career_date.as_ref().map(|cd| {
+                let start_y = if cd.month >= 7 { cd.year } else { cd.year - 1 };
+                format!("{}/{}", start_y, (start_y + 1) % 100)
+            })
+        })
+        .unwrap_or_else(|| {
+            conn.query_row(
+                "SELECT year_start, year_end FROM seasons WHERE is_current = 1 ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok(format!("{}/{}", r.get::<_, i64>(0)?, r.get::<_, i64>(1)? % 100)),
+            )
+            .unwrap_or_else(|_| "2024/25".to_string())
+        });
+
+    if upsert_and_reconcile_calendar_fixtures(conn, &season_label, &payload.fixtures).is_ok() {
+        if let Ok(updated) = query_career_fixtures_cache(conn, &season_label) {
+            let _ = app.emit("touchline://calendar-updated", &updated);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Motores Globales: OVR Dinámico + Confianza/Rebeldía + Economía por Escalón + Mercado IA
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobalDynamicOvrSummary {
+    pub total_evaluated: usize,
+    pub total_ovr_changed: usize,
+    pub breakout_stars: Vec<crate::engine::squad_dynamics::GlobalDynamicOvrOutput>,
+    pub user_squad_changes: Vec<crate::engine::squad_dynamics::GlobalDynamicOvrOutput>,
+    pub unrest_alerts: Vec<crate::engine::squad_dynamics::SquadUnrestAlert>,
+    pub pushed_to_ea: bool,
+}
+
+#[tauri::command]
+pub fn run_global_dynamic_ovr_and_unrest(
+    state: State<'_, AppState>,
+    season_label: String,
+    push_to_ea: bool,
+) -> Result<GlobalDynamicOvrSummary, AppError> {
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    let user_tid = resolve_user_team_id_in_db(conn, &season_label).unwrap_or(0);
+    let cur_year: i64 = season_label
+        .split('/')
+        .next()
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+
+    // Partidos jugados por equipo desde live_standings_cache
+    let mut team_mp_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    if let Ok(mut st_q) = conn.prepare(
+        "SELECT payload_json FROM live_standings_cache WHERE season_label = ?1",
+    ) {
+        if let Ok(rows) = st_q.query_map([&season_label], |r| r.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if let Ok(lg) = serde_json::from_str::<bridge::LiveLeagueStanding>(&raw) {
+                    for tm in lg.teams {
+                        let e = team_mp_map.entry(tm.team_id).or_insert(0);
+                        *e = (*e).max(tm.played);
+                    }
+                }
+            }
+        }
+    }
+
+    // Estadísticas acumuladas en la temporada actual (reales + simuladas)
+    let mut stats_map: std::collections::HashMap<(i64, i64), (i64, i64, i64, i64, i64, f64)> =
+        std::collections::HashMap::new();
+    if let Ok(mut sq) = conn.prepare(
+        "SELECT ea_player_id, ea_team_id, apps, minutes_played, goals, assists, clean_sheets, avg_rating
+         FROM player_season_history
+         WHERE season_label = ?1",
+    ) {
+        if let Ok(rows) = sq.query_map([&season_label], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, f64>(7)?,
+            ))
+        }) {
+            for (pid, tid, apps, mins, g, a, cs, rat) in rows.flatten() {
+                stats_map.insert((pid, tid), (apps, mins, g, a, cs, rat));
+            }
+        }
+    }
+
+    // Cargar todos los jugadores con club activo y estadísticas en la temporada
+    let mut inputs: Vec<(crate::engine::squad_dynamics::GlobalDynamicOvrInput, i64, i64)> = Vec::new();
+    {
+        let mut pq = conn.prepare(
+            "SELECT p.ea_player_id, p.full_name, COALESCE(t.ea_team_id, 0), COALESCE(t.name, ''),
+                    COALESCE(t.ovr, 72), p.position, p.birth_date, p.ovr, p.pot, p.morale,
+                    COALESCE(p.confidence, 75), COALESCE(p.squad_role, 0), p.attributes_json,
+                    p.wage, COALESCE(p.release_clause, 0)
+             FROM players p
+             JOIN teams t ON t.id = p.team_id
+             WHERE p.is_retired = 0 AND p.gender = 0 AND p.ea_player_id > 0 AND COALESCE(t.is_national_team, 0) = 0",
+        )?;
+        let rows = pq.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, i64>(13)?,
+                r.get::<_, i64>(14)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (pid, name, tid, tname, tovr, pos, bdate, ovr, pot, morale, conf, role, attr_json, wage, rc) = row;
+            if tid <= 0 {
+                continue;
+            }
+            let team_mp = team_mp_map.get(&tid).copied().unwrap_or(0);
+            let st = stats_map.get(&(pid, tid)).copied();
+            if team_mp < 6 && st.is_none() && tid != user_tid {
+                continue;
+            }
+            let (apps, mins, goals, assists, cs, avg_rating) = st.unwrap_or((0, 0, 0, 0, 0, 0.0));
+            let birth_year: i64 = bdate
+                .split(&['-', '/'][..])
+                .find_map(|part| part.parse::<i64>().ok().filter(|y| *y >= 1970 && *y <= 2100))
+                .unwrap_or(cur_year - 25);
+            let age = (cur_year - birth_year).clamp(16, 45);
+            let composure = serde_json::from_str::<serde_json::Value>(&attr_json)
+                .ok()
+                .and_then(|v| v.get("composure").and_then(|c| c.as_i64()));
+
+            inputs.push((
+                crate::engine::squad_dynamics::GlobalDynamicOvrInput {
+                    ea_player_id: pid,
+                    player_name: name,
+                    ea_team_id: tid,
+                    team_name: tname,
+                    team_ovr: tovr,
+                    team_matches_played: team_mp.max(apps).max(1),
+                    position: pos,
+                    age,
+                    ovr,
+                    pot,
+                    current_morale: morale,
+                    current_confidence: conf,
+                    squad_role: role,
+                    composure,
+                    prev_season_minutes: None,
+                    apps,
+                    minutes: mins,
+                    goals,
+                    assists,
+                    clean_sheets: cs,
+                    avg_rating,
+                },
+                wage,
+                rc,
+            ));
+        }
+    }
+
+    let mut all_evals = Vec::with_capacity(inputs.len());
+    let mut user_evals = Vec::new();
+    let mut user_inputs = Vec::new();
+    let mut breakout_stars = Vec::new();
+    let mut ea_batch = Vec::new();
+    let mut total_ovr_changed = 0usize;
+
+    let tx = conn.transaction()?;
+    {
+        let mut up_p = tx.prepare(
+            "UPDATE players
+             SET ovr = ?1, pot = ?2, morale = ?3, confidence = ?4,
+                 market_value = CASE WHEN COALESCE(market_value_real, 0) = 1 THEN market_value ELSE ?5 END
+             WHERE ea_player_id = ?6",
+        )?;
+        for (inp, wage, rc) in &inputs {
+            let ev = crate::engine::squad_dynamics::evaluate_global_dynamic_ovr(inp);
+            let new_val = crate::engine::economy::estimate_dynamic_ea_value(
+                ev.new_ovr,
+                ev.new_pot,
+                inp.age,
+                (*wage > 0).then_some(*wage),
+                (*rc > 0).then_some(*rc),
+                ev.ovr_delta,
+                ev.new_confidence,
+                false,
+            );
+            let _ = up_p.execute(rusqlite::params![
+                ev.new_ovr,
+                ev.new_pot,
+                ev.new_morale,
+                ev.new_confidence,
+                new_val,
+                ev.ea_player_id,
+            ]);
+            if ev.ovr_delta != 0 {
+                total_ovr_changed += 1;
+                ea_batch.push(serde_json::json!({
+                    "playerid": ev.ea_player_id,
+                    "ovr": ev.new_ovr,
+                    "pot": ev.new_pot,
+                    "morale": if ev.ea_team_id == user_tid { Some(ev.new_morale) } else { None },
+                }));
+            } else if ev.ea_team_id == user_tid && (ev.new_morale - inp.current_morale).abs() >= 4 {
+                ea_batch.push(serde_json::json!({
+                    "playerid": ev.ea_player_id,
+                    "ovr": ev.new_ovr,
+                    "pot": ev.new_pot,
+                    "morale": ev.new_morale,
+                }));
+            }
+            if ev.is_breakout_star {
+                breakout_stars.push(ev.clone());
+            }
+            if ev.ea_team_id == user_tid {
+                user_evals.push(ev.clone());
+                user_inputs.push(inp.clone());
+            }
+            all_evals.push(ev);
+        }
+    }
+
+    let unrest_alerts =
+        crate::engine::squad_dynamics::evaluate_squad_unrest(&user_evals, &user_inputs, None);
+    for alert in &unrest_alerts {
+        let state_str = match alert.kind {
+            crate::engine::squad_dynamics::UnrestKind::Rebellion => "rebellion",
+            crate::engine::squad_dynamics::UnrestKind::ExitTemptation => "exit_wish",
+            crate::engine::squad_dynamics::UnrestKind::TalkRequest => "talk_requested",
+        };
+        let _ = tx.execute(
+            "UPDATE players SET unrest_state = ?1 WHERE ea_player_id = ?2",
+            rusqlite::params![state_str, alert.ea_player_id],
+        );
+        // Insertar mensaje en el Buzón si no existe uno activo del mismo tipo para este jugador en la temporada
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(1) FROM inbox_messages
+                 WHERE category = 'vestuario' AND ea_player_id = ?1 AND subject = ?2",
+                rusqlite::params![alert.ea_player_id, alert.headline],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            let _ = tx.execute(
+                "INSERT INTO inbox_messages (
+                    sender, role, subject, body, in_game_date, category, is_read,
+                    action_type, ea_player_id, payload_json
+                 ) VALUES (?1, 'Vestuario', ?2, ?3, ?4, 'vestuario', 0, ?5, ?6, '{}')",
+                rusqlite::params![
+                    alert.player_name,
+                    alert.headline,
+                    alert.body,
+                    season_label,
+                    if alert.demands_transfer { "rebellion" } else { "player_talk" },
+                    alert.ea_player_id,
+                ],
+            );
+        }
+    }
+    tx.commit()?;
+
+    breakout_stars.sort_by(|a, b| b.ovr_delta.cmp(&a.ovr_delta).then_with(|| b.new_ovr.cmp(&a.new_ovr)));
+    breakout_stars.truncate(25);
+    user_evals.sort_by(|a, b| b.ovr_delta.abs().cmp(&a.ovr_delta.abs()));
+
+    let mut pushed = false;
+    if push_to_ea && !ea_batch.is_empty() {
+        let bridge_dir = default_bridge_dir();
+        let _ = bridge::write_command(
+            &bridge_dir,
+            "apply_ovr_batch",
+            serde_json::json!({ "updates": ea_batch }),
+        );
+        pushed = true;
+    }
+
+    Ok(GlobalDynamicOvrSummary {
+        total_evaluated: all_evals.len(),
+        total_ovr_changed,
+        breakout_stars,
+        user_squad_changes: user_evals,
+        unrest_alerts,
+        pushed_to_ea: pushed,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SeasonEconomyExecutionResult {
+    pub club_reports: Vec<crate::engine::economy::ClubFinancialReport>,
+    pub user_club_report: Option<crate::engine::economy::ClubFinancialReport>,
+    pub ai_transfers: Vec<crate::engine::economy::PlannedAiTransfer>,
+    pub pushed_to_ea: bool,
+}
+
+#[tauri::command]
+pub fn evaluate_and_apply_season_economy(
+    state: State<'_, AppState>,
+    season_label: String,
+    execute_ai_market: bool,
+    push_to_ea: bool,
+) -> Result<SeasonEconomyExecutionResult, AppError> {
+    validate_season_label(&season_label)?;
+    let mut guard = lock_db(&state)?;
+    let conn = guard.as_mut().ok_or(AppError::NoCareerOpen)?;
+
+    let user_tid = resolve_user_team_id_in_db(conn, &season_label).unwrap_or(0);
+    let cur_year: i64 = season_label
+        .split('/')
+        .next()
+        .and_then(|y| y.parse().ok())
+        .unwrap_or(2025);
+
+    // Leer posiciones actuales y participantes europeos desde live_standings_cache
+    let mut league_pos_map: std::collections::HashMap<i64, (i64, i64)> = std::collections::HashMap::new();
+    let mut ucl_teams: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut uel_teams: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut uecl_teams: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    if let Ok(mut q) = conn.prepare(
+        "SELECT league_id, payload_json FROM live_standings_cache WHERE season_label = ?1",
+    ) {
+        if let Ok(rows) = q.query_map([&season_label], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (lid, raw) in rows.flatten() {
+                let Ok(lg) = serde_json::from_str::<bridge::LiveLeagueStanding>(&raw) else {
+                    continue;
+                };
+                match lid {
+                    223 => {
+                        for t in &lg.teams {
+                            ucl_teams.insert(t.team_id);
+                        }
+                    }
+                    224 => {
+                        for t in &lg.teams {
+                            uel_teams.insert(t.team_id);
+                        }
+                    }
+                    226 => {
+                        for t in &lg.teams {
+                            uecl_teams.insert(t.team_id);
+                        }
+                    }
+                    90055 | 90056 | 90226 | 208 | 225 => {}
+                    _ if !lg.is_women && lg.teams.len() >= 10 => {
+                        let total = lg.teams.len() as i64;
+                        for t in &lg.teams {
+                            league_pos_map.insert(t.team_id, (t.pos.max(1), total));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Balance neto de traspasos en la temporada por club
+    let mut net_sales_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    if let Ok(mut tq) = conn.prepare(
+        "SELECT COALESCE(from_team_id, 0), COALESCE(to_team_id, 0), COALESCE(fee, 0)
+         FROM club_transfer_history
+         WHERE season_label = ?1 AND fee > 0",
+    ) {
+        if let Ok(rows) = tq.query_map([&season_label], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            for (from_id, to_id, fee) in rows.flatten() {
+                if from_id > 0 {
+                    *net_sales_map.entry(from_id).or_insert(0) += fee;
+                }
+                if to_id > 0 {
+                    *net_sales_map.entry(to_id).or_insert(0) -= fee;
+                }
+            }
+        }
+    }
+
+    // Masa salarial anual por club
+    let mut wage_bill_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    if let Ok(mut wq) = conn.prepare(
+        "SELECT t.ea_team_id, COALESCE(SUM(p.wage), 0) * 52
+         FROM teams t
+         LEFT JOIN players p ON p.team_id = t.id AND p.is_retired = 0
+         WHERE t.ea_team_id IS NOT NULL AND t.gender = 0 AND COALESCE(t.is_national_team, 0) = 0
+         GROUP BY t.ea_team_id",
+    ) {
+        if let Ok(rows) = wq.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            for (tid, wb) in rows.flatten() {
+                wage_bill_map.insert(tid, wb);
+            }
+        }
+    }
+
+    let clubs_raw: Vec<(i64, i64, String, i64, i64, i64)> = {
+        let mut cq = conn.prepare(
+            "SELECT id, ea_team_id, name, ovr, reputation, budget
+             FROM teams
+             WHERE ea_team_id > 0 AND gender = 0 AND COALESCE(is_national_team, 0) = 0",
+        )?;
+        let rows = cq.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        rows.flatten().collect()
+    };
+
+    let mut reports = Vec::new();
+    let mut user_report = None;
+    let mut ai_clubs = Vec::new();
+    let mut db_id_by_ea_tid: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+
+    let tx = conn.transaction()?;
+    {
+        let mut up_t = tx.prepare("UPDATE teams SET budget = ?1 WHERE ea_team_id = ?2")?;
+        let mut up_l = tx.prepare(
+            "INSERT INTO club_finance_ledger (
+                season_label, ea_team_id, team_name, club_tier, outcome,
+                league_pos, qualified_europe, prev_budget, delta_budget, new_budget, must_sell, summary, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, datetime('now'))
+             ON CONFLICT(season_label, ea_team_id) DO UPDATE SET
+                club_tier = excluded.club_tier,
+                outcome = excluded.outcome,
+                league_pos = excluded.league_pos,
+                qualified_europe = excluded.qualified_europe,
+                prev_budget = excluded.prev_budget,
+                delta_budget = excluded.delta_budget,
+                new_budget = excluded.new_budget,
+                must_sell = excluded.must_sell,
+                summary = excluded.summary,
+                updated_at = datetime('now')",
+        )?;
+
+        for (db_id, ea_tid, name, ovr, rep, cur_budget) in &clubs_raw {
+            db_id_by_ea_tid.insert(*ea_tid, *db_id);
+            let Some(&(pos, total_teams)) = league_pos_map.get(ea_tid) else {
+                continue;
+            };
+            let tier = crate::engine::economy::ClubTier::from_club(*ovr, *rep);
+            let start_budget = if *cur_budget > 0 {
+                *cur_budget
+            } else {
+                tier.sustainable_budget()
+            };
+            let played_euro = ucl_teams.contains(ea_tid)
+                || uel_teams.contains(ea_tid)
+                || uecl_teams.contains(ea_tid);
+            let qual_euro = if pos <= 4 {
+                crate::engine::economy::EuropeanQualification::ChampionsLeague
+            } else if pos <= 6 {
+                crate::engine::economy::EuropeanQualification::EuropaLeague
+            } else if pos == 7 {
+                crate::engine::economy::EuropeanQualification::ConferenceLeague
+            } else {
+                crate::engine::economy::EuropeanQualification::None
+            };
+            let fin_rep = crate::engine::economy::evaluate_club_season_finances(
+                &crate::engine::economy::ClubFinancialInput {
+                    ea_team_id: *ea_tid,
+                    team_name: name.clone(),
+                    team_ovr: *ovr,
+                    reputation: *rep,
+                    current_budget: start_budget,
+                    annual_wage_bill: wage_bill_map.get(ea_tid).copied().unwrap_or(0),
+                    league_pos: pos,
+                    total_league_teams: total_teams,
+                    won_major_trophy: pos == 1,
+                    qualified_europe: qual_euro,
+                    played_europe_this_year: played_euro,
+                    net_transfer_balance: net_sales_map.get(ea_tid).copied().unwrap_or(0),
+                },
+            );
+            let _ = up_t.execute(rusqlite::params![fin_rep.new_budget, ea_tid]);
+            let _ = up_l.execute(rusqlite::params![
+                season_label,
+                ea_tid,
+                name,
+                fin_rep.tier_label,
+                fin_rep.outcome_label,
+                pos,
+                qual_euro.code(),
+                fin_rep.prev_budget,
+                fin_rep.delta_budget,
+                fin_rep.new_budget,
+                if fin_rep.must_sell { 1 } else { 0 },
+                fin_rep.summary,
+            ]);
+            ai_clubs.push(crate::engine::economy::AiMarketClub {
+                ea_team_id: *ea_tid,
+                name: name.clone(),
+                ovr: *ovr,
+                reputation: *rep,
+                budget: fin_rep.new_budget,
+                must_sell: fin_rep.must_sell,
+                is_user_team: *ea_tid == user_tid,
+            });
+            if *ea_tid == user_tid {
+                user_report = Some(fin_rep.clone());
+            }
+            reports.push(fin_rep);
+        }
+    }
+
+    let mut planned_deals = Vec::new();
+    if execute_ai_market && !ai_clubs.is_empty() {
+        // Detectar goleadores revelación de media tabla esta temporada
+        let mut breakout_pids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        if let Ok(mut bq) = tx.prepare(
+            "SELECT h.ea_player_id
+             FROM player_season_history h
+             JOIN teams t ON t.ea_team_id = h.ea_team_id
+             WHERE h.season_label = ?1 AND COALESCE(t.ovr, 75) <= 80 AND (h.goals + h.assists) >= 14",
+        ) {
+            if let Ok(rows) = bq.query_map([&season_label], |r| r.get::<_, i64>(0)) {
+                breakout_pids.extend(rows.flatten());
+            }
+        }
+
+        let mut market_players = Vec::new();
+        {
+            let mut mp_q = tx.prepare(
+                "SELECT p.ea_player_id, p.full_name, t.ea_team_id, t.name, p.position,
+                        p.birth_date, p.ovr, p.pot, p.market_value, p.wage
+                 FROM players p
+                 JOIN teams t ON t.id = p.team_id
+                 WHERE p.is_retired = 0 AND p.gender = 0 AND p.ea_player_id > 0
+                   AND t.ea_team_id > 0 AND COALESCE(t.is_national_team, 0) = 0
+                   AND p.ovr >= 73",
+            )?;
+            let rows = mp_q.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            })?;
+            for (pid, pname, tid, tname, pos, bdate, ovr, pot, mv, wage) in rows.flatten() {
+                let byear: i64 = bdate
+                    .split(&['-', '/'][..])
+                    .find_map(|part| part.parse::<i64>().ok().filter(|y| *y >= 1970 && *y <= 2100))
+                    .unwrap_or(cur_year - 25);
+                let age = (cur_year - byear).clamp(16, 45);
+                let pgrp = match pos.as_str() {
+                    "POR" => "GK",
+                    "DFC" | "LD" | "LI" | "CAD" | "CAI" => "DEF",
+                    "MCD" | "MC" | "MCO" | "MD" | "MI" => "MID",
+                    _ => "ATT",
+                }
+                .to_string();
+                let val = if mv > 0 {
+                    mv
+                } else {
+                    crate::engine::valuation::estimate_market_value(ovr, pot, Some(age), false)
+                };
+                market_players.push(crate::engine::economy::AiMarketPlayer {
+                    ea_player_id: pid,
+                    name: pname,
+                    ea_team_id: tid,
+                    team_name: tname,
+                    position_group: pgrp,
+                    position: pos,
+                    age,
+                    ovr,
+                    pot,
+                    market_value: val,
+                    wage,
+                    is_breakout_star: breakout_pids.contains(&pid),
+                    is_loaned: false,
+                });
+            }
+        }
+
+        planned_deals = crate::engine::economy::plan_smart_ai_transfers(&ai_clubs, &market_players, 14);
+        let date_str = format!("1/7/{}", cur_year + 1);
+        for d in &planned_deals {
+            if let Some(&to_db_id) = db_id_by_ea_tid.get(&d.to_team_id) {
+                let _ = tx.execute(
+                    "UPDATE players SET team_id = ?1, wage = ?2 WHERE ea_player_id = ?3",
+                    rusqlite::params![to_db_id, d.wage, d.ea_player_id],
+                );
+            }
+            let _ = tx.execute(
+                "UPDATE teams SET budget = MAX(0, budget - ?1) WHERE ea_team_id = ?2",
+                rusqlite::params![d.fee, d.to_team_id],
+            );
+            let _ = tx.execute(
+                "UPDATE teams SET budget = budget + ?1 WHERE ea_team_id = ?2",
+                rusqlite::params![d.fee, d.from_team_id],
+            );
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO club_transfer_history (
+                    season_label, in_game_date, ea_player_id, player_name,
+                    from_team_id, from_team_name, to_team_id, to_team_name,
+                    fee, wage, transfer_type, notes
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ai_transfer', ?11)",
+                rusqlite::params![
+                    season_label,
+                    date_str,
+                    d.ea_player_id,
+                    d.player_name,
+                    d.from_team_id,
+                    d.from_team_name,
+                    d.to_team_id,
+                    d.to_team_name,
+                    d.fee,
+                    d.wage,
+                    d.reason,
+                ],
+            );
+        }
+    }
+    tx.commit()?;
+
+    let mut pushed = false;
+    if push_to_ea {
+        let bridge_dir = default_bridge_dir();
+        if let Some(ref ur) = user_report {
+            let _ = bridge::write_command(
+                &bridge_dir,
+                "set_budget",
+                serde_json::json!({ "budget": ur.new_budget }),
+            );
+            pushed = true;
+        }
+        if !planned_deals.is_empty() {
+            let batch: Vec<_> = planned_deals
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "playerid": d.ea_player_id,
+                        "from_team_id": d.from_team_id,
+                        "to_team_id": d.to_team_id,
+                        "fee": d.fee,
+                        "wage": d.wage,
+                        "contract_months": d.contract_months,
+                    })
+                })
+                .collect();
+            let _ = bridge::write_command(
+                &bridge_dir,
+                "ai_transfer_batch",
+                serde_json::json!({ "transfers": batch }),
+            );
+            pushed = true;
+        }
+    }
+
+    reports.sort_by(|a, b| b.new_budget.cmp(&a.new_budget));
+    Ok(SeasonEconomyExecutionResult {
+        club_reports: reports,
+        user_club_report: user_report,
+        ai_transfers: planned_deals,
+        pushed_to_ea: pushed,
+    })
+}
+
+#[tauri::command]
+pub fn list_club_finance_ledger(
+    state: State<'_, AppState>,
+    season_label: String,
+) -> Result<Vec<crate::engine::economy::ClubFinancialReport>, AppError> {
+    validate_season_label(&season_label)?;
+    let guard = lock_db(&state)?;
+    let conn = guard.as_ref().ok_or(AppError::NoCareerOpen)?;
+    let mut q = conn.prepare(
+        "SELECT ea_team_id, team_name, club_tier, outcome, prev_budget, delta_budget, new_budget, must_sell, summary
+         FROM club_finance_ledger
+         WHERE season_label = ?1
+         ORDER BY new_budget DESC",
+    )?;
+    let rows = q.query_map([&season_label], |r| {
+        let tier_lbl: String = r.get(2)?;
+        let out_lbl: String = r.get(3)?;
+        let tier = match tier_lbl.as_str() {
+            "Coloso Mundial" => crate::engine::economy::ClubTier::WorldGiant,
+            "Élite Europea" => crate::engine::economy::ClubTier::EuropeanElite,
+            "Aspirante Europeo" => crate::engine::economy::ClubTier::EuropeanContender,
+            "Media Tabla" => crate::engine::economy::ClubTier::MidTable,
+            _ => crate::engine::economy::ClubTier::Modest,
+        };
+        let outcome = match out_lbl.as_str() {
+            "Pérdidas" => crate::engine::economy::FinancialOutcome::Loss,
+            "Beneficios" => crate::engine::economy::FinancialOutcome::Profit,
+            _ => crate::engine::economy::FinancialOutcome::BreakEven,
+        };
+        Ok(crate::engine::economy::ClubFinancialReport {
+            ea_team_id: r.get(0)?,
+            team_name: r.get(1)?,
+            tier,
+            tier_label: tier_lbl,
+            outcome,
+            outcome_label: out_lbl,
+            prev_budget: r.get(4)?,
+            delta_budget: r.get(5)?,
+            new_budget: r.get(6)?,
+            must_sell: r.get::<_, i64>(7)? != 0,
+            summary: r.get(8)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
 }

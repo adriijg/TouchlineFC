@@ -708,6 +708,22 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             starters_json TEXT NOT NULL,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
+        CREATE TABLE IF NOT EXISTS club_finance_ledger (
+            season_label TEXT NOT NULL,
+            ea_team_id INTEGER NOT NULL,
+            team_name TEXT NOT NULL,
+            club_tier TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            league_pos INTEGER NOT NULL DEFAULT 0,
+            qualified_europe TEXT NOT NULL DEFAULT 'none',
+            prev_budget INTEGER NOT NULL DEFAULT 0,
+            delta_budget INTEGER NOT NULL DEFAULT 0,
+            new_budget INTEGER NOT NULL DEFAULT 0,
+            must_sell INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (season_label, ea_team_id)
+        );
         ",
     )?;
 
@@ -785,6 +801,14 @@ pub fn run_migrations(conn: &Connection) -> Result<(), AppError> {
         "ALTER TABLE played_match_players ADD COLUMN team_side TEXT NOT NULL DEFAULT 'user'",
         // Fixtures manuales: excluidos de la poda de fantasmas del sync.
         "ALTER TABLE career_fixtures_cache ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE career_fixtures_cache ADD COLUMN pen_home INTEGER",
+        "ALTER TABLE career_fixtures_cache ADD COLUMN pen_away INTEGER",
+        "ALTER TABLE career_fixtures_cache ADD COLUMN winner_team_id INTEGER",
+        "ALTER TABLE players ADD COLUMN confidence INTEGER NOT NULL DEFAULT 75",
+        "ALTER TABLE players ADD COLUMN release_clause INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE players ADD COLUMN market_value_real INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE players ADD COLUMN squad_role INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE players ADD COLUMN unrest_state TEXT NOT NULL DEFAULT 'normal'",
         "ALTER TABLE player_talks ADD COLUMN outcome TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE player_talks ADD COLUMN context_note TEXT NOT NULL DEFAULT ''",
         // Conversaciones con decisiones: estado+transcripción JSON de la

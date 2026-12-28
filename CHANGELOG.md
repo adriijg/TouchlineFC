@@ -4,6 +4,24 @@ Todos los cambios relevantes, nuevas funcionalidades y correcciones de errores d
 
 ## [Unreleased]
 
+### Rama `spike/mod-interno-probe` — Estabilidad, save, valoración, economía y OVR dinámico
+- **Corregido (crítico — crash al entrar en Modo Carrera vía Live Editor):**
+  - Bloqueado `install_career_rules_mod` en [`src-tauri/src/engine/gameplay_mod.rs`](src-tauri/src/engine/gameplay_mod.rs) y deshabilitado el botón en [`src/components/GameplayModPanel.tsx`](src/components/GameplayModPanel.tsx): los 5 `.ini` sintéticos incompletos en `dlc_FootballCompEng` provocaban cierre nativo `0xc0000005` (`FC25.exe+0x05f0b598`) al entrar en Modo Carrera. Se conserva `uninstall_career_rules_mod` para limpiar instalaciones previas y restaurar `.bak`.
+  - Blindados [`bridge-lua/touchline_autorun.lua`](bridge-lua/touchline_autorun.lua) y [`bridge-lua/touchline_bridge.lua`](bridge-lua/touchline_bridge.lua): desactivados `rlc_manager_range()` (lecturas/escrituras crudas en `PlayerContractManager`), `calendar_tick` y las llamadas síncronas `HTTP:send` dentro de `post__CareerModeEvent`.
+- **Añadido / Mejorado:**
+  - **Save EA FC 25 ([`src-tauri/src/bridge/fc25_save.rs`](src-tauri/src/bridge/fc25_save.rs)):** decodificación de tandas de penaltis reales (`dec_code == 3`), lectura defensiva de cláusulas de rescisión de todos los clubes (`mclp`, 4.905 cláusulas verificadas) y caché de valores de mercado (`mlvp`, 32 jugadores de la plantilla).
+  - **Valoración calibrada e indicador de origen ([`src-tauri/src/engine/valuation.rs`](src-tauri/src/engine/valuation.rs), [`src-tauri/src/db/queries.rs`](src-tauri/src/db/queries.rs), [`src/App.tsx`](src/App.tsx)):** nueva `estimate_market_value_calibrated` (ajuste por años de contrato y referencia a cláusula real `mclp` con mediana `1,84x` en rango `1,15x–3,20x`) y etiqueta discreta en la casilla *Valor* (`· Save EA`, `· Ref. cláusula`, `· Est.`).
+  - **Cláusulas de rescisión en UI:** casilla `Cláusula` en perfil, botón *Pagar cláusula* en fichajes y selector manual en renovación.
+  - **Motores de simulación del mundo:** [`src-tauri/src/engine/squad_dynamics.rs`](src-tauri/src/engine/squad_dynamics.rs) (OVR dinámico, confianza, moral y rebeldía), [`src-tauri/src/engine/economy.rs`](src-tauri/src/engine/economy.rs) (economía por escalones `Loss`/`BreakEven`/`Profit`, tope anti-inflación y mercado IA) y panel [`src/components/WorldSimulationEnginesPanel.tsx`](src/components/WorldSimulationEnginesPanel.tsx).
+  - **Ajustes y objetivos:** ventana de Ajustes reorganizada en 3 pestañas, 5 objetivos realistas por escalón en [`src/utils/managerInsights.ts`](src/utils/managerInsights.ts), balanceo local/visitante en [`src-tauri/src/engine/league_sim.rs`](src-tauri/src/engine/league_sim.rs), y consolidación de `Supercopa de España` (`90056`) vs `UEFA Conference League` (`226`) sin duplicados.
+  - **Spike 1 — Sonda de solo lectura Lua API v2 <-> Touchline:**
+    - Sonda Lua separada [`bridge-lua/touchline_spike1_probe.lua`](bridge-lua/touchline_spike1_probe.lua) y servidor HTTP local [`src-tauri/src/bridge/spike1_http.rs`](src-tauri/src/bridge/spike1_http.rs) (`GET /touchline/health` `165 ms`, `POST /touchline/events` `5 ms`, `POST /touchline/calendar_sync` en `127.0.0.1:47831`).
+    - Export real de `gameplayattribdb.json` (`196.918` claves) con rutas exactas añadidas a [`gameplay_mod.rs`](src-tauri/src/engine/gameplay_mod.rs).
+- **Próximas implementaciones / Pendiente:**
+  - **Lectura viva de valores de mercado** en RAM externa de solo lectura (`tools/mem_scan.py`) para cubrir los ~20.000 jugadores y evitar el desfase del caché `mlvp` del save.
+  - Reconstruir el mod `dlc_FootballCompEng` solo a partir de los `.ini` vanilla reales de EA.
+  - Experimento de persistencia de *Premier League* en el save tras abrirla una vez en «Otras ligas».
+
 ## [0.10.0] - 2026-12-27
 
 ### Añadido / Mejorado

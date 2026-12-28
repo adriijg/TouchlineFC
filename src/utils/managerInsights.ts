@@ -321,47 +321,129 @@ export function buildClubObjectives(args: {
   squadMood: number;
   weeklyWages: number;
   transferBudget?: number | null;
+  clubOvr?: number | null;
+  hasEuropeanFootball?: boolean;
 }): ClubObjective[] {
-  const { leaguePosition, leagueTeams, boardMood, fansMood, squadMood, weeklyWages, transferBudget } = args;
+  const {
+    leaguePosition,
+    leagueTeams,
+    boardMood,
+    fansMood,
+    squadMood,
+    weeklyWages,
+    transferBudget,
+    clubOvr,
+    hasEuropeanFootball,
+  } = args;
   const total = leagueTeams && leagueTeams > 0 ? leagueTeams : 20;
-  const target = Math.max(1, Math.ceil(total * 0.35));
+  const ovr = clubOvr && clubOvr > 0 ? clubOvr : 78;
+
+  // Expectativas realistas según el escalón del club
+  const isGiant = ovr >= 85;
+  const isElite = ovr >= 81 && ovr < 85;
+  const isContender = ovr >= 77 && ovr < 81;
+  const isMid = ovr >= 73 && ovr < 77;
+
+  const target = isGiant
+    ? 2
+    : isElite
+      ? 4
+      : isContender
+        ? 7
+        : isMid
+          ? Math.max(8, Math.round(total * 0.6))
+          : Math.max(12, total - 3);
+
+  const tierLabel = isGiant
+    ? "Coloso Mundial"
+    : isElite
+      ? "Élite Europea"
+      : isContender
+        ? "Aspirante Europeo"
+        : isMid
+          ? "Media Tabla"
+          : "Club Modesto";
+
+  const leagueTitle = isGiant
+    ? "Luchar por el título de Liga (Top 2)"
+    : isElite
+      ? "Clasificar a Champions League (Top 4)"
+      : isContender
+        ? "Luchar por plazas europeas (Top 7)"
+        : isMid
+          ? `Asentarse en media tabla (Top ${target})`
+          : "Asegurar la permanencia";
+
   const leagueProgress = leaguePosition
     ? Math.max(5, Math.min(100, Math.round(((total - leaguePosition + 1) / total) * 100)))
     : 35;
-  const wagePressure = weeklyWages > 0 && transferBudget != null
-    ? Math.min(100, Math.round((weeklyWages * 52 * 100) / Math.max(1, transferBudget + weeklyWages * 52)))
-    : 35;
+  const riskMargin = isGiant ? 1 : isElite ? 2 : 3;
+  const leagueStatus: ClubObjective["status"] =
+    leaguePosition && leaguePosition <= target
+      ? "cumplido"
+      : (leaguePosition && leaguePosition > target + riskMargin) || boardMood < 45
+        ? "en riesgo"
+        : "en curso";
+
+  const annualWages = weeklyWages * 52;
+  const wagePressure =
+    weeklyWages > 0 && transferBudget != null
+      ? Math.min(100, Math.round((annualWages * 100) / Math.max(1, transferBudget + annualWages)))
+      : 35;
+
+  const euroObj: ClubObjective = isGiant || isElite
+    ? {
+        area: "Directiva",
+        title: isGiant ? "Alcanzar semifinales en Europa" : "Superar la fase liga europea",
+        detail: hasEuropeanFootball
+          ? `Exigencia de ${tierLabel}: perder ingresos UEFA genera déficit estructural.`
+          : "Sin competición europea activa: prioridad absoluta a volver el próximo año.",
+        progress: hasEuropeanFootball ? 58 : 20,
+        status: hasEuropeanFootball ? "en curso" : "en riesgo",
+      }
+    : {
+        area: "Directiva",
+        title: isContender ? "Competir bien en Copa / Europa" : "Hacer un papel digno en Copa",
+        detail: `Expectativa acorde a ${tierLabel}: no hipotecar la economía.`,
+        progress: boardMood >= 60 ? 68 : 42,
+        status: boardMood < 42 ? "en riesgo" : "en curso",
+      };
 
   return [
     {
       area: "Directiva",
-      title: leaguePosition ? `Terminar entre los ${target} primeros` : "Competir en la zona alta",
+      title: leagueTitle,
       detail: leaguePosition
-        ? `Ahora vas #${leaguePosition} de ${total}. Confianza ${boardMood}%.`
-        : `Sincroniza la liga para fijar la meta. Confianza ${boardMood}%.`,
+        ? `Nivel ${tierLabel} · Vas #${leaguePosition} de ${total} (meta ≤ #${target}). Confianza ${boardMood}%.`
+        : `Nivel ${tierLabel} · Sincroniza la liga para seguir tu meta. Confianza ${boardMood}%.`,
       progress: leagueProgress,
-      status: leaguePosition && leaguePosition <= target ? "cumplido" : boardMood < 45 ? "en riesgo" : "en curso",
+      status: leagueStatus,
     },
+    euroObj,
     {
       area: "Directiva",
-      title: "Mantener la economía bajo control",
-      detail: weeklyWages > 0
-        ? `Masa salarial semanal registrada; presión salarial estimada ${wagePressure}%.`
-        : "Sincroniza salarios y presupuesto para evaluar la economía.",
+      title:
+        isGiant || isElite
+          ? "Equilibrio financiero y relevo generacional"
+          : "Control salarial estricto (sin déficit)",
+      detail:
+        weeklyWages > 0
+          ? `Masa salarial: presión ${wagePressure}% respecto al presupuesto disponible.`
+          : "Sincroniza salarios y presupuesto para evaluar la salud económica.",
       progress: Math.max(5, 100 - wagePressure),
-      status: wagePressure >= 75 ? "en riesgo" : "en curso",
+      status: wagePressure >= 78 ? "en riesgo" : wagePressure <= 55 ? "cumplido" : "en curso",
     },
     {
       area: "Afición",
-      title: "Mantener a la grada de tu lado",
-      detail: `Ánimo actual ${fansMood}%. Los resultados y el juego ofensivo lo mueven.`,
+      title: isGiant ? "Dominar los derbis y finales" : "Mantener a la grada de tu lado",
+      detail: `Ánimo actual ${fansMood}%. Los resultados y las decisiones tácticas lo mueven.`,
       progress: fansMood,
       status: fansMood >= 65 ? "cumplido" : fansMood < 45 ? "en riesgo" : "en curso",
     },
     {
       area: "Vestuario",
-      title: "Vestuario cohesionado",
-      detail: `Ánimo de plantilla ${squadMood}%. Cumplir promesas y repartir minutos ayuda.`,
+      title: "Gestión de minutos y moral",
+      detail: `Ánimo de plantilla ${squadMood}%. Evita rebeldías atendiendo a titulares desplazados.`,
       progress: squadMood,
       status: squadMood >= 65 ? "cumplido" : squadMood < 45 ? "en riesgo" : "en curso",
     },

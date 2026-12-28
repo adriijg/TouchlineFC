@@ -69,6 +69,7 @@ import { ScoutingView } from "./components/ScoutingView";
 import { AcademyView } from "./components/AcademyView";
 import { CreateKitPanel, KitEditorPanel } from "./components/KitEditorPanel";
 import { GameplayModPanel } from "./components/GameplayModPanel";
+import { WorldSimulationEnginesPanel } from "./components/WorldSimulationEnginesPanel";
 import {
   effectiveMorale,
   estimateMinutes,
@@ -361,6 +362,7 @@ export function App() {
   const [overview, setOverview] = useState<CareerOverview | null>(null);
   const [activeTab, setActiveTab] = useState<HubTab>("club");
   const [clubInfoSubTab, setClubInfoSubTab] = useState<"summary" | "kits" | "create_kit" | "engine_mod">("summary");
+  const [settingsSubTab, setSettingsSubTab] = useState<"general" | "world_sim" | "gameplay_mod">("general");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const [newCareerName, setNewCareerName] = useState("Mi Carrera Realista");
@@ -2343,6 +2345,13 @@ export function App() {
       }
     });
 
+    const unlistenCalHttp = listen<LiveFixture[]>("touchline://calendar-updated", (ev) => {
+      if (!careerOpenRef.current) return;
+      if (Array.isArray(ev.payload) && ev.payload.length > 0) {
+        setCachedFixtures(ev.payload);
+      }
+    });
+
     const closeCtx = () => setCtxMenu(null);
     window.addEventListener("click", closeCtx);
 
@@ -2350,6 +2359,7 @@ export function App() {
       unlistenState.then((fn) => fn());
       unlistenMatch.then((fn) => fn());
       unlistenAck.then((fn) => fn());
+      unlistenCalHttp.then((fn) => fn());
       window.removeEventListener("click", closeCtx);
     };
   }, []);
@@ -3233,7 +3243,9 @@ export function App() {
       wage: askingWage,
       years: 4,
       signingBonus: Math.round(askingWage * 5),
-      releaseClause: isFreeAgent ? 0 : Math.round(p.market_value_est * 2),
+      releaseClause: isFreeAgent
+        ? 0
+        : (p.release_clause && p.release_clause > 0 ? p.release_clause : 0),
       loanMonths: 12,
       round: 1,
       patience: 100,
@@ -4203,8 +4215,26 @@ export function App() {
                       <span>Pierna mala</span>
                       <StarRating count={detailPlayer.weak_foot} />
                     </div>
-                    <div className="detail-chip span-2">
-                      <span>Valor</span>
+                    <div
+                      className="detail-chip span-2"
+                      title={
+                        detailPlayer.market_value_source === "real_save"
+                          ? "Valor real cacheado por EA en el save (mlvp). Puede ir ligeramente atrasado respecto a cambios recientes de contrato o mercado en vivo."
+                          : detailPlayer.market_value_source === "clause_ref"
+                            ? "Estimación calibrada con la cláusula real de EA (mclp, mediana 1,84x) y años restantes de contrato."
+                            : "Estimación calculada por Touchline según OVR, potencial, edad y años de contrato."
+                      }
+                    >
+                      <span>
+                        Valor{" "}
+                        <small style={{ opacity: 0.72, fontWeight: 500 }}>
+                          {detailPlayer.market_value_source === "real_save"
+                            ? "· Save EA"
+                            : detailPlayer.market_value_source === "clause_ref"
+                              ? "· Ref. cláusula"
+                              : "· Est."}
+                        </small>
+                      </span>
                       <strong>{formatMoney(detailPlayer.market_value_est)}</strong>
                     </div>
                     <div className="detail-chip span-2">
@@ -4221,6 +4251,20 @@ export function App() {
                     <div className="detail-chip span-2">
                       <span>Fin contrato</span>
                       <strong>{liveDetail?.contract_until ?? detailPlayer.contract_until}</strong>
+                    </div>
+                    <div className="detail-chip span-2">
+                      <span>Cláusula</span>
+                      <strong>
+                        {(() => {
+                          const rc =
+                            liveDetail?.release_clause && liveDetail.release_clause > 0
+                              ? liveDetail.release_clause
+                              : detailPlayer.release_clause && detailPlayer.release_clause > 0
+                                ? detailPlayer.release_clause
+                                : 0;
+                          return rc > 0 ? formatMoney(rc) : "Sin cláusula";
+                        })()}
+                      </strong>
                     </div>
                   </div>
 
@@ -4305,7 +4349,17 @@ export function App() {
                     yellowCards: Math.max(scopedLive.yellowCards, dbSum((r) => r.yellow_cards)),
                     redCards: Math.max(scopedLive.redCards, dbSum((r) => r.red_cards)),
                   };
-                  const rawComps = liveDetail.comp_stats ?? [];
+                  const canonComp = (n?: string | null, id?: number | null) => {
+                    const low = (n ?? "").trim().toLowerCase();
+                    if (id === 1225 || low === "supercopa" || low === "supercopa de espana") return "Supercopa de España";
+                    if (low === "uecl") return "UEFA Conference League";
+                    if (low === "copa de espana") return "Copa del Rey";
+                    return n ?? "";
+                  };
+                  const rawComps = (liveDetail.comp_stats ?? []).map((c) => ({
+                    ...c,
+                    comp_name: canonComp(c.comp_name, c.comp_id),
+                  }));
                   const hasNonZeroComp = rawComps.some((c) => c.apps > 0);
                   const nonZeroComps = rawComps.filter((c) => !hasNonZeroComp || c.apps > 0);
 
@@ -4459,7 +4513,7 @@ export function App() {
                   const compRows = (() => {
                     const out = compRowsLive.map((c) => ({ ...c }));
                     for (const d of dbCurRows) {
-                      const row = out.find((c) => c.comp_name === d.league_name);
+                      const row = out.find((c) => canonComp(c.comp_name) === canonComp(d.league_name));
                       if (row) {
                         row.apps = Math.max(row.apps, d.apps);
                         row.goals = Math.max(row.goals, d.goals);
@@ -6642,6 +6696,17 @@ export function App() {
               Math.round((squadMood * 0.45 + boardMood * 0.55)) + pressEffect((d) => d.fans_delta)
             )
           );
+          const avgSquadOvr =
+            squad.length > 0
+              ? Math.round(
+                  squad.reduce((acc, p) => acc + (p.ovr ?? 75), 0) / squad.length
+                )
+              : null;
+          const hasEuroFootball = (cachedStandings.length > 0 ? cachedStandings : liveState?.standings ?? []).some(
+            (lg) =>
+              (lg.league_id === 223 || lg.league_id === 224 || lg.league_id === 226) &&
+              lg.teams.some((t) => t.team_id === (liveState?.user_team_id ?? -1))
+          );
           const clubObjectives = buildClubObjectives({
             leaguePosition: userStanding?.pos,
             leagueTeams: userLeague?.teams.length,
@@ -6650,6 +6715,8 @@ export function App() {
             squadMood,
             weeklyWages,
             transferBudget: liveState?.transfer_budget,
+            clubOvr: avgSquadOvr,
+            hasEuropeanFootball: hasEuroFootball,
           });
           const moodLabel = (v: number) =>
             v >= 78 ? "Muy alta" : v >= 60 ? "Favorable" : v >= 45 ? "Inquieta" : "Crítica";
@@ -9595,7 +9662,7 @@ export function App() {
               ? liveState.user_league_id
               : (allLiveLeagues.find(
                   (l) =>
-                    ![223, 224, 225, 90226, 90055, 90056].includes(l.league_id) &&
+                    ![223, 224, 226, 90226, 90055, 90056].includes(l.league_id) &&
                     userTid > 0 &&
                     l.teams.some((t) => t.team_id === userTid)
                 )?.league_id ?? 0);
@@ -9614,9 +9681,15 @@ export function App() {
               )) ||
             ((userLid === 53 || userLid === 54) && (l.league_id === 90055 || l.league_id === 90056));
           const hasMergedCopaDelRey = allLiveLeagues.some((l) => l.league_id === 90055);
-          const visibleLiveLeagues = hasMergedCopaDelRey
-            ? allLiveLeagues.filter((l) => l.league_id !== 208)
-            : allLiveLeagues;
+          const hasMergedSupercopa = allLiveLeagues.some((l) => l.league_id === 90056);
+          const visibleLiveLeagues = allLiveLeagues
+            .filter((l) => !(hasMergedCopaDelRey && l.league_id === 208))
+            .filter((l) => !(hasMergedSupercopa && l.league_id === 225))
+            .map((l) =>
+              l.league_id === 226 && l.league_name.trim().toUpperCase() === "UECL"
+                ? { ...l, league_name: "UEFA Conference League" }
+                : l
+            );
           const myLeagues = visibleLiveLeagues.filter(isMyComp);
           const LEAGUE_NATION_BY_COUNTRY: Record<string, number> = {
             "España": 45, "Spain": 45,
@@ -9668,7 +9741,7 @@ export function App() {
             if (flagUrl) {
               return <img src={flagUrl} alt="" className="flag-icon" />;
             }
-            if (lid === 223 || lid === 224 || lid === 225 || lid === 90226 || /champions|europa|conference|uefa super/i.test(lname)) {
+            if (lid === 223 || lid === 224 || lid === 226 || lid === 90226 || /champions|europa|conference|uecl|uefa super/i.test(lname)) {
               return <span className="badge-soft" style={{ fontSize: "0.68rem", padding: "1px 5px" }}>UEFA</span>;
             }
             return null;
@@ -10266,8 +10339,15 @@ export function App() {
                                         {grp.items.map((fx, fi) => {
                                           const hc = getCrestUrl(assets, fx.home_team_id);
                                           const ac = getCrestUrl(assets, fx.away_team_id);
-                                          const hWon = fx.played && (fx.home_goals ?? 0) > (fx.away_goals ?? 0);
-                                          const aWon = fx.played && (fx.away_goals ?? 0) > (fx.home_goals ?? 0);
+                                          const hasPens = fx.played && fx.pen_home != null && fx.pen_away != null;
+                                          const hWon =
+                                            fx.played &&
+                                            ((fx.home_goals ?? 0) > (fx.away_goals ?? 0) ||
+                                              (hasPens && (fx.pen_home ?? 0) > (fx.pen_away ?? 0)));
+                                          const aWon =
+                                            fx.played &&
+                                            ((fx.away_goals ?? 0) > (fx.home_goals ?? 0) ||
+                                              (hasPens && (fx.pen_away ?? 0) > (fx.pen_home ?? 0)));
                                           return (
                                             <div
                                               key={`ko-${fx.date_int}-${fi}`}
@@ -10328,6 +10408,11 @@ export function App() {
                                                 >
                                                   {fx.played ? `${fx.home_goals} - ${fx.away_goals}` : "vs"}
                                                 </span>
+                                                {hasPens && (
+                                                  <small style={{ fontSize: "0.72rem", color: "#fbbf24", fontWeight: 700 }}>
+                                                    ({fx.pen_home}-{fx.pen_away} pen.)
+                                                  </small>
+                                                )}
                                                 {!fx.played && fx.match_time && (
                                                   <small className="muted" style={{ fontSize: "0.7rem" }}>
                                                     {fx.match_time}
@@ -11015,7 +11100,6 @@ export function App() {
                                 { id: "assisters", label: "Asistentes" },
                                 { id: "clean_sheets", label: "P. a Cero" },
                                 { id: "yellows", label: "Amarillas" },
-                                { id: "reds", label: "Rojas" },
                                 { id: "ratings", label: "Mejor Nota" },
                               ] as const
                             ).map((tab) => (
@@ -11449,11 +11533,15 @@ export function App() {
                                   ? fx.away_goals!
                                   : fx.home_goals!
                                 : linkedPm?.opp_goals ?? null;
+                              const hasPens =
+                                fx.played && fx.pen_home != null && fx.pen_away != null;
+                              const uPen = hasPens ? (fx.is_home ? fx.pen_home! : fx.pen_away!) : null;
+                              const oPen = hasPens ? (fx.is_home ? fx.pen_away! : fx.pen_home!) : null;
                               const resTone =
                                 uGoals !== null && oGoals !== null
-                                  ? uGoals > oGoals
+                                  ? uGoals > oGoals || (uGoals === oGoals && uPen !== null && oPen !== null && uPen > oPen)
                                     ? "win"
-                                    : uGoals < oGoals
+                                    : uGoals < oGoals || (uGoals === oGoals && uPen !== null && oPen !== null && uPen < oPen)
                                       ? "loss"
                                       : "draw"
                                   : "upcoming";
@@ -11492,11 +11580,15 @@ export function App() {
                                 }
                               };
 
+                              const penSuffix =
+                                hasPens && fx.pen_home != null && fx.pen_away != null
+                                  ? ` (${fx.pen_home}-${fx.pen_away}p)`
+                                  : "";
                               const displayScore =
                                 uGoals !== null && oGoals !== null
                                   ? fx.is_home
-                                    ? `${uGoals}-${oGoals}`
-                                    : `${oGoals}-${uGoals}`
+                                    ? `${uGoals}-${oGoals}${penSuffix}`
+                                    : `${oGoals}-${uGoals}${penSuffix}`
                                   : fx.match_time ?? (fx.is_home ? "CASA" : "FUERA");
 
                               const compLow = (fx.comp_name || "").toLowerCase();
@@ -11807,9 +11899,81 @@ export function App() {
         })()}
 
         {activeTab === "rules" && (
-          <section className="panel-scroll cards-grid">
-            <div className="card form-stack">
-              <h2>Ajustes Generales</h2>
+          <section
+            className="panel-scroll"
+            style={{ display: "flex", flexDirection: "column", gap: 18, maxWidth: 1120, width: "100%", margin: "0 auto" }}
+          >
+            <div
+              className="card"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 12,
+                padding: "14px 18px",
+              }}
+            >
+              <div>
+                <h2 style={{ margin: 0 }}>Ajustes de Touchline FC</h2>
+                <small className="muted">
+                  Configuración general, simulación de ligas y motor de gameplay en caliente.
+                </small>
+              </div>
+              <div className="pill-select" role="tablist" aria-label="Secciones de ajustes">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={settingsSubTab === "general"}
+                  className={settingsSubTab === "general" ? "active" : ""}
+                  onClick={() => setSettingsSubTab("general")}
+                >
+                  ⚙️ General y Puente
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={settingsSubTab === "world_sim"}
+                  className={settingsSubTab === "world_sim" ? "active" : ""}
+                  onClick={() => setSettingsSubTab("world_sim")}
+                >
+                  🌍 OVR, Vestuario & Economía
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={settingsSubTab === "gameplay_mod"}
+                  className={settingsSubTab === "gameplay_mod" ? "active" : ""}
+                  onClick={() => setSettingsSubTab("gameplay_mod")}
+                >
+                  🎮 Motor & Gameplay Mod
+                </button>
+              </div>
+            </div>
+
+            {settingsSubTab === "gameplay_mod" ? (
+              <GameplayModPanel
+                nextMatchContext={null}
+                inCareerMode={Boolean(liveState?.in_cm)}
+                onApplyGameplayLive={() => {
+                  void sendBridgeAction("apply_gameplay_mod");
+                }}
+              />
+            ) : settingsSubTab === "world_sim" ? (
+              <WorldSimulationEnginesPanel
+                seasonLabel={getCurrentSeasonLabel()}
+                inCareerMode={Boolean(liveState?.in_cm)}
+                onAfterApply={() => {
+                  setMarketRefreshTick((t) => t + 1);
+                  void invoke<InboxMessage[]>("list_inbox_messages")
+                    .then((msgs) => setInboxMessages(msgs))
+                    .catch(() => {});
+                }}
+              />
+            ) : (
+              <div className="cards-grid">
+                <div className="card form-stack">
+                  <h3>Preferencias Generales</h3>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
                 <div>
                   <strong>Rama de Competición (Base de Datos y Ligas)</strong>
@@ -12025,6 +12189,8 @@ export function App() {
                 </button>
               </form>
             </div>
+              </div>
+            )}
           </section>
         )}
           </>
@@ -12454,6 +12620,41 @@ export function App() {
                     Igualar contraoferta ({formatMoney(transferModal.counterFee)})
                   </button>
                 )}
+
+                {transferModal.releaseClause > 0 && (
+                  <div
+                    className="card"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 10,
+                      padding: "10px 14px",
+                      borderColor: "rgba(251, 191, 36, 0.5)",
+                      background: "rgba(251, 191, 36, 0.08)",
+                    }}
+                  >
+                    <div>
+                      <strong>Cláusula de rescisión activa: {formatMoney(transferModal.releaseClause)}</strong>
+                      <small className="muted" style={{ display: "block" }}>
+                        Si la abonas, {transferModal.player.team_name} no puede bloquear el traspaso.
+                      </small>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTransferModal({
+                          ...transferModal,
+                          fee: transferModal.releaseClause,
+                          sellOnPct: 0,
+                        })
+                      }
+                    >
+                      Pagar cláusula ({formatMoney(transferModal.releaseClause)})
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -12536,9 +12737,71 @@ export function App() {
                   </div>
                 </div>
 
-                <div>
-                  <span className="filter-label">Cláusula de rescisión</span>
-                  <div className="pill-select">
+                <div className="money-control">
+                  <div className="money-head">
+                    <span>Cláusula de rescisión</span>
+                    <div className="input-row" style={{ alignItems: "center", gap: 8 }}>
+                      <strong className="money-big">
+                        {transferModal.releaseClause > 0
+                          ? formatMoney(transferModal.releaseClause)
+                          : "Sin cláusula"}
+                      </strong>
+                      <input
+                        type="number"
+                        min={0}
+                        step={500000}
+                        value={transferModal.releaseClause}
+                        onChange={(e) =>
+                          setTransferModal({
+                            ...transferModal,
+                            releaseClause: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        style={{ width: 135, textAlign: "right" }}
+                        title="Escribir cláusula exacta en € (0 = sin cláusula)"
+                      />
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(20_000_000, transferModal.player.market_value_est * 5)}
+                    step={500000}
+                    value={Math.min(
+                      transferModal.releaseClause,
+                      Math.max(20_000_000, transferModal.player.market_value_est * 5)
+                    )}
+                    onChange={(e) =>
+                      setTransferModal({
+                        ...transferModal,
+                        releaseClause: Number(e.target.value),
+                      })
+                    }
+                  />
+                  <div className="step-btns">
+                    {[
+                      { label: "-10 M€", delta: -10_000_000 },
+                      { label: "-2 M€", delta: -2_000_000 },
+                      { label: "+2 M€", delta: 2_000_000 },
+                      { label: "+10 M€", delta: 10_000_000 },
+                      { label: "+25 M€", delta: 25_000_000 },
+                    ].map((b) => (
+                      <button
+                        key={b.label}
+                        type="button"
+                        className="btn-step"
+                        onClick={() =>
+                          setTransferModal({
+                            ...transferModal,
+                            releaseClause: Math.max(0, transferModal.releaseClause + b.delta),
+                          })
+                        }
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="pill-select" style={{ marginTop: 6 }}>
                     {[
                       { label: "Sin", val: 0 },
                       {
@@ -12562,7 +12825,7 @@ export function App() {
                           setTransferModal({ ...transferModal, releaseClause: c.val })
                         }
                       >
-                        {c.label}
+                        Atajo {c.label}
                       </button>
                     ))}
                   </div>

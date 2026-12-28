@@ -185,6 +185,7 @@ fn generate_round_robin(teams: &[SimTeamInput], season_label: &str) -> Vec<(i64,
     let n = idxs.len();
     let rounds_half = n - 1;
     let mut pairs: Vec<(i64, usize, usize)> = Vec::new();
+    let mut home_counts = vec![0usize; n];
 
     let mut rot = idxs;
     for r in 0..rounds_half {
@@ -196,7 +197,17 @@ fn generate_round_robin(teams: &[SimTeamInput], season_label: &str) -> Vec<(i64,
             if a == usize::MAX || b == usize::MAX {
                 continue;
             }
-            let (home, away) = if (r + i) % 2 == 0 { (a, b) } else { (b, a) };
+            // Balancear estrictamente local/visitante en la primera vuelta
+            let (home, away) = if home_counts[a] < home_counts[b] {
+                (a, b)
+            } else if home_counts[b] < home_counts[a] {
+                (b, a)
+            } else if (r + i) % 2 == 0 {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            home_counts[home] += 1;
             pairs.push((md1, home, away));
             pairs.push((md2, away, home));
         }
@@ -350,6 +361,9 @@ pub fn simulate_league_with_stats(
                 away_name: away.name.clone(),
                 home_goals: None,
                 away_goals: None,
+                pen_home: None,
+                pen_away: None,
+                winner_team_id: None,
                 played: false,
             });
             continue;
@@ -535,6 +549,9 @@ pub fn simulate_league_with_stats(
             away_name: away.name.clone(),
             home_goals: Some(hg),
             away_goals: Some(ag),
+            pen_home: None,
+            pen_away: None,
+            winner_team_id: None,
             played: true,
         });
     }
@@ -707,6 +724,9 @@ pub fn simulate_euro_league_phase(
                 away_name: away.name.clone(),
                 home_goals: None,
                 away_goals: None,
+                pen_home: None,
+                pen_away: None,
+                winner_team_id: None,
                 played: false,
             });
             continue;
@@ -823,6 +843,9 @@ pub fn simulate_euro_league_phase(
             away_name: away.name.clone(),
             home_goals: Some(hg),
             away_goals: Some(ag),
+            pen_home: None,
+            pen_away: None,
+            winner_team_id: None,
             played: true,
         });
     }
@@ -1210,6 +1233,9 @@ pub fn simulate_conmebol_tournament(
             let played = current_date_int > 0 && date_int <= current_date_int;
             if !played {
                 fixtures.push(LiveLeagueFixture {
+                    pen_home: None,
+                    pen_away: None,
+                    winner_team_id: None,
                     matchday: md, day, month, year, date_int,
                     match_time: Some("21:30".to_string()),
                     home_team_id: home.ea_team_id, away_team_id: away.ea_team_id,
@@ -1236,6 +1262,9 @@ pub fn simulate_conmebol_tournament(
                 }
             }
             fixtures.push(LiveLeagueFixture {
+                pen_home: None,
+                pen_away: None,
+                winner_team_id: None,
                 matchday: md, day, month, year, date_int,
                 match_time: Some("21:30".to_string()),
                 home_team_id: home.ea_team_id, away_team_id: away.ea_team_id,
@@ -1257,6 +1286,9 @@ pub fn simulate_conmebol_tournament(
         let played = current_date_int > 0 && date_int <= current_date_int;
         if !played {
             fixtures.push(LiveLeagueFixture {
+                pen_home: None,
+                pen_away: None,
+                winner_team_id: None,
                 matchday: md, day, month, year, date_int,
                 match_time: Some("21:30".to_string()),
                 home_team_id: a.ea_team_id, away_team_id: b.ea_team_id,
@@ -1272,6 +1304,9 @@ pub fn simulate_conmebol_tournament(
         let hg = rng.poisson((1.55 + (sa.attack - sb.defense) / 5.0).clamp(0.5, 3.8)).min(5);
         let ag = rng.poisson((1.30 + (sb.attack - sa.defense) / 5.0).clamp(0.4, 3.5)).min(5);
         fixtures.push(LiveLeagueFixture {
+            pen_home: None,
+            pen_away: None,
+            winner_team_id: None,
             matchday: md, day, month, year, date_int,
             match_time: Some("21:30".to_string()),
             home_team_id: a.ea_team_id, away_team_id: b.ea_team_id,

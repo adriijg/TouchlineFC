@@ -89,10 +89,26 @@ test("construye objetivos de club con estados", () => {
     squadMood: 40,
     weeklyWages: 1_000_000,
     transferBudget: 20_000_000,
+    clubOvr: 80,
+    hasEuropeanFootball: true,
   });
-  assert.equal(objectives.length, 4);
+  assert.equal(objectives.length, 5);
   assert.equal(objectives[0].status, "cumplido");
-  assert.equal(objectives[3].status, "en riesgo");
+  assert.equal(objectives[4].status, "en riesgo");
+
+  const giant = buildClubObjectives({
+    leaguePosition: 5,
+    leagueTeams: 20,
+    boardMood: 55,
+    fansMood: 50,
+    squadMood: 65,
+    weeklyWages: 3_000_000,
+    transferBudget: 90_000_000,
+    clubOvr: 86,
+    hasEuropeanFootball: false,
+  });
+  assert.equal(giant[0].status, "en riesgo");
+  assert.equal(giant[1].status, "en riesgo");
 });
 
 test("avisos hablados o con acuerdo se quitan y reaparecen al tocar revisar", () => {

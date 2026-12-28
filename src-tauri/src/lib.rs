@@ -56,6 +56,7 @@ fn start_f7_hotkey_listener(handle: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    bridge::spike1_http::start_server();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
@@ -63,6 +64,10 @@ pub fn run() {
             logger::info("app", format!("Touchline FC iniciado — log: {}", logger::log_file_path().display()));
             let bridge_dir = commands::default_bridge_dir();
             bridge::start_watcher(app.handle().clone(), bridge_dir);
+            let http_handle = app.handle().clone();
+            bridge::spike1_http::register_calendar_sync_handler(move |payload| {
+                commands::apply_http_calendar_sync(&http_handle, payload);
+            });
             #[cfg(target_os = "windows")]
             start_f7_hotkey_listener(app.handle().clone());
             Ok(())
@@ -201,6 +206,9 @@ pub fn run() {
             commands::get_career_rules_mod_status,
             commands::install_career_rules_mod_cmd,
             commands::uninstall_career_rules_mod_cmd,
+            commands::run_global_dynamic_ovr_and_unrest,
+            commands::evaluate_and_apply_season_economy,
+            commands::list_club_finance_ledger,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Touchline FC");
