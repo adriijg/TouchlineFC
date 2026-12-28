@@ -10398,58 +10398,73 @@ export function App() {
                                                 )}
                                               </div>
 
-                                              <div
-                                                style={{
-                                                  display: "flex",
-                                                  flexDirection: "column",
-                                                  alignItems: "center",
-                                                  minWidth: 74,
-                                                }}
-                                              >
-                                                <span
+                                              {linkedPm ? (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setSelectedPlayedMatch(linkedPm);
+                                                    syncNavFlags();
+                                                  }}
+                                                  title="Ver acta del partido"
                                                   style={{
-                                                    fontSize: "1.08rem",
-                                                    fontWeight: 800,
-                                                    letterSpacing: "0.03em",
-                                                    color: fx.played ? "#e2e8f0" : "#94a3b8",
+                                                    display: "flex",
+                                                    flexDirection: "column",
+                                                    alignItems: "center",
+                                                    minWidth: 74,
+                                                    padding: "4px 10px",
+                                                    borderRadius: 8,
+                                                    border: "1px solid rgba(74, 222, 128, 0.35)",
+                                                    background: "rgba(34, 197, 94, 0.1)",
+                                                    cursor: "pointer",
                                                   }}
                                                 >
-                                                  {fx.played ? `${fx.home_goals} - ${fx.away_goals}` : "vs"}
-                                                </span>
-                                                {hasPens && (
-                                                  <small style={{ fontSize: "0.72rem", color: "#fbbf24", fontWeight: 700 }}>
-                                                    ({fx.pen_home}-{fx.pen_away} pen.)
-                                                  </small>
-                                                )}
-                                                {!fx.played && fx.match_time && (
-                                                  <small className="muted" style={{ fontSize: "0.7rem" }}>
-                                                    {fx.match_time}
-                                                  </small>
-                                                )}
-                                                {linkedPm && (
-                                                  <button
-                                                    type="button"
-                                                    className="entity-link"
+                                                  <span
                                                     style={{
-                                                      fontSize: "0.69rem",
-                                                      fontWeight: 700,
+                                                      fontSize: "1.08rem",
+                                                      fontWeight: 800,
+                                                      letterSpacing: "0.03em",
                                                       color: "#4ade80",
-                                                      marginTop: 2,
-                                                      padding: "1px 6px",
-                                                      borderRadius: 999,
-                                                      border: "1px solid rgba(74, 222, 128, 0.35)",
-                                                      background: "rgba(34, 197, 94, 0.1)",
                                                     }}
-                                                    onClick={() => {
-                                                      setSelectedPlayedMatch(linkedPm);
-                                                      syncNavFlags();
-                                                    }}
-                                                    title="Abrir acta del partido"
                                                   >
-                                                    Acta
-                                                  </button>
-                                                )}
-                                              </div>
+                                                    {fx.home_goals} - {fx.away_goals}
+                                                  </span>
+                                                  {hasPens && (
+                                                    <small style={{ fontSize: "0.72rem", color: "#fbbf24", fontWeight: 700 }}>
+                                                      ({fx.pen_home}-{fx.pen_away} pen.)
+                                                    </small>
+                                                  )}
+                                                </button>
+                                              ) : (
+                                                <div
+                                                  style={{
+                                                    display: "flex",
+                                                    flexDirection: "column",
+                                                    alignItems: "center",
+                                                    minWidth: 74,
+                                                  }}
+                                                >
+                                                  <span
+                                                    style={{
+                                                      fontSize: "1.08rem",
+                                                      fontWeight: 800,
+                                                      letterSpacing: "0.03em",
+                                                      color: fx.played ? "#e2e8f0" : "#94a3b8",
+                                                    }}
+                                                  >
+                                                    {fx.played ? `${fx.home_goals} - ${fx.away_goals}` : "vs"}
+                                                  </span>
+                                                  {hasPens && (
+                                                    <small style={{ fontSize: "0.72rem", color: "#fbbf24", fontWeight: 700 }}>
+                                                      ({fx.pen_home}-{fx.pen_away} pen.)
+                                                    </small>
+                                                  )}
+                                                  {!fx.played && fx.match_time && (
+                                                    <small className="muted" style={{ fontSize: "0.7rem" }}>
+                                                      {fx.match_time}
+                                                    </small>
+                                                  )}
+                                                </div>
+                                              )}
 
                                               <div
                                                 style={{
