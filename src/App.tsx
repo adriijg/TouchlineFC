@@ -10324,15 +10324,28 @@ export function App() {
                                         {grp.items.map((fx, fi) => {
                                           const hc = getCrestUrl(assets, fx.home_team_id);
                                           const ac = getCrestUrl(assets, fx.away_team_id);
-                                          const hasPens = fx.played && fx.pen_home != null && fx.pen_away != null;
+                                          const calPenFx =
+                                            fx.pen_home == null || fx.pen_away == null
+                                              ? cachedFixtures.find(
+                                                  (cf) =>
+                                                    cf.year * 10000 + cf.month * 100 + cf.day === fx.date_int &&
+                                                    cf.pen_home != null &&
+                                                    cf.pen_away != null &&
+                                                    cf.home_name.toLowerCase() === fx.home_name.toLowerCase() &&
+                                                    cf.away_name.toLowerCase() === fx.away_name.toLowerCase()
+                                                )
+                                              : undefined;
+                                          const penHome = fx.pen_home ?? calPenFx?.pen_home ?? null;
+                                          const penAway = fx.pen_away ?? calPenFx?.pen_away ?? null;
+                                          const hasPens = fx.played && penHome != null && penAway != null;
                                           const hWon =
                                             fx.played &&
                                             ((fx.home_goals ?? 0) > (fx.away_goals ?? 0) ||
-                                              (hasPens && (fx.pen_home ?? 0) > (fx.pen_away ?? 0)));
+                                              (hasPens && penHome > penAway));
                                           const aWon =
                                             fx.played &&
                                             ((fx.away_goals ?? 0) > (fx.home_goals ?? 0) ||
-                                              (hasPens && (fx.pen_away ?? 0) > (fx.pen_home ?? 0)));
+                                              (hasPens && penAway > penHome));
                                           const uTid = liveState?.user_team_id ?? 0;
                                           const uNameLow = (liveState?.user_team_name ?? "").toLowerCase();
                                           const isHomeUser =
@@ -10430,7 +10443,7 @@ export function App() {
                                                   </span>
                                                   {hasPens && (
                                                     <small style={{ fontSize: "0.72rem", color: "#fbbf24", fontWeight: 700 }}>
-                                                      ({fx.pen_home}-{fx.pen_away} pen.)
+                                                      ({penHome}-{penAway} pen.)
                                                     </small>
                                                   )}
                                                 </button>
@@ -10455,7 +10468,7 @@ export function App() {
                                                   </span>
                                                   {hasPens && (
                                                     <small style={{ fontSize: "0.72rem", color: "#fbbf24", fontWeight: 700 }}>
-                                                      ({fx.pen_home}-{fx.pen_away} pen.)
+                                                      ({penHome}-{penAway} pen.)
                                                     </small>
                                                   )}
                                                   {!fx.played && fx.match_time && (
@@ -15451,6 +15464,20 @@ export function App() {
                                 <span style={{ fontSize: "1rem" }}>vs</span>
                               )}
                             </div>
+                            {(() => {
+                              const penFx = cachedFixtures.find(
+                                (cf) =>
+                                  cf.year * 10000 + cf.month * 100 + cf.day === pm.match_date_int &&
+                                  cf.pen_home != null &&
+                                  cf.pen_away != null
+                              );
+                              if (!penFx) return null;
+                              return (
+                                <small style={{ fontSize: "0.82rem", color: "#fbbf24", fontWeight: 800 }}>
+                                  ({penFx.pen_home}-{penFx.pen_away} pen.)
+                                </small>
+                              );
+                            })()}
                             <small className="muted">
                               {pm.match_date} · Temporada {pm.season_label}
                             </small>
