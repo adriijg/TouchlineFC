@@ -361,7 +361,7 @@ export function App() {
   const [careers, setCareers] = useState<CareerFileInfo[]>([]);
   const [overview, setOverview] = useState<CareerOverview | null>(null);
   const [activeTab, setActiveTab] = useState<HubTab>("club");
-  const [clubInfoSubTab, setClubInfoSubTab] = useState<"summary" | "kits" | "create_kit" | "engine_mod">("summary");
+  const [clubInfoSubTab, setClubInfoSubTab] = useState<"summary" | "kits" | "create_kit">("summary");
   const [settingsSubTab, setSettingsSubTab] = useState<"general" | "world_sim" | "gameplay_mod">("general");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
@@ -6776,13 +6776,6 @@ export function App() {
                 >
                   Crear nueva equipación
                 </button>
-                <button
-                  type="button"
-                  className={clubInfoSubTab === "engine_mod" ? "" : "btn-secondary"}
-                  onClick={() => setClubInfoSubTab("engine_mod")}
-                >
-                  Motor & Gameplay Mod
-                </button>
               </div>
 
               {clubInfoSubTab === "kits" ? (
@@ -6811,52 +6804,6 @@ export function App() {
                       .catch((err) => setBridgeFeedback(String(err)));
                   }}
                 />
-              ) : clubInfoSubTab === "engine_mod" ? (
-                (() => {
-                  const cd = liveState?.career_date;
-                  const cdInt = cd ? cd.year * 10000 + cd.month * 100 + cd.day : 0;
-                  const allFx = selectFixtures(cachedFixtures, liveState?.fixtures);
-                  const fxDateInt = (f: (typeof allFx)[number]) =>
-                    f.year * 10000 + f.month * 100 + f.day;
-                  const nextFx =
-                    allFx
-                      .filter((f) => !f.played && (cdInt === 0 || fxDateInt(f) >= cdInt))
-                      .sort((a, b) => fxDateInt(a) - fxDateInt(b))[0] ?? null;
-                  const uTid = liveState?.user_team_id ?? 0;
-                  const uNameLow = (liveState?.user_team_name ?? "").toLowerCase();
-                  const isHome = nextFx
-                    ? nextFx.home_team_id === uTid ||
-                      (uNameLow !== "" && nextFx.home_name.toLowerCase() === uNameLow)
-                    : true;
-                  const oppId = nextFx ? (isHome ? nextFx.away_team_id : nextFx.home_team_id) : 0;
-                  const oppName = nextFx ? (isHome ? nextFx.away_name : nextFx.home_name) : "";
-                  const oppOvr =
-                    (oppId ? teams.find((t) => t.ea_team_id === oppId)?.ovr : undefined) ??
-                    (oppName
-                      ? teams.find((t) => t.name.toLowerCase() === oppName.toLowerCase())?.ovr
-                      : undefined) ??
-                    78;
-                  const userOvr = Number(squadStats.avgOvr) || 80;
-                  const nextCtx = nextFx
-                    ? {
-                        opponent_name: oppName || "Rival",
-                        opponent_ovr: oppOvr,
-                        user_ovr: Math.round(userOvr),
-                        is_home: isHome,
-                        comp_name: nextFx.comp_name || "Partido oficial",
-                        squad_morale: squadMood,
-                      }
-                    : null;
-                  return (
-                    <GameplayModPanel
-                      nextMatchContext={nextCtx}
-                      inCareerMode={Boolean(liveState?.in_cm)}
-                      onApplyGameplayLive={() => {
-                        void sendBridgeAction("apply_gameplay_mod");
-                      }}
-                    />
-                  );
-                })()
               ) : (
                 <>
 
@@ -11952,13 +11899,58 @@ export function App() {
             </div>
 
             {settingsSubTab === "gameplay_mod" ? (
-              <GameplayModPanel
-                nextMatchContext={null}
-                inCareerMode={Boolean(liveState?.in_cm)}
-                onApplyGameplayLive={() => {
-                  void sendBridgeAction("apply_gameplay_mod");
-                }}
-              />
+              (() => {
+                const cd = liveState?.career_date;
+                const cdInt = cd ? cd.year * 10000 + cd.month * 100 + cd.day : 0;
+                const allFx = selectFixtures(cachedFixtures, liveState?.fixtures);
+                const fxDateInt = (f: (typeof allFx)[number]) =>
+                  f.year * 10000 + f.month * 100 + f.day;
+                const nextFx =
+                  allFx
+                    .filter((f) => !f.played && (cdInt === 0 || fxDateInt(f) >= cdInt))
+                    .sort((a, b) => fxDateInt(a) - fxDateInt(b))[0] ?? null;
+                const uTid = liveState?.user_team_id ?? 0;
+                const uNameLow = (liveState?.user_team_name ?? "").toLowerCase();
+                const isHome = nextFx
+                  ? nextFx.home_team_id === uTid ||
+                    (uNameLow !== "" && nextFx.home_name.toLowerCase() === uNameLow)
+                  : true;
+                const oppId = nextFx ? (isHome ? nextFx.away_team_id : nextFx.home_team_id) : 0;
+                const oppName = nextFx ? (isHome ? nextFx.away_name : nextFx.home_name) : "";
+                const oppOvr =
+                  (oppId ? teams.find((t) => t.ea_team_id === oppId)?.ovr : undefined) ??
+                  (oppName
+                    ? teams.find((t) => t.name.toLowerCase() === oppName.toLowerCase())?.ovr
+                    : undefined) ??
+                  78;
+                const userOvr = Number(squadStats.avgOvr) || 80;
+                const morales = (liveState?.squad ?? [])
+                  .map((p) => Number(p.morale))
+                  .filter((m) => Number.isFinite(m) && m > 0);
+                const avgSquadMorale =
+                  morales.length > 0
+                    ? Math.round(morales.reduce((a, b) => a + b, 0) / morales.length)
+                    : 75;
+                const nextCtx = nextFx
+                  ? {
+                      opponent_name: oppName || "Rival",
+                      opponent_ovr: oppOvr,
+                      user_ovr: Math.round(userOvr),
+                      is_home: isHome,
+                      comp_name: nextFx.comp_name || "Partido oficial",
+                      squad_morale: avgSquadMorale,
+                    }
+                  : null;
+                return (
+                  <GameplayModPanel
+                    nextMatchContext={nextCtx}
+                    inCareerMode={Boolean(liveState?.in_cm)}
+                    onApplyGameplayLive={() => {
+                      void sendBridgeAction("apply_gameplay_mod");
+                    }}
+                  />
+                );
+              })()
             ) : settingsSubTab === "world_sim" ? (
               <WorldSimulationEnginesPanel
                 seasonLabel={getCurrentSeasonLabel()}
