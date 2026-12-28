@@ -10101,7 +10101,39 @@ export function App() {
                           koCat === "supercups" ||
                           koCat === "uefa_supercup";
                         if (isKnockoutComp) {
-                          const koFixtures = [...(activeStanding.fixtures ?? [])].sort(
+                          const rawKoFixtures = [...(activeStanding.fixtures ?? [])].sort(
+                            (a, b) => a.date_int - b.date_int
+                          );
+                          // Deduplicar emparejamientos idénticos en la misma fase/mes (evita filas duplicadas por alias de ID/fecha).
+                          const koByPair = new Map<string, (typeof rawKoFixtures)[number]>();
+                          for (const fx of rawKoFixtures) {
+                            const key = `${fx.year}-${fx.month}|${fx.home_name.trim().toLowerCase()}|${fx.away_name.trim().toLowerCase()}`;
+                            const prev = koByPair.get(key);
+                            if (!prev) {
+                              koByPair.set(key, fx);
+                            } else {
+                              const preferNew =
+                                (fx.played && !prev.played) ||
+                                (fx.pen_home != null && prev.pen_home == null);
+                              if (preferNew) {
+                                koByPair.set(key, {
+                                  ...prev,
+                                  ...fx,
+                                  pen_home: fx.pen_home ?? prev.pen_home,
+                                  pen_away: fx.pen_away ?? prev.pen_away,
+                                  winner_team_id: fx.winner_team_id ?? prev.winner_team_id,
+                                });
+                              } else {
+                                koByPair.set(key, {
+                                  ...prev,
+                                  pen_home: prev.pen_home ?? fx.pen_home,
+                                  pen_away: prev.pen_away ?? fx.pen_away,
+                                  winner_team_id: prev.winner_team_id ?? fx.winner_team_id,
+                                });
+                              }
+                            }
+                          }
+                          const koFixtures = Array.from(koByPair.values()).sort(
                             (a, b) => a.date_int - b.date_int
                           );
                           const isSupercopaDeEspana =
@@ -10212,6 +10244,11 @@ export function App() {
                               roundGroups.push({ label, items, placeholders: 0 });
                             });
                           }
+                          // Mostrar solo fases que ya tienen partidos (existen, pero ocultas hasta jugarse/programarse)
+                          // y ordenar de la más reciente a la más lejana.
+                          const visibleRoundGroups = roundGroups
+                            .filter((g) => g.items.length > 0)
+                            .reverse();
                           return (
                             <div className="card form-stack" style={{ gap: 14 }}>
                               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
@@ -10270,7 +10307,7 @@ export function App() {
                                 </p>
                               ) : (
                                 <div className="form-stack" style={{ gap: 14 }}>
-                                  {roundGroups.map((grp) => (
+                                  {visibleRoundGroups.map((grp) => (
                                     <div key={grp.label} className="form-stack" style={{ gap: 8 }}>
                                       <div
                                         style={{
@@ -10305,6 +10342,12 @@ export function App() {
                                             (uTid > 0 && fx.away_team_id === uTid) ||
                                             (uNameLow !== "" && fx.away_name.toLowerCase() === uNameLow);
                                           const isUserMatch = isHomeUser || isAwayUser;
+                                          const linkedPm =
+                                            isUserMatch && fx.played
+                                              ? playedMatches.find(
+                                                  (pm) => pm.match_date_int === fx.date_int
+                                                ) ?? null
+                                              : null;
                                           return (
                                             <div
                                               key={`ko-${fx.date_int}-${fi}`}
@@ -10382,6 +10425,29 @@ export function App() {
                                                   <small className="muted" style={{ fontSize: "0.7rem" }}>
                                                     {fx.match_time}
                                                   </small>
+                                                )}
+                                                {linkedPm && (
+                                                  <button
+                                                    type="button"
+                                                    className="entity-link"
+                                                    style={{
+                                                      fontSize: "0.69rem",
+                                                      fontWeight: 700,
+                                                      color: "#4ade80",
+                                                      marginTop: 2,
+                                                      padding: "1px 6px",
+                                                      borderRadius: 999,
+                                                      border: "1px solid rgba(74, 222, 128, 0.35)",
+                                                      background: "rgba(34, 197, 94, 0.1)",
+                                                    }}
+                                                    onClick={() => {
+                                                      setSelectedPlayedMatch(linkedPm);
+                                                      syncNavFlags();
+                                                    }}
+                                                    title="Abrir acta del partido"
+                                                  >
+                                                    Acta
+                                                  </button>
                                                 )}
                                               </div>
 
