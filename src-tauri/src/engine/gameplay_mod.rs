@@ -206,6 +206,17 @@ pub struct ResolvedMatchGameplayProfile {
     pub effective_sliders: GameplaySliders,
     /// Multiplicadores semánticos que el bridge Lua aplica sobre las rutas de `gameplayattribdb`.
     pub attribulator_rules: Vec<AttribulatorRule>,
+    /// Rutas exactas verificadas en `gameplayattribdb.json` (Spike 1) con su valor objetivo calculado.
+    #[serde(default)]
+    pub exact_overrides: Vec<ExactAttribOverride>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExactAttribOverride {
+    pub path: String,
+    pub value_type: String,
+    pub target_value: f64,
+    pub vanilla_value: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +249,9 @@ pub fn resolve_match_gameplay_profile(
                 "Mod en caliente desactivado: al sincronizar se restauran los valores originales de fábrica de EA FC 25.".to_string(),
             ],
             effective_sliders: GameplaySliders::vanilla(),
+        // Ruta exacta vacía cuando está en Vanilla para no tocar nada
             attribulator_rules: Vec::new(),
+            exact_overrides: Vec::new(),
         };
     }
 
@@ -401,6 +414,46 @@ pub fn resolve_match_gameplay_profile(
         },
     ];
 
+    let gk_inv = (1.0 / eff.gk_reflex_scale.max(0.5)).clamp(0.5, 1.5);
+    let exact_overrides = vec![
+        ExactAttribOverride {
+            path: "gameplayattribdb/gp_cpuai/gp_cpuai_cpuaimarker/CPUAI_TeamPressGeneral[0]".to_string(),
+            value_type: "float".to_string(),
+            target_value: (60.0 * eff.cpu_pressing).clamp(15.0, 100.0),
+            vanilla_value: 60.0,
+        },
+        ExactAttribOverride {
+            path: "gameplayattribdb/gp_cpuai/gp_cpuai_cpuaimarker/CPUAI_TeamPressLosing[0]".to_string(),
+            value_type: "float".to_string(),
+            target_value: (45.0 * eff.cpu_pressing).clamp(10.0, 100.0),
+            vanilla_value: 45.0,
+        },
+        ExactAttribOverride {
+            path: "gameplayattribdb/gp_cpuai/gp_cpuai_cpuaiballhandler/SlideTackleProbability".to_string(),
+            value_type: "float".to_string(),
+            target_value: (0.77 * eff.cpu_pressing).clamp(0.15, 0.98),
+            vanilla_value: 0.77,
+        },
+        ExactAttribOverride {
+            path: "gameplayattribdb/gp_evaluation/gp_evaluation_evaluation/EVAL_KeeperOutOfPositionAngle".to_string(),
+            value_type: "float".to_string(),
+            target_value: (25.0 * gk_inv).clamp(10.0, 45.0),
+            vanilla_value: 25.0,
+        },
+        ExactAttribOverride {
+            path: "gameplayattribdb/gp_evaluation/gp_evaluation_evaluation/EVAL_MinKeeperTooFarDistanceInYards".to_string(),
+            value_type: "float".to_string(),
+            target_value: (5.0 * gk_inv).clamp(2.0, 10.0),
+            vanilla_value: 5.0,
+        },
+        ExactAttribOverride {
+            path: "gameplayattribdb/gp_physics/gp_physics_soccerball/Soccerball_Mass".to_string(),
+            value_type: "float".to_string(),
+            target_value: (0.454 * eff.ball_weight).clamp(0.30, 0.70),
+            vanilla_value: 0.454,
+        },
+    ];
+
     ResolvedMatchGameplayProfile {
         schema_version: 1,
         adapter_target: "fc25_attribulator_v1".to_string(),
@@ -411,6 +464,7 @@ pub fn resolve_match_gameplay_profile(
         summary_notes: notes,
         effective_sliders: eff,
         attribulator_rules: rules,
+        exact_overrides,
     }
 }
 
@@ -462,109 +516,14 @@ pub fn check_career_rules_status(le_legacy_root: &Path) -> CareerRulesInstallSta
     }
 }
 
-/// Genera e instala los `.ini` del mod de Simulación y Modo Carrera en `mods\legacy\dlc\...`,
-/// haciendo `.bak` si existía previamente un archivo manual del usuario.
+/// BLOQUEADO POR SEGURIDAD: los `.ini` sintéticos incompletos en `dlc_FootballCompEng`
+/// provocan un Access Violation nativo (`0xc0000005` en `FC25.exe+0x05f0b598`) al entrar en Modo Carrera.
+/// No se reactivará hasta parchear plantillas vanilla reales exportadas de EA FC 25.
 pub fn install_career_rules_mod(
-    le_legacy_root: &Path,
-    rules: &CareerSimRulesConfig,
+    _le_legacy_root: &Path,
+    _rules: &CareerSimRulesConfig,
 ) -> Result<CareerRulesInstallStatus, String> {
-    let base = fce_data_dir(le_legacy_root);
-    fs::create_dir_all(base.join("Transfers"))
-        .map_err(|e| format!("No se pudo crear carpeta dlc_FootballCompEng: {e}"))?;
-
-    let goal_scale = rules.sim_goal_rate.clamp(0.70, 1.35);
-    let home_adv = rules.sim_home_advantage.clamp(0.80, 1.40);
-    let upset = rules.cup_upset_factor.clamp(0.70, 1.50);
-    let growth = rules.youth_growth_rate.clamp(0.60, 1.30);
-    let decline = rules.veteran_decline_brake.clamp(0.50, 1.30);
-
-    let base_goals_per_team = (1.36 * goal_scale).clamp(0.85, 2.10);
-    let home_bonus_pct = ((home_adv - 1.0) * 100.0).round() as i64 + 8;
-    let cup_variance = (18.0 * upset).round() as i64;
-    let xp_mult = (growth * 100.0).round() as i64;
-    let decline_age = if decline < 0.85 { 33 } else { 31 };
-    let decline_rate_pct = (decline * 100.0).round() as i64;
-
-    let simsettings = format!(
-        "{MANAGED_MARKER}\r\n\
-         ; Touchline FC — Motor de Simulación de Partidos (EA FC 25 -> FC 27)\r\n\
-         [SIM_SETTINGS]\r\n\
-         AVERAGE_GOALS_PER_TEAM = {base_goals_per_team:.2}\r\n\
-         HOME_ADVANTAGE_MODIFIER = {home_bonus_pct}\r\n\
-         CUP_RANDOMNESS_PERCENT = {cup_variance}\r\n\
-         YELLOW_CARD_CHANCE_SCALE = 1.05\r\n\
-         RED_CARD_CHANCE_SCALE = 1.00\r\n\
-         INJURY_CHANCE_SCALE = 0.95\r\n\
-         SUB_USAGE_REALISM = 1\r\n"
-    );
-
-    let matchimportance = format!(
-        "{MANAGED_MARKER}\r\n\
-         ; Touchline FC — Importancia de Partidos y Rotación de Plantilla IA\r\n\
-         [MATCH_IMPORTANCE]\r\n\
-         LEAGUE_TITLE_DECIDER = 100\r\n\
-         CONTINENTAL_KNOCKOUT = 98\r\n\
-         DOMESTIC_CUP_FINAL = 95\r\n\
-         DERBY_RIVALRY_BONUS = 15\r\n\
-         EARLY_CUP_ROTATION_THRESHOLD = 62\r\n"
-    );
-
-    let playergrowth = format!(
-        "{MANAGED_MARKER}\r\n\
-         ; Touchline FC — Progresión Juvenil Vinculada a Rendimiento Real\r\n\
-         [PLAYER_GROWTH]\r\n\
-         GLOBAL_XP_MULTIPLIER_PCT = {xp_mult}\r\n\
-         MATCH_FORM_WEIGHT = 72\r\n\
-         TRAINING_PASSIVE_WEIGHT = 28\r\n\
-         DYNAMIC_POTENTIAL_MAX_DELTA = 3\r\n"
-    );
-
-    let playerretirement = format!(
-        "{MANAGED_MARKER}\r\n\
-         ; Touchline FC — Declive Suave y Longevidad de Veteranos\r\n\
-         [PLAYER_RETIREMENT]\r\n\
-         PHYSICAL_DECLINE_START_AGE = {decline_age}\r\n\
-         DECLINE_SPEED_PERCENT = {decline_rate_pct}\r\n\
-         MIN_RETIREMENT_AGE_STARTER = 36\r\n\
-         GK_DECLINE_START_AGE = 35\r\n"
-    );
-
-    let transfers_ini = format!(
-        "{MANAGED_MARKER}\r\n\
-         ; Touchline FC — IA de Mercado y Coherencia de Plantillas\r\n\
-         [TRANSFERS]\r\n\
-         PRIORITIZE_WEAKEST_XI_SLOT = {}\r\n\
-         MAX_HIGH_OVR_PER_POSITION = 2\r\n\
-         LOAN_YOUNG_BENCH_PLAYERS = 1\r\n\
-         DEADLINE_DAY_ACTIVITY_MULT = 1.20\r\n",
-        if rules.ai_smart_transfers { 1 } else { 0 }
-    );
-
-    let files: &[(&str, &str)] = &[
-        ("simsettings.ini", &simsettings),
-        ("matchimportance.ini", &matchimportance),
-        ("playergrowth.ini", &playergrowth),
-        ("playerretirement.ini", &playerretirement),
-        ("Transfers/transfers.ini", &transfers_ini),
-    ];
-
-    for (rel, content) in files {
-        let target = base.join(rel);
-        if target.exists() {
-            if let Ok(existing) = fs::read_to_string(&target) {
-                if !existing.contains(MANAGED_MARKER) {
-                    let bak = target.with_extension("ini.touchline.bak");
-                    if !bak.exists() {
-                        let _ = fs::copy(&target, &bak);
-                    }
-                }
-            }
-        }
-        fs::write(&target, content)
-            .map_err(|e| format!("Error escribiendo {}: {e}", target.display()))?;
-    }
-
-    Ok(check_career_rules_status(le_legacy_root))
+    Err("Instalación de reglas .ini desactivada por seguridad: escribir archivos sintéticos incompletos en dlc_FootballCompEng provoca crash en FC25.exe (0xc0000005) al entrar en Modo Carrera. Usa plantillas vanilla reales de EA o el GameplayAttribulator en caliente.".to_string())
 }
 
 /// Desinstala limpiamente los `.ini` gestionados por Touchline (restaurando `.bak` si existía).
@@ -633,18 +592,27 @@ mod tests {
     }
 
     #[test]
-    fn career_rules_install_and_uninstall_is_reversible() {
+    fn career_rules_install_is_blocked_and_uninstall_cleans_legacy() {
         let tmp = std::env::temp_dir().join(format!("touchline_fce_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let rules = CareerSimRulesConfig::default();
 
-        let st = install_career_rules_mod(&tmp, &rules).unwrap();
-        assert!(st.installed);
-        assert_eq!(st.installed_files.len(), 5);
+        // Debe fallar cerrado y NO escribir .ini sintéticos que tumben FC25.exe
+        let err = install_career_rules_mod(&tmp, &rules).unwrap_err();
+        assert!(err.contains("desactivada"));
+        assert!(!check_career_rules_status(&tmp).installed);
+
+        // Si existía un .ini antiguo gestionado por Touchline, uninstall lo limpia y restaura .bak
+        let target = fce_data_dir(&tmp).join("simsettings.ini");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, format!("{MANAGED_MARKER}\r\n[SIM_SETTINGS]\r\n")).unwrap();
+        fs::write(target.with_extension("ini.touchline.bak"), "; vanilla backup\r\n").unwrap();
+        assert!(check_career_rules_status(&tmp).installed);
 
         let st_after = uninstall_career_rules_mod(&tmp).unwrap();
         assert!(!st_after.installed);
         assert!(st_after.installed_files.is_empty());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "; vanilla backup\r\n");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

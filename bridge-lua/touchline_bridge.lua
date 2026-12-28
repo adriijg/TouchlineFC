@@ -47,6 +47,12 @@ local function nonneg_int(v, default)
     return math.floor(n)
 end
 
+-- DESACTIVADO en Lua por seguridad (evita Access Violation nativo en FC25.exe al entrar en Modo Carrera).
+-- Las cláusulas de rescisión reales se leen de forma segura desde el save en Rust (fc25_save.rs).
+local function rlc_manager_range()
+    return nil
+end
+
 -- Criterio único de partido jugado (standings, MainHub y Europa):
 -- fecha no futura (si se conoce la fecha actual) y marcador plausible 0-30.
 -- Sin fecha actual conocida se acepta el marcador: es el comportamiento
@@ -300,6 +306,24 @@ local function collect_user_squad(user_team_id, cdate)
             r = cpc_tbl:GetNextValidRecord()
         end
     end
+
+    -- Cláusulas reales en vivo desde PlayerContractManager (solo lectura, jugadores de tu club)
+    pcall(function()
+        local s, e = rlc_manager_range()
+        if not s then return end
+        local a = s
+        while a < e do
+            local pid = MEMORY:ReadInt(a)
+            if pid and team_pids[pid] then
+                local v = MEMORY:ReadInt(a + 8)
+                if v and v > 0 and v < 2000000000 then
+                    contracts[pid] = contracts[pid] or {}
+                    contracts[pid].release_clause = v
+                end
+            end
+            a = a + 12
+        end
+    end)
 
     local morales = {}
     local morale_tbl = LE and LE.db and LE.db:GetTable("career_playermorale")
@@ -1113,8 +1137,9 @@ local function export_career_state(trigger_event, full_sync)
     end
 
     local transfer_budget = nil
-    if GetUserTransferBudget then
-        local ok_b, b = pcall(GetUserTransferBudget)
+    local fn_get_budget = GetTransferBudget or GetUserTransferBudget
+    if fn_get_budget then
+        local ok_b, b = pcall(fn_get_budget)
         if ok_b then transfer_budget = tonumber(b) end
     end
 
@@ -2649,6 +2674,7 @@ local function export_career_state(trigger_event, full_sync)
         payload.team_kits_diag = tk_diag
     end
     -- Guardar calendario en memoria para que export_match_result identifique siempre al rival real
+    -- (Se omite HTTP:send síncrono dentro de post__CareerModeEvent para no bloquear ni colgar FC25.exe)
     if type(fixtures) == "table" and #fixtures > 0 then
         TOUCHLINE_LAST_FIXTURES = fixtures
     end
@@ -3326,6 +3352,22 @@ local function execute_single_command(cmd)
                     end
                 end
             end
+            if ok_exec and new_rc and new_rc > 0 then
+                -- La cláusula vive en PlayerContractManager: actualizar la entrada existente del jugador
+                pcall(function()
+                    local s, e = rlc_manager_range()
+                    if not s then return end
+                    local a = s
+                    while a < e do
+                        if MEMORY:ReadInt(a) == pid then
+                            MEMORY:WriteInt(a + 8, math.min(2000000000, math.floor(new_rc)))
+                            msg = msg .. " · cláusula " .. tostring(math.floor(new_rc))
+                            break
+                        end
+                        a = a + 12
+                    end
+                end)
+            end
             if ok_exec then pcall(export_career_state, "renew_contract") end
         else
             msg = (not (IsInCM and IsInCM())) and "Requiere estar en Modo Carrera para renovar" or "Datos de renovación inválidos"
@@ -3952,6 +3994,68 @@ local function execute_single_command(cmd)
         local ok_gp, gp_msg = apply_touchline_gameplay_mod(true)
         ok_exec = (ok_gp == true)
         msg = tostring(gp_msg or "Error aplicando Gameplay Mod")
+    elseif cmd.action == "apply_ovr_batch" then
+        local updates = type(p.updates) == "table" and p.updates or {}
+        local p_tbl = LE and LE.db and LE.db:GetTable("players")
+        if p_tbl and p_tbl.fields and p_tbl.fields.playerid and #updates > 0 then
+            local by_pid = {}
+            for _, u in ipairs(updates) do
+                local pid = tonumber(u.playerid)
+                if pid and pid > 0 then by_pid[pid] = u end
+            end
+            local applied = 0
+            local r = safe_first_record(p_tbl)
+            while r > 0 do
+                local ok_id, pid = pcall(function() return tonumber(p_tbl:GetRecordFieldValue(r, "playerid")) end)
+                local u = ok_id and pid and by_pid[pid] or nil
+                if u then
+                    local new_ovr = clamp_num(u.ovr, 40, 97)
+                    local new_pot = clamp_num(u.pot, 40, 97)
+                    if new_ovr and p_tbl.fields.overallrating then
+                        pcall(function() p_tbl:SetRecordFieldValue(r, "overallrating", math.floor(new_ovr)) end)
+                    end
+                    if new_pot and p_tbl.fields.potential then
+                        pcall(function() p_tbl:SetRecordFieldValue(r, "potential", math.floor(new_pot)) end)
+                    end
+                    if u.morale and SetPlayerMorale then
+                        local m_val = clamp_num(u.morale, 5, 99)
+                        if m_val then pcall(SetPlayerMorale, pid, math.floor(m_val)) end
+                    end
+                    applied = applied + 1
+                end
+                r = p_tbl:GetNextValidRecord()
+            end
+            ok_exec = true
+            msg = string.format("OVR dinámico aplicado en EA FC 25 a %d jugadores", applied)
+        else
+            msg = "Sin actualizaciones de OVR o LE.db no disponible"
+        end
+    elseif cmd.action == "ai_transfer_batch" then
+        local list = type(p.transfers) == "table" and p.transfers or {}
+        if TransferPlayer and IsInCM and IsInCM() and #list > 0 then
+            local done = 0
+            for _, tr in ipairs(list) do
+                local pid = tonumber(tr.playerid)
+                local to_tid = tonumber(tr.to_team_id)
+                local from_tid = tonumber(tr.from_team_id) or 0
+                local fee = math.max(0, math.floor(tonumber(tr.fee) or 0))
+                local wage = math.max(500, math.floor(tonumber(tr.wage) or 10000))
+                local months = math.max(12, math.min(60, math.floor(tonumber(tr.contract_months) or 48)))
+                local loaned = false
+                if IsPlayerLoanedOut and pid then
+                    local ok_l, lv = pcall(IsPlayerLoanedOut, pid)
+                    if ok_l and lv == true then loaned = true end
+                end
+                if pid and pid > 0 and to_tid and to_tid > 0 and not loaned then
+                    local ok_tr = pcall(TransferPlayer, pid, to_tid, fee, wage, months, from_tid, -1)
+                    if ok_tr then done = done + 1 end
+                end
+            end
+            ok_exec = true
+            msg = string.format("Mercado IA ejecutado en EA FC 25: %d traspasos", done)
+        else
+            msg = "TransferPlayer no disponible o fuera de Modo Carrera"
+        end
     end
 
     -- Ack compatible con el lector Rust (un objeto); incluye los ids ya
@@ -4083,6 +4187,9 @@ function TOUCHLINE_RUN(mode, ev_name)
         if ev_name == "ABOUT_TO_ENTER_PREMATCH" then
             pcall(apply_touchline_gameplay_mod, false)
         end
+    elseif mode == "calendar_tick" then
+        -- Desactivada la lectura directa de RAM y HTTP síncrono en cada día para evitar crashes/bloqueos.
+        apply_active_injuries_fitness()
     elseif mode == "match_completed" then
         export_match_result(ev_name)
         export_career_state(ev_name, false)

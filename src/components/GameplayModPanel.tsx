@@ -223,22 +223,6 @@ export function GameplayModPanel({
     void persistAndResolve(next);
   };
 
-  const handleInstallRules = async () => {
-    setRulesMsg("");
-    try {
-      await persistAndResolve(cfg);
-      const st = await invoke<CareerRulesInstallStatus>("install_career_rules_mod_cmd", {
-        rules: cfg.career_rules,
-      });
-      setRulesStatus(st);
-      setRulesMsg(
-        `✓ Mod de reglas instalado en Live Editor (${st.installed_files.length} archivos .ini en ${st.target_dir}).`
-      );
-    } catch (err) {
-      setRulesMsg(`Error instalando reglas: ${String(err)}`);
-    }
-  };
-
   const handleUninstallRules = async () => {
     setRulesMsg("");
     try {
@@ -437,8 +421,12 @@ export function GameplayModPanel({
             </small>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" onClick={handleInstallRules}>
-              {rulesStatus?.installed ? "Actualizar reglas .ini" : "Instalar Mod de Reglas"}
+            <button
+              type="button"
+              disabled
+              title="Desactivado por seguridad: evita crashes en FC25.exe hasta usar los .ini vanilla reales de EA"
+            >
+              Desactivado (en revisión)
             </button>
             {rulesStatus?.installed && (
               <button type="button" className="btn-secondary" onClick={handleUninstallRules}>
@@ -446,6 +434,22 @@ export function GameplayModPanel({
               </button>
             )}
           </div>
+        </div>
+
+        <div
+          style={{
+            padding: "8px 12px",
+            borderRadius: 8,
+            background: "rgba(245,158,11,0.10)",
+            border: "1px solid rgba(245,158,11,0.35)",
+            fontSize: "0.79rem",
+            color: "#fbbf24",
+          }}
+        >
+          Instalación de archivos <code>.ini</code> en <code>dlc_FootballCompEng</code> desactivada temporalmente
+          por seguridad: reemplazar los originales de EA por plantillas incompletas provoca cierre de{" "}
+          <code>FC25.exe</code> al entrar en Modo Carrera. El <strong>GameplayAttribulator en caliente</strong> de arriba
+          sigue funcionando con normalidad.
         </div>
 
         <div
